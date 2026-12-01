@@ -156,7 +156,7 @@ class ConfigReferenceTests(unittest.TestCase):
         self.assertTrue(
             clauses["auto"].startswith(
                 '`"auto"` runs a light pass on `medium` rounds '
-                'and a full pass on `high` rounds, beside the primary review'),
+                'and a full pass on `high` rounds'),
             clauses["auto"])
         self.assertNotRegex(clauses["auto"], r"\blow\b")
         self.assertEqual(
