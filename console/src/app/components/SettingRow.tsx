@@ -38,8 +38,7 @@ function shown(field: SettingsField, value: PatchValue): string {
 function resolveBound(field: SettingsField, values: ConfigValues | null): Bound {
   const bound = bind(field, values);
   if (bound.state !== "unbound" || field.kind !== "select" || typeof bound.value !== "boolean") return bound;
-  const raw = bound.value;
-  const match = field.options.find((option) => option.aliases?.includes(raw));
+  const match = field.options.find((option) => option.alias === bound.value);
   return match ? { state: "bound", value: match.value } : bound;
 }
 

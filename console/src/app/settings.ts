@@ -63,11 +63,7 @@ export type SettingsField = {
   label: string;
   help: string;
 } & (
-  | {
-      kind: "select";
-      default: string;
-      options: readonly { value: string; label: string; swatch?: string; description?: string; aliases?: readonly boolean[] }[];
-    }
+  | { kind: "select"; default: string; options: readonly { value: string; label: string; swatch?: string; description?: string; alias?: boolean }[] }
   | { kind: "number"; default: number; numeric: "integer"; min: number }
   | { kind: "boolean"; default: boolean }
   | { kind: "text"; default: string; seat?: boolean }
@@ -126,9 +122,9 @@ export const SETTINGS_FIELDS: readonly SettingsField[] = [
     help: "A second reviewer that tries to break risky changes.",
     default: "off", kind: "select",
     options: [
-      { value: "off", label: "Off", description: "No adversary pass.", aliases: [false] },
+      { value: "off", label: "Off", description: "No adversary pass.", alias: false },
       { value: "high", label: "High", description: "A full pass on high-risk rounds only." },
-      { value: "auto", label: "Auto", description: "A light pass on medium-risk rounds and a full pass on high-risk rounds.", aliases: [true] },
+      { value: "auto", label: "Auto", description: "A light pass on medium-risk rounds and a full pass on high-risk rounds.", alias: true },
     ],
   },
   {
