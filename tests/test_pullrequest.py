@@ -880,6 +880,11 @@ class MergeModePullRequestTests(MergeModeFixture):
             self.read('SELECT "action" FROM interventions'
                       " WHERE action != 'migrate'"), [("babysit",)])
 
+    def pr_open_notes(self):
+        return [(run_id, text.splitlines()[0]) for run_id, text in self.read(
+            "SELECT runId, text FROM ledger WHERE text LIKE 'PR OPEN:%'"
+            " ORDER BY id")]
+
     def test_a_resumed_park_on_the_same_pr_writes_no_second_pr_open_note(self):
         self.configure('[merge]\nmode = "pr"\napprove = "human"\n')
         self.fake_route()
@@ -892,12 +897,7 @@ class MergeModePullRequestTests(MergeModeFixture):
         second = self.provider()
         self.loop(provider=second)
 
-        entries = self.read(
-            "SELECT runId, text FROM ledger WHERE text LIKE 'PR OPEN:%'"
-            " ORDER BY id")
-        self.assertEqual([run_id for run_id, _ in entries], [1], entries)
-        self.assertTrue(entries[0][1].startswith(f"PR OPEN: {self.URL}\n"),
-                        entries[0][1])
+        self.assertEqual(self.pr_open_notes(), [(1, f"PR OPEN: {self.URL}")])
         self.assertEqual(sum("PR OPEN:" in body for _, body in first.comments), 1)
         self.assertEqual(sum("PR OPEN:" in body for _, body in second.comments), 0)
         self.assertEqual(
@@ -929,14 +929,8 @@ class MergeModePullRequestTests(MergeModeFixture):
             self.loop(Commit("second attempt"), APPROVE, Idle(""),
                       provider=second)
 
-        entries = self.read(
-            "SELECT runId, text FROM ledger WHERE text LIKE 'PR OPEN:%'"
-            " ORDER BY id")
-        self.assertEqual([run_id for run_id, _ in entries], [1, 2], entries)
-        self.assertTrue(entries[0][1].startswith(f"PR OPEN: {self.URL}\n"),
-                        entries[0][1])
-        self.assertTrue(entries[1][1].startswith(f"PR OPEN: {second_url}\n"),
-                        entries[1][1])
+        self.assertEqual(self.pr_open_notes(), [(1, f"PR OPEN: {self.URL}"),
+                                                (2, f"PR OPEN: {second_url}")])
         self.assertEqual(
             sum(f"PR OPEN: {second_url}" in body for _, body in second.comments),
             1)
