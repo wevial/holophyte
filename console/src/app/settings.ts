@@ -63,7 +63,11 @@ export type SettingsField = {
   label: string;
   help: string;
 } & (
-  | { kind: "select"; default: string; options: readonly { value: string; label: string; swatch?: string }[] }
+  | {
+      kind: "select";
+      default: string;
+      options: readonly { value: string; label: string; swatch?: string; description?: string; aliases?: readonly boolean[] }[];
+    }
   | { kind: "number"; default: number; numeric: "integer"; min: number }
   | { kind: "boolean"; default: boolean }
   | { kind: "text"; default: string; seat?: boolean }
@@ -119,8 +123,13 @@ export const SETTINGS_FIELDS: readonly SettingsField[] = [
   },
   {
     tab: "review", table: "review", key: "adversary", label: "Adversary",
-    help: "A second reviewer that tries to break risky changes, on medium and high rounds.",
-    default: false, kind: "boolean",
+    help: "A second reviewer that tries to break risky changes.",
+    default: "off", kind: "select",
+    options: [
+      { value: "off", label: "Off", description: "No adversary pass.", aliases: [false] },
+      { value: "high", label: "High", description: "A full pass on high-risk rounds only." },
+      { value: "auto", label: "Auto", description: "A light pass on medium-risk rounds and a full pass on high-risk rounds.", aliases: [true] },
+    ],
   },
   {
     tab: "review", table: "agents", key: "review_mode", label: "Review mode",

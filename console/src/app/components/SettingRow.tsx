@@ -1,6 +1,6 @@
 import { useEffect, useId, useState } from "react";
 import { Link } from "@tanstack/react-router";
-import { bind, PATH_LIST_KEYS, PATH_MATCH_DEBOUNCE_MS, UNBOUND_NOTE, type ConfigValues, type PatchValue } from "../../lib/config";
+import { bind, PATH_LIST_KEYS, PATH_MATCH_DEBOUNCE_MS, UNBOUND_NOTE, type Bound, type ConfigValues, type PatchValue } from "../../lib/config";
 import type { Status } from "../../lib/contract.gen";
 import { usePathMatches, useTrackedTree } from "../queries";
 import { PathTree, PathViewSwitch, readPathView, writePathView } from "./PathTree";
@@ -35,6 +35,14 @@ function shown(field: SettingsField, value: PatchValue): string {
   return String(value);
 }
 
+function resolveBound(field: SettingsField, values: ConfigValues | null): Bound {
+  const bound = bind(field, values);
+  if (bound.state !== "unbound" || field.kind !== "select" || typeof bound.value !== "boolean") return bound;
+  const raw = bound.value;
+  const match = field.options.find((option) => option.aliases?.includes(raw));
+  return match ? { state: "bound", value: match.value } : bound;
+}
+
 export function SettingRow({ field, values, value: draft, onChange, base, project, host, applies, error, status, disabled = false }: {
   field: SettingsField;
   base: string;
@@ -52,7 +60,7 @@ export function SettingRow({ field, values, value: draft, onChange, base, projec
   const [lines, setLines] = useState<string | null>(null);
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
-  const bound = bind(field, values);
+  const bound = resolveBound(field, values);
   const original = bound.state === "bound" ? bound.value : field.default;
   const value = draft ?? original;
   const settingKey = `${field.table}.${field.key}`;
@@ -68,6 +76,9 @@ export function SettingRow({ field, values, value: draft, onChange, base, projec
   const routeText = route?.down ? "down" : route?.fallback ? `on its fallback ${route.fallback}` : typeof label === "string" ? `runs ${label}` : null;
   const defaulted = bound.state === "absent" && !changed && !(field.kind === "text" && field.seat);
   const swatches = field.kind === "select" && field.options.some((option) => option.swatch);
+  const optionDescription = bound.state !== "unbound" && field.kind === "select"
+    ? field.options.find((option) => option.value === value)?.description
+    : undefined;
   const stepClass = "grid size-7 cursor-pointer place-items-center rounded-[5px] text-ink-3 hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent";
   return (
     <div role="group" aria-labelledby={`${id}-label`} data-setting={settingKey}
@@ -116,6 +127,7 @@ export function SettingRow({ field, values, value: draft, onChange, base, projec
               onChange(event.target.value.split("\n").filter((line) => line.trim() !== ""), original);
             }} className={FIELD_CLASS} />
             : <input type="text" aria-label={field.label} value={String(value)} placeholder={field.seat ? "the default route" : undefined} onChange={(event) => onChange(event.target.value, original)} className={FIELD_CLASS} />}
+        {optionDescription && <p className="font-sans text-[12.5px] leading-normal text-ink-2">{optionDescription}</p>}
         {field.kind === "lines" && !showTree && bound.state !== "unbound" && PATH_LIST_KEYS.has(settingKey) && Array.isArray(value) &&
           <PathMatches base={base} settingKey={settingKey} label={field.label} entries={value} />}
         {(routeText || defaulted) && <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[12px]">

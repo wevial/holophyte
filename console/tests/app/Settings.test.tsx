@@ -27,9 +27,9 @@ const LEDGERS: Record<string, LedgerEntry[]> = {
   [WRITER]: [logged(4, "WRITER-1", "merge", "MERGED to main as 3c9a2f1.")],
 };
 
-function fleet(configFetch: Fetch = async () => config(), dayLog: DayLogPrefs | null = null) {
+function fleet(configFetch: Fetch = async () => config(), dayLog: DayLogPrefs | null = null, configEdit = false) {
   const puts: { body: unknown; authorization: string | null }[] = [];
-  const status = (project: string, host: string): Status => ({ ...working, runs: [], project: `/srv/${project}`, host, admission: project === "relos" ? "held" : "enabled" });
+  const status = (project: string, host: string): Status => ({ ...working, runs: [], project: `/srv/${project}`, host, config_edit: configEdit, admission: project === "relos" ? "held" : "enabled" });
   const demo = status("demo", "writer-host");
   const writer = status("writer", "writer-host");
   const daemons: Record<string, StubDaemon> = {
@@ -658,4 +658,67 @@ test("a tick sends one PUT /prefs with the page's bearer, and a page reading tha
   expect(pressed()).toEqual(["Everything"]);
   expect([box("Merged").checked, box("Verdicts").checked, box("PR opened").checked, box("Parked").checked]).toEqual([true, false, false, true]);
   expect(previewPhrases()).toEqual(["merged", "merged"]);
+});
+
+test("Review shows Adversary as Off, High and Auto with Off picked and its line under the control when unset or false", async () => {
+  await mount("#/settings/review?project=demo");
+  const adversary = screen.getByRole("group", { name: "Adversary" });
+  expect(within(adversary).getByText("A second reviewer that tries to break risky changes.")).toBeTruthy();
+  expect(within(adversary).queryByRole("switch")).toBeNull();
+  const options = within(adversary).getAllByRole("button");
+  expect(options.map((button) => [button.textContent, button.getAttribute("aria-pressed")])).toEqual([
+    ["Off", "true"], ["High", "false"], ["Auto", "false"],
+  ]);
+  expect(new Set(options.map((button) => button.parentElement)).size).toBe(1);
+  expect(options[0]!.parentElement!.nextElementSibling?.textContent).toBe("No adversary pass.");
+  cleanup();
+
+  const offConfig = async () => Response.json({ text: "[review]\nadversary = false\n", values: { review: { adversary: false } }, path: "/srv/demo/config.toml", applies: "next loop start", revision: "a".repeat(64) });
+  await mount("#/settings/review?project=demo", fleet(offConfig));
+  const offRow = screen.getByRole("group", { name: "Adversary" });
+  const offOptions = within(offRow).getAllByRole("button");
+  expect(offOptions.map((button) => [button.textContent, button.getAttribute("aria-pressed")])).toEqual([
+    ["Off", "true"], ["High", "false"], ["Auto", "false"],
+  ]);
+  expect(offOptions[0]!.parentElement!.nextElementSibling?.textContent).toBe("No adversary pass.");
+  expect(within(offRow).queryByText("default")).toBeNull();
+});
+
+test("Review maps adversary = true to Auto, updates the line when High is picked and stages adversary = \"high\"", async () => {
+  const writes: unknown[] = [];
+  const trueConfig: Fetch = async (_url, init) => {
+    if (init?.method === "PUT") {
+      writes.push(JSON.parse(String(init.body)));
+      return Response.json({ revision: "b".repeat(64), applies: "next loop start" });
+    }
+    return Response.json({ text: "[review]\nadversary = true\n", values: { review: { adversary: true } }, path: "/srv/demo/config.toml", applies: "next loop start", revision: "a".repeat(64) });
+  };
+  await mount("#/settings/review?project=demo", fleet(trueConfig, null, true));
+  const adversary = screen.getByRole("group", { name: "Adversary" });
+  const options = within(adversary).getAllByRole("button");
+  expect(options.map((button) => [button.textContent, button.getAttribute("aria-pressed")])).toEqual([
+    ["Off", "false"], ["High", "false"], ["Auto", "true"],
+  ]);
+  expect(options[0]!.parentElement!.nextElementSibling?.textContent).toBe("A light pass on medium-risk rounds and a full pass on high-risk rounds.");
+
+  fireEvent.click(within(adversary).getByRole("button", { name: "High" }));
+  expect(options.map((button) => [button.textContent, button.getAttribute("aria-pressed")])).toEqual([
+    ["Off", "false"], ["High", "true"], ["Auto", "false"],
+  ]);
+  expect(options[0]!.parentElement!.nextElementSibling?.textContent).toBe("A full pass on high-risk rounds only.");
+  expect(within(adversary).getByText("Auto → High · applies at the next loop start")).toBeTruthy();
+
+  fireEvent.click(within(adversary).getByRole("button", { name: "Auto" }));
+  expect(screen.queryByRole("region", { name: "Unsaved changes" })).toBeNull();
+  expect(options[0]!.parentElement!.nextElementSibling?.textContent).toBe("A light pass on medium-risk rounds and a full pass on high-risk rounds.");
+
+  fireEvent.click(within(adversary).getByRole("button", { name: "High" }));
+  fireEvent.click(within(screen.getByRole("region", { name: "Unsaved changes" })).getByRole("button", { name: "Save" }));
+  const dialog = screen.getByRole("alertdialog", { name: "Save these changes?" });
+  expect(dialog.textContent).toContain("− adversary = true");
+  expect(dialog.textContent).toContain('+ adversary = "high"');
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+  await act(settle);
+  await act(settle);
+  expect(writes).toEqual([{ patch: { "review.adversary": "high" } }]);
 });
