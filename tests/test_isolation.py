@@ -334,7 +334,6 @@ class IsolationTests(GoRaceCases, IsolationCase):
 
     def test_container_git_fails_on_a_credential_challenge_instead_of_prompting(self):
         import pty
-        import select
         import signal
         import sys
         import time
@@ -359,21 +358,31 @@ class IsolationTests(GoRaceCases, IsolationCase):
         if pid == 0:
             url = f"http://127.0.0.1:{port}/repo.git"
             os.execvpe("git", ["git", "ls-remote", url], env)
+        self.addCleanup(os.close, terminal)
         output, status, deadline = b"", None, time.monotonic() + 20
         while status is None and time.monotonic() < deadline:
-            if select.select([terminal], [], [], 0.2)[0]:
-                try:
-                    output += os.read(terminal, 4096)
-                except OSError:
-                    pass
+            output += self.read_ready(terminal, 0.2)
             done, code = os.waitpid(pid, os.WNOHANG)
             status = code if done else None
         if status is None:
             os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
+        while chunk := self.read_ready(terminal, 0.5):
+            output += chunk
         self.assertIsNotNone(status, output.decode(errors="replace"))
         self.assertNotEqual(os.waitstatus_to_exitcode(status), 0)
         self.assertIn(b"terminal prompts disabled", output)
+
+    @staticmethod
+    def read_ready(fd, wait):
+        import select
+
+        if not select.select([fd], [], [], wait)[0]:
+            return b""
+        try:
+            return os.read(fd, 4096)
+        except OSError:
+            return b""
 
     def test_container_tmp_allows_running_programs(self):
         from holophyte.isolation import launcher
