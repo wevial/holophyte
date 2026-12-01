@@ -16,9 +16,10 @@ from holophyte.config.config_tables import (
 )
 from holophyte.config.pipeline_settings import CHECK_KEYS, NOTE_TARGETS
 from holophyte.config.reader import AGENT_CONFIG_KEYS, KNOWN_KEYS, REVIEW_ROUTE_KEYS
+from holophyte.config.review_settings import ADVERSARY_LEVELS, REVIEW_KEYS
 from holophyte.config.serve_settings import SERVE_KEYS
 from holophyte.questions import COMPLEXITY_KEYS, FAILURE_KEYS, TITLE_KEYS
-from holophyte.review import review_runner
+from holophyte.review import adversary, review_runner
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 TABLES = {
@@ -50,6 +51,105 @@ def sections(document):
 def entries(section):
     """Only an entry heading or first table cell counts, not a passing mention."""
     return re.findall(r"^(?:### |\| )`([^`]+)`", section, re.MULTILINE)
+
+
+ADVERSARY_LEVEL_RE = re.compile(
+    r'`?"(' + "|".join(re.escape(level) for level in ADVERSARY_LEVELS) + r')"`?')
+NEGATION_RE = re.compile(
+    r"\b(?:no|none|never|skip(?:s|ped|ping)?|disable[sd]?|not|without|except)\b",
+    re.IGNORECASE)
+LEGACY_REJECT_RE = r"\b(?:not|no longer|never|reject(?:ed|s)?|refus(?:ed|es)?)\b"
+TIER_DEPTH_TERMS = frozenset({"low", "medium", "high", "light", "full"})
+
+
+def _prose_clauses(text):
+    lines = ["" if line.lstrip().startswith("|") else line.strip()
+             for line in text.splitlines()]
+    blocks = re.split(r"\n\s*\n|\n(?=[-*+]\s+)", "\n".join(lines))
+    return [
+        clause.strip()
+        for block in blocks
+        for clause in re.split(r"[.;](?:\s+|$)", " ".join(block.split()))
+        if clause.strip()
+    ]
+
+
+def _clauses_for_level(clauses, level):
+    matched = []
+    for clause in clauses:
+        if set(ADVERSARY_LEVEL_RE.findall(clause)) != {level}:
+            continue
+        first = ADVERSARY_LEVEL_RE.search(clause)
+        colon = clause.rfind(":", 0, first.start())
+        matched.append(clause[colon + 1:].strip() if colon != -1 else clause)
+    return matched
+
+
+def _pairs(text, tier, depth):
+    others = "|".join(sorted(TIER_DEPTH_TERMS - {tier, depth}))
+    between = rf"(?:(?![,;.]|\b(?:and|{others})\b).)*?"
+    return bool(
+        re.search(rf"\b{tier}\b{between}\b{depth}\b", text, re.IGNORECASE)
+        or re.search(rf"\b{depth}\b{between}\b{tier}\b", text, re.IGNORECASE))
+
+
+def _tier_excluded_if_named(text, tier):
+    return all(
+        NEGATION_RE.search(part)
+        for part in re.split(r"[,()]", text)
+        if re.search(rf"\b{tier}\b", part, re.IGNORECASE))
+
+
+def _maps_legacy_boolean(text, boolean, level):
+    other = "|".join(
+        re.escape(tok)
+        for tok in ("`true`", "`false`",
+                    *(f'`"{lvl}"`' for lvl in ADVERSARY_LEVELS))
+        if tok not in (f"`{boolean}`", f'`"{level}"`'))
+    forward = (
+        rf"`{boolean}`(?:(?![.;]|{other}|{LEGACY_REJECT_RE}).)*?"
+        rf'`?"{level}"`?')
+    parenthetical = (
+        rf'`?"{level}"`?\s*\((?:(?![()]|{other}|{LEGACY_REJECT_RE}).)*?'
+        rf"`{boolean}`[^()]*\)")
+    return bool(
+        re.search(forward, text, re.IGNORECASE)
+        or re.search(parenthetical, text, re.IGNORECASE))
+
+
+def _states_off_rule(clause):
+    body = ADVERSARY_LEVEL_RE.sub("", clause)
+    return (
+        bool(NEGATION_RE.search(body) or re.search(r"\boff\b", body, re.IGNORECASE))
+        and not re.search(
+            r"\b(?:runs?|gets?)\s+(?:a\s+)?`?(?:full|light)`?"
+            r"(?:\s+adversary)?\s+pass\b",
+            body, re.IGNORECASE))
+
+
+def _states_high_rule(clause):
+    body = ADVERSARY_LEVEL_RE.sub("", clause)
+    return (
+        _pairs(body, "high", adversary.DEPTHS["high"])
+        and _tier_excluded_if_named(body, "medium")
+        and _tier_excluded_if_named(body, "low")
+        and (bool(re.search(r"\bonly\b", body, re.IGNORECASE))
+             or bool(re.search(r"\bmedium\b", body, re.IGNORECASE))))
+
+
+def _states_auto_rule(clause):
+    body = ADVERSARY_LEVEL_RE.sub("", clause)
+    return (
+        _pairs(body, "medium", adversary.DEPTHS["medium"])
+        and _pairs(body, "high", adversary.DEPTHS["high"])
+        and _tier_excluded_if_named(body, "low"))
+
+
+LEVEL_RULES = (
+    ("off", _states_off_rule),
+    ("high", _states_high_rule),
+    ("auto", _states_auto_rule),
+)
 
 
 def assert_documented(case, document):
@@ -126,6 +226,73 @@ class ConfigReferenceTests(unittest.TestCase):
                      "primary and fallback model routes"):
             with self.subTest(term=term):
                 self.assertIn(term, details)
+
+    def _assert_adversary_level_rules(self, clauses):
+        matched = {}
+        for level, predicate in LEVEL_RULES:
+            with self.subTest(rule=level):
+                level_clauses = _clauses_for_level(clauses, level)
+                hits = [clause for clause in level_clauses if predicate(clause)]
+                self.assertTrue(hits, level_clauses)
+                matched[level] = hits
+        return matched
+
+    def test_adversary_config_doc_lists_levels_default_and_legacy_booleans(self):
+        review = sections((DOCS / "config.md").read_text())["review"]
+        row = re.search(r"^\| `adversary` \|.*$", review, re.MULTILINE).group()
+        _, default_cell, details = [cell.strip() for cell in row.strip("|").split("|")]
+        self.assertEqual(REVIEW_KEYS["adversary"], "off")
+        self.assertEqual(default_cell, f'Default: `"{REVIEW_KEYS["adversary"]}"`')
+        for level in ADVERSARY_LEVELS:
+            with self.subTest(level=level):
+                self.assertIn(f'`"{level}"`', details)
+        self._assert_adversary_level_rules(_prose_clauses(details))
+        for boolean, level in (("true", "auto"), ("false", "off")):
+            with self.subTest(legacy=boolean):
+                self.assertTrue(
+                    _maps_legacy_boolean(details, boolean, level), details)
+        accepted = (*(f'`"{level}"`' for level in ADVERSARY_LEVELS),
+                    "`true`", "`false`")
+        error_clauses = [
+            clause for clause in _prose_clauses(review)
+            if re.search(r"\badversary\b", clause)
+            and "startup error" in clause.lower()
+        ]
+        self.assertTrue(
+            any(all(tok in clause for tok in accepted) for clause in error_clauses),
+            error_clauses)
+
+    def test_adversary_reviewing_doc_states_passes_and_exclusions_per_level(self):
+        reviewing = (DOCS / "reviewing.md").read_text()
+        section = reviewing.split("## Adversarial pass", 1)[1].split("\n## ", 1)[0]
+        self.assertNotIn("`[review] adversary = true`", " ".join(section.split()))
+        clauses = _prose_clauses(section)
+        matched = self._assert_adversary_level_rules(clauses)
+        general_low_exclusion = any(
+            not ADVERSARY_LEVEL_RE.search(c)
+            and re.search(r"\blow\b", c, re.IGNORECASE)
+            and _tier_excluded_if_named(c, "low")
+            for c in clauses)
+        self.assertTrue(
+            general_low_exclusion
+            or any(re.search(r"\b(?:only|low)\b", c, re.IGNORECASE)
+                   for c in matched["auto"]),
+            matched["auto"])
+        depth_when = dict(re.findall(
+            r"^\| `(\w+)` \| ([^|]+?) \|", section, re.MULTILINE))
+        full_when = depth_when.get(adversary.DEPTHS["high"], "")
+        self.assertIn('`"high"`', full_when)
+        self.assertIn('`"auto"`', full_when)
+        self.assertNotIn('`"off"`', full_when)
+        self.assertRegex(ADVERSARY_LEVEL_RE.sub("", full_when), r"(?i)\bhigh\b")
+        self.assertNotRegex(full_when, r"(?i)\b(?:medium|low)\b")
+        light_when = depth_when.get(adversary.DEPTHS["medium"], "")
+        self.assertIn('`"auto"`', light_when)
+        self.assertNotIn('`"high"`', light_when)
+        self.assertNotIn('`"off"`', light_when)
+        self.assertRegex(light_when, r"(?i)\bmedium\b")
+        self.assertRegex(light_when, r"(?i)\bfix\b")
+        self.assertNotRegex(light_when, r"(?i)\blow\b")
 
     def test_removed_entry_names_missing_key_even_if_mentioned_elsewhere(self):
         document = (DOCS / "config.md").read_text()

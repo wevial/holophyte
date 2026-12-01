@@ -3,9 +3,11 @@ from pathlib import PurePosixPath
 
 from holophyte.review.review_runner import EFFORTS
 
+ADVERSARY_LEVELS = ("off", "high", "auto")
 REVIEW_KEYS = {"high_paths": (), "medium_paths": (), "fan_in": 10, "packages": 3,
-               "adversary": False, "council": ()}
-ReviewConfig = collections.namedtuple("ReviewConfig", REVIEW_KEYS)
+               "adversary": "off", "council": ()}
+ReviewConfig = collections.namedtuple("ReviewConfig",
+                                      (*REVIEW_KEYS, "adversary_level"))
 CouncilSeat = collections.namedtuple("CouncilSeat", "harness model effort")
 COUNCIL_HARNESSES = ("codex", "claude")
 
@@ -29,12 +31,14 @@ def _floor(project, key, value):
     return value
 
 
-def _switch(project, key, value):
-    if not isinstance(value, bool):
-        raise SystemExit(
-            f"[holo2] {project.config_path}: [review] {key} must be true or "
-            f"false, got {value!r}")
-    return value
+def _adversary_level(project, key, value):
+    if isinstance(value, bool):
+        return "auto" if value else "off"
+    if isinstance(value, str) and value in ADVERSARY_LEVELS:
+        return value
+    raise SystemExit(
+        f"[holo2] {project.config_path}: [review] {key} must be one of "
+        f"{', '.join(ADVERSARY_LEVELS)} (or true or false), got {value!r}")
 
 
 def _seat(project, number, entry):
@@ -77,10 +81,12 @@ def review_config(project):
             f"[holo2] {project.config_path}: [review] must be a table, got "
             f"{type(table).__name__}")
     values = {key: table.get(key, default) for key, default in REVIEW_KEYS.items()}
+    adversary_level = _adversary_level(project, "adversary", values["adversary"])
     return ReviewConfig(
         high_paths=_globs(project, "high_paths", values["high_paths"]),
         medium_paths=_globs(project, "medium_paths", values["medium_paths"]),
         fan_in=_floor(project, "fan_in", values["fan_in"]),
         packages=_floor(project, "packages", values["packages"]),
-        adversary=_switch(project, "adversary", values["adversary"]),
+        adversary=adversary_level != "off",
+        adversary_level=adversary_level,
         council=_council(project, values["council"]))
