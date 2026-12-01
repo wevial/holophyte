@@ -570,6 +570,7 @@ def _park_on_pr(project, conn, run_id, provider, task_id, branch, sha, pull,
     record_step(conn, run_id, "parked")
     short = sha[:12] if sha else "an unrecorded sha"
     question = babysitter.open_threads_question(pull, why, threads)
+    seen_before = False
     if conn is not None and run_id is not None:
         ticket_id = store.read.run_snapshot(conn, run_id).ticketId
         if not block_ticket(conn, ticket_id, provider, question, park_kind=park_kind):
@@ -589,16 +590,20 @@ def _park_on_pr(project, conn, run_id, provider, task_id, branch, sha, pull,
                                    f"the approval of {sha} waits with the park",
                                    level="detail",
                                    payload=json.dumps({"sha": sha}))
+            seen_before = any(
+                earlier < run_id
+                for earlier, _ in store.read.pull_request_runs(conn, run_id))
         record.waiting(conn, run_id, sha,
                        lambda: merge_config(project).approve, ready)
     print(f"[holo2] parked on {pull.url}: {babysitter.gist(why)}")
-    ledger(conn, run_id, task_id, "note",
-           f"PR OPEN: {pull.url}\n{why}\nBranch {branch} is pushed at {sha}"
-           " and not merged ([merge] mode = \"pr\"). The run waits in"
-           " awaiting_merge_approval; --approve merges it once green and"
-           " quiet, --babysit looks at the threads again."
-           + ("\nOpen threads:\n" + "\n".join(
-               babysitter.thread_line(n, t) for n, t in enumerate(threads, 1))
-              if threads else ""), provider)
+    if not seen_before:
+        ledger(conn, run_id, task_id, "note",
+               f"PR OPEN: {pull.url}\n{why}\nBranch {branch} is pushed at {sha}"
+               " and not merged ([merge] mode = \"pr\"). The run waits in"
+               " awaiting_merge_approval; --approve merges it once green and"
+               " quiet, --babysit looks at the threads again."
+               + ("\nOpen threads:\n" + "\n".join(
+                   babysitter.thread_line(n, t) for n, t in enumerate(threads, 1))
+                  if threads else ""), provider)
     raise MergeParked(f"pull request open: {pull.url}; {babysitter.gist(why)};"
                       f" branch {branch} preserved at {short}")
