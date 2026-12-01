@@ -13,6 +13,24 @@ from isolation_fixture import IsolationCase
 
 from holophyte.agents import roles
 
+DENYING_SERVER = """
+import http.server
+
+class Deny(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="repo"')
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+server = http.server.HTTPServer(("127.0.0.1", 0), Deny)
+print(server.server_port, flush=True)
+server.serve_forever()
+"""
+
 
 class IsolationTests(GoRaceCases, IsolationCase):
     def test_none_preserves_process_call(self):
@@ -313,6 +331,58 @@ class IsolationTests(GoRaceCases, IsolationCase):
         )
         self.assertIn("--env=TMPDIR", command)
         self.assertEqual(host_env["TMPDIR"], "/tmp")
+
+    def test_container_git_fails_on_a_credential_challenge_instead_of_prompting(self):
+        import pty
+        import signal
+        import sys
+        import time
+
+        from holophyte.isolation import launcher
+
+        if not shutil.which("git"):
+            self.skipTest("git absent")
+        scratch = self.root / "scratch"
+        scratch.mkdir()
+        _, host_env = launcher.container_command(
+            launcher.Route("container"), scratch, {}, ["true"], "n"
+        )
+        server = subprocess.Popen(
+            [sys.executable, "-c", DENYING_SERVER], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(server.wait)
+        self.addCleanup(server.kill)
+        self.addCleanup(server.stdout.close)
+        port = server.stdout.readline().strip()
+        env = {**host_env, "PATH": os.environ["PATH"], "HOME": str(scratch)}
+        pid, terminal = pty.fork()
+        if pid == 0:
+            url = f"http://127.0.0.1:{port}/repo.git"
+            os.execvpe("git", ["git", "ls-remote", url], env)
+        self.addCleanup(os.close, terminal)
+        output, status, deadline = b"", None, time.monotonic() + 20
+        while status is None and time.monotonic() < deadline:
+            output += self.read_ready(terminal, 0.2)
+            done, code = os.waitpid(pid, os.WNOHANG)
+            status = code if done else None
+        if status is None:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        while chunk := self.read_ready(terminal, 0.5):
+            output += chunk
+        self.assertIsNotNone(status, output.decode(errors="replace"))
+        self.assertNotEqual(os.waitstatus_to_exitcode(status), 0)
+        self.assertIn(b"terminal prompts disabled", output)
+
+    @staticmethod
+    def read_ready(fd, wait):
+        import select
+
+        if not select.select([fd], [], [], wait)[0]:
+            return b""
+        try:
+            return os.read(fd, 4096)
+        except OSError:
+            return b""
 
     def test_container_tmp_allows_running_programs(self):
         from holophyte.isolation import launcher

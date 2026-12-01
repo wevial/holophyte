@@ -474,6 +474,7 @@ def container_command(route, worktree, env, argv, name, mounts=(), *, task=None,
         TMPDIR="/tmp",
         GIT_CONFIG_NOSYSTEM="1",
         GIT_CONFIG_GLOBAL="/dev/null",
+        GIT_TERMINAL_PROMPT="0",
     )
     command += [f"--env={key}" for key in values]
     host_env = {"PATH": os.defpath, **values}
