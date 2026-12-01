@@ -234,10 +234,10 @@ before any check, it holds only the criteria naming no test file.
 
 ## Adversarial pass
 
-With `[review] adversary = true` (see [Config](config.md)) a second seat,
-`adversary`, tries to break the candidate while the primary reviewer checks it
-against the ticket. Its turn starts on its own thread just before the primary
-review turn, on the same base and candidate, and the round waits for both;
+With `[review] adversary` set to `"high"` or `"auto"` (or `true`; see
+[Config](config.md)), a second seat, `adversary`, tries to break the candidate
+while the primary reviewer checks it against the ticket. Its turn starts on its
+own thread just before the primary review turn, on the same base and candidate, and the round waits for both;
 neither brief holds the other's output. Its default route is the review
 container on the reviewer's model pair with Codex multi-agent on, so it can
 start subagents; the primary reviewer's container keeps
@@ -259,18 +259,21 @@ ends with `ADVERSARY: DONE`. When the adversary has a fallback
 `[review] adversary` is on), startup probes the Claude route after the seat's
 own probe, and a failed Claude probe starts the adversary on its fallback.
 
-The round's tier is the one its `blast_radius` event records. The first round
-of a run whose tier is `medium` or `high` gets a pass over the whole candidate,
-`BASE..SHA` (scope `candidate`); a `low` round gets none. After a pass, a later
-round runs it again only when its fix range, from the previous round's recorded
-sha to this round's, changes a path matching `BASE_HIGH_PATHS` or
+The round's tier is the one its `blast_radius` event records. Which rounds get
+a first pass over the whole candidate, `BASE..SHA` (scope `candidate`), depends
+on `[review] adversary`: at `"off"` (the default, or `false`), no round gets
+one; at `"high"`, only a `high` round gets a `full` pass (`medium` and `low`
+rounds get none); at `"auto"` (or `true`), a `medium` round gets a `light` pass
+and a `high` round gets a `full` pass (`low` rounds get none). After a pass, a
+later round runs it again only when its fix range, from the previous round's
+recorded sha to this round's, changes a path matching `BASE_HIGH_PATHS` or
 `[review] high_paths`. That pass is `light` and has scope `fix`: it attacks only
 the fix range and re-checks each concern earlier passes in the run recorded.
 
 | Depth | When | Attack subagents | Time box |
 | --- | --- | --- | --- |
-| `full` | `high` | one per surface the diff touches (browser UI, HTTP or API, CLI, data and migrations) plus one per risky module | 1800 seconds |
-| `light` | `medium`, and every fix pass | one per surface the diff touches, no per-module subagents | 900 seconds |
+| `full` | `high` at `"high"` or `"auto"` | one per surface the diff touches (browser UI, HTTP or API, CLI, data and migrations) plus one per risky module | 1800 seconds |
+| `light` | `medium` at `"auto"`, and every fix pass | one per surface the diff touches, no per-module subagents | 900 seconds |
 
 Both briefs cap the pass at five subagents, give mechanical checks to a light
 model and defect reasoning and reproduction to a strong one, and keep a

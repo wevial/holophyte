@@ -16,6 +16,7 @@ from holophyte.config.config_tables import (
 )
 from holophyte.config.pipeline_settings import CHECK_KEYS, NOTE_TARGETS
 from holophyte.config.reader import AGENT_CONFIG_KEYS, KNOWN_KEYS, REVIEW_ROUTE_KEYS
+from holophyte.config.review_settings import ADVERSARY_LEVELS, REVIEW_KEYS
 from holophyte.config.serve_settings import SERVE_KEYS
 from holophyte.questions import COMPLEXITY_KEYS, FAILURE_KEYS, TITLE_KEYS
 from holophyte.review import review_runner
@@ -126,6 +127,27 @@ class ConfigReferenceTests(unittest.TestCase):
                      "primary and fallback model routes"):
             with self.subTest(term=term):
                 self.assertIn(term, details)
+
+    def test_adversary_docs_name_the_levels_default_booleans_and_rounds(self):
+        review = sections((DOCS / "config.md").read_text())["review"]
+        row = re.search(r"^\| `adversary` \|.*$", review, re.MULTILINE).group()
+        _, default_cell, details = [cell.strip() for cell in row.strip("|").split("|")]
+        self.assertEqual(REVIEW_KEYS["adversary"], "off")
+        self.assertEqual(default_cell, f'Default: `"{REVIEW_KEYS["adversary"]}"`')
+        for term in (*(f'`"{level}"`' for level in ADVERSARY_LEVELS),
+                     "`true`", "`false`"):
+            with self.subTest(doc="config.md", term=term):
+                self.assertIn(term, details)
+        reviewing = (DOCS / "reviewing.md").read_text()
+        section = reviewing.split("## Adversarial pass", 1)[1].split("\n## ", 1)[0]
+        collapsed = " ".join(section.split())
+        for pattern in (
+            r'at `"off"`[^;]*no round',
+            r'at `"high"`[^;]*`high` round[^;]*`full`',
+            r'at `"auto"`[^;]*`medium` round[^;]*`light`[^;]*`high` round[^;]*`full`',
+        ):
+            with self.subTest(doc="reviewing.md", pattern=pattern):
+                self.assertRegex(collapsed, pattern)
 
     def test_removed_entry_names_missing_key_even_if_mentioned_elsewhere(self):
         document = (DOCS / "config.md").read_text()

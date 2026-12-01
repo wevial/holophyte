@@ -125,7 +125,8 @@ def choose_family(project, conn, run_id, passes):
 
 
 def planned(project, conn, run_id, root, base, sha, rnd):
-    if conn is None or run_id is None or not review_config(project).adversary:
+    if (conn is None or run_id is None
+            or (level := review_config(project).adversary_level) == "off"):
         return None
     tiers = _payloads(conn, run_id, "blast_radius", rnd)
     tier = tiers[-1]["tier"] if tiers and tiers[-1]["round"] == rnd else "low"
@@ -133,7 +134,8 @@ def planned(project, conn, run_id, root, base, sha, rnd):
     family = choose_family(project, conn, run_id, len(earlier))
     if not earlier:
         return (Pass(rnd, tier, DEPTHS[tier], "candidate", base, sha, family)
-                if tier in DEPTHS else None)
+                if tier in DEPTHS and (level != "high" or tier == "high")
+                else None)
     previous = [payload["sha"] for payload in tiers if payload["round"] < rnd]
     if not previous or not gated(project, root, previous[-1], sha):
         return None

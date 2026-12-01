@@ -27,9 +27,13 @@ from fake_agent import (  # noqa: E402
 )
 from loop_fixture import BRANCH, LoopFixture, StubProvider, a_task  # noqa: E402
 
+import store  # noqa: E402
+import store.tickets  # noqa: E402
 from holophyte.agents import probes, roles  # noqa: E402
 from holophyte.agents.agent_routes import reset  # noqa: E402
-from holophyte.review.adversary import Family, Pass, brief, parse  # noqa: E402
+from holophyte.config.checks import check_config  # noqa: E402
+from holophyte.config.review_settings import review_config  # noqa: E402
+from holophyte.review.adversary import Family, Pass, brief, parse, planned  # noqa: E402
 
 ON = "[review]\nadversary = true\n"
 LEVELS = ("EVIDENCE: reproduced", "EVIDENCE: traced", "EVIDENCE: concern")
@@ -93,7 +97,74 @@ class AdversaryFixture(LoopFixture):
         return verdict, json.loads(findings)
 
 
+class ConfigLevelTests(AdversaryFixture):
+    def test_adversary_level_reads_levels_booleans_and_default(self):
+        cases = (
+            ('[review]\nadversary = "off"\n', "off", False),
+            ('[review]\nadversary = "high"\n', "high", True),
+            ('[review]\nadversary = "auto"\n', "auto", True),
+            ("[review]\nadversary = true\n", "auto", True),
+            ("[review]\nadversary = false\n", "off", False),
+            ("", "off", False),
+            ("[review]\n", "off", False),
+        )
+        for toml, level, enabled in cases:
+            with self.subTest(toml=toml):
+                self.configure(toml)
+                check_config(self.project)
+                config = review_config(self.project)
+                self.assertEqual(config.adversary_level, level)
+                self.assertIs(config.adversary, enabled)
+
+    def test_invalid_adversary_values_fail_startup_naming_key_and_levels(self):
+        for raw in ('"on"', "1", '"High"'):
+            with self.subTest(value=raw):
+                self.configure(f"[review]\nadversary = {raw}\n")
+                with self.assertRaises(SystemExit) as raised:
+                    check_config(self.project)
+                message = str(raised.exception)
+                self.assertIn("[review] adversary", message)
+                for level in ("off", "high", "auto"):
+                    self.assertIn(level, message)
+
+
 class WhenItRunsTests(AdversaryFixture):
+    def test_planned_first_pass_follows_adversary_level_and_tier(self):
+        conn = store.open(self.db)
+        self.addCleanup(conn.close)
+        store.init(conn)
+        project_id = store.tickets.ensure_project(
+            conn, "team", str(self.target))
+        cases = (
+            ("medium", "auto", "light"),
+            ("medium", "high", None),
+            ("medium", "off", None),
+            ("high", "auto", "full"),
+            ("high", "high", "full"),
+            ("high", "off", None),
+        )
+        for number, (tier, level, expected_depth) in enumerate(cases, 1):
+            with self.subTest(tier=tier, level=level):
+                ticket = store.tickets.mirror_ticket(
+                    conn, project_id, linear_issue_id=f"issue-{number}",
+                    linear_identifier=f"KO-{number}", title="ticket")
+                run_id = store.claim(conn, project_id, ticket)
+                store.record_event(
+                    conn, run_id, "blast_radius", tier, level="detail",
+                    payload=json.dumps({"round": 1, "tier": tier, "sha": "b2"}))
+                self.configure(f'[review]\nadversary = "{level}"\n')
+                plan = planned(self.project, conn, run_id, self.target,
+                               "a1", "b2", 1)
+                if expected_depth is None:
+                    self.assertIsNone(plan)
+                else:
+                    self.assertIsNotNone(plan)
+                    self.assertEqual(
+                        (plan.round, plan.tier, plan.depth, plan.scope),
+                        (1, tier, expected_depth, "candidate"))
+                    self.assertEqual(
+                        plan.seconds, 1800 if expected_depth == "full" else 900)
+
     def test_a_lockfile_round_runs_one_full_pass_beside_the_review(self):
         self.configure(ON)
         fake, _ = self.loop(Change("poetry.lock"), APPROVE, attack())
@@ -271,6 +342,23 @@ class RerunTests(AdversaryFixture):
         self.assertEqual([(e["round"], e["scope"]) for e in events],
                          [(1, "candidate"), (2, "fix")])
         self.assertEqual(events[1]["range"], [first, second])
+
+    def test_high_level_skips_medium_rounds_and_runs_high_and_fix_passes(self):
+        self.configure('[review]\nadversary = "high"\n'
+                       'medium_paths = ["src/parse/*"]\n')
+        fake, _ = self.loop(Change("src/parse/csv.py"), REQUEST_CHANGES,
+                            Change("src/parse/csv.py", "fixed\n"), APPROVE,
+                            provider=StubProvider(a_task(1)))
+        self.assertEqual(self.turns(fake, ADVERSARY), [])
+        self.assertEqual(self.events(), [])
+
+        self.loop(Change("poetry.lock"), REQUEST_CHANGES,
+                  attack(self.CONCERN), attack(), Consolidate(),
+                  Change("poetry.lock", "relocked\n"), APPROVE,
+                  provider=StubProvider(a_task(2)))
+        self.assertEqual(
+            [(e["round"], e["depth"], e["scope"]) for e in self.events()],
+            [(1, "full", "candidate"), (2, "light", "fix")])
 
 
 class RefusalTests(AdversaryFixture):
