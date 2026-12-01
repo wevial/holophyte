@@ -684,11 +684,9 @@ test("Review shows Adversary as Off, High and Auto with Off picked and its line 
 test("Review maps adversary = true to Auto, updates the line when High is picked and stages adversary = \"high\"", async () => {
   const writes: unknown[] = [];
   const trueConfig: Fetch = async (_url, init) => {
-    if (init?.method === "PUT") {
-      writes.push(JSON.parse(String(init.body)));
-      return Response.json({ revision: "b".repeat(64), applies: "next loop start" });
-    }
-    return adversaryConfig(true);
+    if (init?.method !== "PUT") return adversaryConfig(true);
+    writes.push(JSON.parse(String(init.body)));
+    return Response.json({ revision: "b".repeat(64), applies: "next loop start" });
   };
   await mount("#/settings/review?project=demo", fleet(trueConfig, null, true));
   expect(adversaryPressed()).toEqual([["Off", "false"], ["High", "false"], ["Auto", "true"]]);
