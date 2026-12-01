@@ -27,9 +27,9 @@ const LEDGERS: Record<string, LedgerEntry[]> = {
   [WRITER]: [logged(4, "WRITER-1", "merge", "MERGED to main as 3c9a2f1.")],
 };
 
-function fleet(configFetch: Fetch = async () => config(), dayLog: DayLogPrefs | null = null) {
+function fleet(configFetch: Fetch = async () => config(), dayLog: DayLogPrefs | null = null, configEdit = false) {
   const puts: { body: unknown; authorization: string | null }[] = [];
-  const status = (project: string, host: string): Status => ({ ...working, runs: [], project: `/srv/${project}`, host, admission: project === "relos" ? "held" : "enabled" });
+  const status = (project: string, host: string): Status => ({ ...working, runs: [], project: `/srv/${project}`, host, config_edit: configEdit, admission: project === "relos" ? "held" : "enabled" });
   const demo = status("demo", "writer-host");
   const writer = status("writer", "writer-host");
   const daemons: Record<string, StubDaemon> = {
@@ -658,4 +658,56 @@ test("a tick sends one PUT /prefs with the page's bearer, and a page reading tha
   expect(pressed()).toEqual(["Everything"]);
   expect([box("Merged").checked, box("Verdicts").checked, box("PR opened").checked, box("Parked").checked]).toEqual([true, false, false, true]);
   expect(previewPhrases()).toEqual(["merged", "merged"]);
+});
+
+const adversaryRow = () => within(screen.getByRole("group", { name: "Adversary" }));
+const adversaryPressed = () => adversaryRow().getAllByRole("button").map((button) => [button.textContent, button.getAttribute("aria-pressed")]);
+const adversaryLine = () => adversaryRow().getAllByRole("button")[0]!.parentElement!.nextElementSibling?.textContent;
+const adversaryConfig = (adversary: boolean) => Response.json({ text: `[review]\nadversary = ${adversary}\n`, values: { review: { adversary } }, path: "/srv/demo/config.toml", applies: "next loop start", revision: "a".repeat(64) });
+const AUTO_LINE = "A light pass on medium-risk rounds and a full pass on high-risk rounds.";
+
+test("Review shows Adversary as Off, High and Auto with Off picked and its line under the control when unset or false", async () => {
+  await mount("#/settings/review?project=demo");
+  expect(adversaryRow().getByText("A second reviewer that tries to break risky changes.")).toBeTruthy();
+  expect(adversaryRow().queryByRole("switch")).toBeNull();
+  expect(adversaryPressed()).toEqual([["Off", "true"], ["High", "false"], ["Auto", "false"]]);
+  expect(new Set(adversaryRow().getAllByRole("button").map((button) => button.parentElement)).size).toBe(1);
+  expect(adversaryLine()).toBe("No adversary pass.");
+  cleanup();
+
+  await mount("#/settings/review?project=demo", fleet(async () => adversaryConfig(false)));
+  expect(adversaryPressed()).toEqual([["Off", "true"], ["High", "false"], ["Auto", "false"]]);
+  expect(adversaryLine()).toBe("No adversary pass.");
+  expect(adversaryRow().queryByText("default")).toBeNull();
+});
+
+test("Review maps adversary = true to Auto, updates the line when High is picked and stages adversary = \"high\"", async () => {
+  const writes: unknown[] = [];
+  const trueConfig: Fetch = async (_url, init) => {
+    if (init?.method !== "PUT") return adversaryConfig(true);
+    writes.push(JSON.parse(String(init.body)));
+    return Response.json({ revision: "b".repeat(64), applies: "next loop start" });
+  };
+  await mount("#/settings/review?project=demo", fleet(trueConfig, null, true));
+  expect(adversaryPressed()).toEqual([["Off", "false"], ["High", "false"], ["Auto", "true"]]);
+  expect(adversaryLine()).toBe(AUTO_LINE);
+
+  fireEvent.click(adversaryRow().getByRole("button", { name: "High" }));
+  expect(adversaryPressed()).toEqual([["Off", "false"], ["High", "true"], ["Auto", "false"]]);
+  expect(adversaryLine()).toBe("A full pass on high-risk rounds only.");
+  expect(adversaryRow().getByText("Auto → High · applies at the next loop start")).toBeTruthy();
+
+  fireEvent.click(adversaryRow().getByRole("button", { name: "Auto" }));
+  expect(screen.queryByRole("region", { name: "Unsaved changes" })).toBeNull();
+  expect(adversaryLine()).toBe(AUTO_LINE);
+
+  fireEvent.click(adversaryRow().getByRole("button", { name: "High" }));
+  fireEvent.click(within(screen.getByRole("region", { name: "Unsaved changes" })).getByRole("button", { name: "Save" }));
+  const dialog = screen.getByRole("alertdialog", { name: "Save these changes?" });
+  expect(dialog.textContent).toContain("− adversary = true");
+  expect(dialog.textContent).toContain('+ adversary = "high"');
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+  await act(settle);
+  await act(settle);
+  expect(writes).toEqual([{ patch: { "review.adversary": "high" } }]);
 });

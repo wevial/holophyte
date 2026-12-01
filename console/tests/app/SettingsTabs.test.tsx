@@ -59,11 +59,9 @@ test("Review binds the four file keys and shows the absent review mode as Single
   }
   expect(row("Review rounds").getByRole("status").textContent).toBe("2");
   expect(row("Round cap").getByRole("status").textContent).toBe("4");
-  const adversary = row("Adversary").getByRole("switch", { name: "Adversary" });
-  expect(adversary.getAttribute("aria-checked")).toBe("true");
-  expect(adversary.textContent).toBe("");
-  fireEvent.click(adversary);
-  expect(adversary.getAttribute("aria-checked")).toBe("false");
+  expect(row("Adversary").getByRole("button", { name: "Auto" }).getAttribute("aria-pressed")).toBe("true");
+  fireEvent.click(row("Adversary").getByRole("button", { name: "Off" }));
+  expect(row("Adversary").getByRole("button", { name: "Off" }).getAttribute("aria-pressed")).toBe("true");
   expect(row("Review mode").getByRole("button", { name: "Single" }).getAttribute("aria-pressed")).toBe("true");
   expect(row("Review mode").getByText("default")).toBeTruthy();
 });
