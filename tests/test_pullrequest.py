@@ -52,6 +52,7 @@ from test_witness_turns import (  # noqa: E402
 
 import holophyte.cli.operator  # noqa: E402 - after the sys.path insert above
 import holophyte.loop.gates  # noqa: E402 - after the sys.path insert above
+import holophyte.loop.stop  # noqa: E402 - after the sys.path insert above
 import holophyte.pr.github  # noqa: E402 - after the sys.path insert above
 import holophyte.pr.pr_status  # noqa: E402 - after the sys.path insert above
 import holophyte.pr.pullrequest  # noqa: E402 - after the sys.path insert above
@@ -667,6 +668,14 @@ class MergeModePullRequestTests(MergeModeFixture):
                         filled.index("Style instructions"))
         self.assertEqual(filled.replace(part, ""), base)
 
+    def bare_origin(self):
+        bare = self.worktrees.parent / "origin.git"
+        self.git("init", "-q", "--bare", str(bare))
+        self.git("fetch", "-q", str(self.target), f"{BRANCH}:{BRANCH}",
+                 cwd=bare)
+        self.git("remote", "set-url", "origin", str(bare))
+        return bare
+
     def park_on_a_declined_nit_with_a_bare_origin(self):
         """A run parked on a declined nit at its approved sha, and the
         target's `origin` then pointed at a bare repository holding the
@@ -682,11 +691,7 @@ class MergeModePullRequestTests(MergeModeFixture):
         approved = self.git("rev-parse", BRANCH).strip()
         for path in self.api_dir.iterdir():
             path.unlink()
-        bare = self.worktrees.parent / "origin.git"
-        self.git("init", "-q", "--bare", str(bare))
-        self.git("fetch", "-q", str(self.target), f"{BRANCH}:{BRANCH}",
-                 cwd=bare)
-        self.git("remote", "set-url", "origin", str(bare))
+        bare = self.bare_origin()
         clone = self.worktrees.parent / "person"
         self.git("clone", "-q", "-b", BRANCH, str(bare), str(clone))
         self.git("config", "user.email", "person@example.invalid", cwd=clone)
@@ -878,6 +883,59 @@ class MergeModePullRequestTests(MergeModeFixture):
         self.assertEqual(
             self.read('SELECT "action" FROM interventions'
                       " WHERE action != 'migrate'"), [("babysit",)])
+
+    def pr_open_notes(self):
+        return [(run_id, text.splitlines()[0]) for run_id, text in self.read(
+            "SELECT runId, text FROM ledger WHERE text LIKE 'PR OPEN:%'"
+            " ORDER BY id")]
+
+    def test_a_resumed_park_on_the_same_pr_writes_no_second_pr_open_note(self):
+        self.configure('[merge]\nmode = "pr"\napprove = "human"\n')
+        self.fake_route()
+        first = self.provider()
+        self.loop(Commit("the scripted work"), APPROVE, Idle(""), provider=first)
+        self.bare_origin()
+        holophyte.cli.operator.babysit_ticket(
+            self.project, "KO-131", "sent back to the babysitter", out=io.StringIO())
+        second = self.provider()
+        self.loop(provider=second)
+
+        self.assertEqual(self.pr_open_notes(), [(1, f"PR OPEN: {self.URL}")])
+        self.assertEqual(sum("PR OPEN:" in body for _, body in first.comments), 1)
+        self.assertEqual(sum("PR OPEN:" in body for _, body in second.comments), 0)
+        self.assertEqual(
+            self.read("SELECT phase, prUrl, parkKind FROM runs WHERE id = 2"),
+            [("awaiting_merge_approval", self.URL, "pull_request")])
+        self.assertTrue(self.question().startswith(f"PR open: {self.URL}\n"))
+        self.assertEqual(
+            self.read("SELECT runId FROM runEvents WHERE kind = 'phase_change'"
+                      " AND summary LIKE '% -> awaiting_merge_approval: %'"
+                      " ORDER BY id"),
+            [(1,), (2,)])
+
+    def test_a_second_run_parking_on_a_different_pr_writes_its_own_pr_open_note(self):
+        self.configure('[merge]\nmode = "pr"\napprove = "human"\n')
+        self.fake_route()
+        self.loop(Commit("first"), APPROVE, Idle(""), provider=self.provider())
+        self.bare_origin()
+        holophyte.loop.stop.abort_command(
+            self.project, "KO-131", "fresh pr", provider=self.last_provider)
+        holophyte.cli.operator.requeue(
+            self.project, "KO-131", "fresh attempt", out=io.StringIO())
+        second_url = "https://github.com/example/repo/pull/8"
+        with patch.object(holophyte.pr.github, "create_pull_request",
+                          return_value=second_url):
+            self.loop(Commit("second"), APPROVE, Idle(""), provider=self.provider())
+
+        self.assertEqual(self.pr_open_notes(), [(1, f"PR OPEN: {self.URL}"),
+                                                (2, f"PR OPEN: {second_url}")])
+        self.assertEqual(sum(f"PR OPEN: {second_url}" in body
+                             for _, body in self.last_provider.comments), 1)
+        self.assertEqual(
+            self.read("SELECT id, phase, prUrl FROM runs ORDER BY id"),
+            [(1, "failed", self.URL),
+             (2, "awaiting_merge_approval", second_url)])
+
     def test_a_refused_push_is_an_infra_failure_with_no_pull_request(self):
         """The remote said no: the run ends as an infra failure naming the
         push, the branch and worktree are preserved, `gh` was never called
