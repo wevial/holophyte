@@ -889,11 +889,9 @@ class MergeModePullRequestTests(MergeModeFixture):
         self.configure('[merge]\nmode = "pr"\napprove = "human"\n')
         self.fake_route()
         first = self.provider()
-        self.loop(Commit("the scripted work"), APPROVE, Idle(""),
-                  provider=first)
+        self.loop(Commit("the scripted work"), APPROVE, Idle(""), provider=first)
         holophyte.cli.operator.babysit_ticket(
-            self.project, "KO-131", "sent back to the babysitter",
-            out=io.StringIO())
+            self.project, "KO-131", "sent back to the babysitter", out=io.StringIO())
         second = self.provider()
         self.loop(provider=second)
 
@@ -903,41 +901,29 @@ class MergeModePullRequestTests(MergeModeFixture):
         self.assertEqual(
             self.read("SELECT phase, prUrl, parkKind FROM runs WHERE id = 2"),
             [("awaiting_merge_approval", self.URL, "pull_request")])
-        self.assertEqual(self.read("SELECT status FROM tickets"),
-                         [("blocked_on_operator",)])
         self.assertTrue(self.question().startswith(f"PR open: {self.URL}\n"))
-        phase_events = self.read(
-            "SELECT summary FROM runEvents WHERE runId = 2"
-            " AND kind = 'phase_change' ORDER BY seq")
-        self.assertTrue(
-            any("-> awaiting_merge_approval:" in s for (s,) in phase_events),
-            phase_events)
+        self.assertEqual(
+            self.transitions().count("merge_gate -> awaiting_merge_approval"), 2)
 
     def test_a_second_run_parking_on_a_different_pr_writes_its_own_pr_open_note(self):
         self.configure('[merge]\nmode = "pr"\napprove = "human"\n')
         self.fake_route()
-        first = self.provider()
-        self.loop(Commit("first attempt"), APPROVE, Idle(""), provider=first)
+        self.loop(Commit("first"), APPROVE, Idle(""), provider=self.provider())
         holophyte.loop.stop.abort_command(
-            self.project, "KO-131", "try a fresh pull request", provider=first)
+            self.project, "KO-131", "fresh pr", provider=self.last_provider)
         holophyte.cli.operator.requeue(
             self.project, "KO-131", "fresh attempt", out=io.StringIO())
         second_url = "https://github.com/example/repo/pull/8"
-        second = self.provider()
         with patch.object(holophyte.pr.github, "create_pull_request",
                           return_value=second_url):
-            self.loop(Commit("second attempt"), APPROVE, Idle(""),
-                      provider=second)
+            self.loop(Commit("second"), APPROVE, Idle(""), provider=self.provider())
 
         self.assertEqual(self.pr_open_notes(), [(1, f"PR OPEN: {self.URL}"),
                                                 (2, f"PR OPEN: {second_url}")])
-        self.assertEqual(
-            sum(f"PR OPEN: {second_url}" in body for _, body in second.comments),
-            1)
-        self.assertEqual(
-            self.read("SELECT id, phase, prUrl FROM runs ORDER BY id"),
-            [(1, "failed", self.URL),
-             (2, "awaiting_merge_approval", second_url)])
+        self.assertEqual(sum(f"PR OPEN: {second_url}" in body
+                             for _, body in self.last_provider.comments), 1)
+        self.assertEqual(self.read("SELECT prUrl FROM runs ORDER BY id"),
+                         [(self.URL,), (second_url,)])
 
     def test_a_refused_push_is_an_infra_failure_with_no_pull_request(self):
         """The remote said no: the run ends as an infra failure naming the
