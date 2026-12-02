@@ -444,26 +444,19 @@ test("Merged opens on Today with Today, 2d and 7d controls, widens across hosts 
   await mountWeek("#/", daemons);
 
   const buttons = within(mergedRange()).getAllByRole("button");
-  expect(buttons.map((button) => [button.textContent, button.getAttribute("aria-pressed")])).toEqual([
-    ["Today", "true"],
-    ["2d", "false"],
-    ["7d", "false"],
-  ]);
-  expect(mergedEntries()).toEqual([["HOLO-30", "11:15"]]);
-  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("1");
-  expect(screen.getByRole("img", { name: "1 merged today" })).toBeTruthy();
-
-  await pickMergedRange("2d");
-  expect(buttons.map((button) => button.getAttribute("aria-pressed"))).toEqual(["false", "true", "false"]);
-  expect(mergedEntries()).toEqual([["HOLO-30", "11:15"], ["CROTON-29", "Tue 14:05"]]);
-  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("2");
-  expect(screen.getByRole("img", { name: "1 merged today" })).toBeTruthy();
-
-  await pickMergedRange("7d");
-  expect(buttons.map((button) => button.getAttribute("aria-pressed"))).toEqual(["false", "false", "true"]);
-  expect(mergedEntries()).toEqual([["HOLO-30", "11:15"], ["CROTON-29", "Tue 14:05"], ["HOLO-28", "Fri 09:30"]]);
-  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("3");
-  expect(screen.getByRole("img", { name: "1 merged today" })).toBeTruthy();
+  expect(buttons.map((button) => button.textContent)).toEqual(["Today", "2d", "7d"]);
+  const ranges: ["Today" | "2d" | "7d", string[], [string, string][]][] = [
+    ["Today", ["true", "false", "false"], [["HOLO-30", "11:15"]]],
+    ["2d", ["false", "true", "false"], [["HOLO-30", "11:15"], ["CROTON-29", "Tue 14:05"]]],
+    ["7d", ["false", "false", "true"], [["HOLO-30", "11:15"], ["CROTON-29", "Tue 14:05"], ["HOLO-28", "Fri 09:30"]]],
+  ];
+  for (const [label, pressed, rows] of ranges) {
+    if (label !== "Today") await pickMergedRange(label);
+    expect(buttons.map((button) => button.getAttribute("aria-pressed"))).toEqual(pressed);
+    expect(mergedEntries()).toEqual(rows);
+    expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe(String(rows.length));
+    expect(screen.getByRole("img", { name: "1 merged today" })).toBeTruthy();
+  }
 
   cleanup();
   await mountWeek("#/", daemons);
