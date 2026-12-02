@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { z } from "zod";
 import { pollPeers } from "../src/hooks/usePeers";
 import { mergeHosts } from "../src/lib/hosts";
-import type { Fetch, PollSchemas } from "../src/lib/poll";
+import { tokenedFetch, type Fetch, type PollSchemas } from "../src/lib/poll";
+import { forgetToken, storeToken } from "../src/lib/token";
 import type { Attention, HostStatus, Status } from "../src/lib/types";
 import { NO_ATTENTION, fixture, peersFetch } from "./harness";
 
@@ -116,4 +117,41 @@ test("a peer whose /status fails immediately does not wait for a slow /attention
     status: 503,
     project: "/srv/dev/second",
   });
+});
+
+test("an immediate /attention 401 is preserved when /status stalls to the deadline, driving needs_token and token_rejected", async () => {
+  const PEER = "http://second:7710";
+  const good = peersFetch(ORIGIN, {
+    [ORIGIN]: { status: working, attention: NO_ATTENTION },
+    [PEER]: { status: { ...working, host: "second", project: "/srv/dev/second" }, attention: NO_ATTENTION },
+  });
+  const stallingStatus: Fetch = (url, init) => {
+    if (url === `${PEER}/attention`) return Promise.resolve(new Response("Unauthorized", { status: 401 }));
+    if (url === `${PEER}/status`) {
+      return new Promise<Response>((_, reject) => {
+        const signal = init?.signal;
+        const fail = () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+        if (signal?.aborted) return fail();
+        signal?.addEventListener("abort", fail, { once: true });
+      });
+    }
+    return good(url, init);
+  };
+
+  localStorage.clear();
+  try {
+    const bare = await pollPeers(ORIGIN, [], { fetch: tokenedFetch(stallingStatus) }, 50, unchecked);
+    expect(bare[1]).toMatchObject({ address: "second:7710", base: PEER, ok: false, status: 401, token_sent: false });
+    const bareHosts = mergeHosts([], bare, 1000);
+    expect(bareHosts[1]).toMatchObject({ error: null, needs_token: true, token_rejected: false });
+
+    storeToken("second:7710", "stale-secret");
+    const carried = await pollPeers(ORIGIN, [], { fetch: tokenedFetch(stallingStatus) }, 50, unchecked);
+    expect(carried[1]).toMatchObject({ address: "second:7710", base: PEER, ok: false, status: 401, token_sent: true });
+    const carriedHosts = mergeHosts([], carried, 2000);
+    expect(carriedHosts[1]).toMatchObject({ error: null, needs_token: true, token_rejected: true });
+  } finally {
+    forgetToken("second:7710");
+    localStorage.clear();
+  }
 });

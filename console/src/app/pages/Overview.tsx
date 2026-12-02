@@ -101,7 +101,7 @@ export function Overview() {
   const since = mergedSince(view.now, picked.back);
   const { hosts: everyHost } = useConsolePeers();
   const log = useDayLedger(view.hosts, view.now, deps);
-  const week = useMergedSince(view.hosts.filter((host) => host.status != null), localMonday(view.now), deps.fetch).rows;
+  const week = useMergedSince(view.hosts.filter((host) => host.status != null), localMonday(view.now), deps.fetch);
   const today = useTodayShipped(view.hosts, deps.fetch);
   const ranged = useMergedSince(view.hosts, since, deps.fetch, view.project, everyHost);
   const colours = projectColours(view.hosts);
@@ -118,9 +118,9 @@ export function Overview() {
   const anyProjectless = view.hosts.some(isConfirmedProjectless);
   const allProjectless = view.hosts.length > 0 && view.hosts.every(isConfirmedProjectless);
   const mergedLoaded = loaded || today.answered || anyProjectless;
-  const merged = since == null ? view.mergedToday : combineMerges(ranged.rows, [...today.known, ...week], since);
+  const merged = since == null ? view.mergedToday : combineMerges(ranged.rows, [...today.known, ...week.rows], since);
   const mergedSettled = since == null
-    ? (loaded || today.answered || allProjectless) && today.settled
+    ? merged.length > 0 || ((loaded || today.answered || allProjectless) && today.settled)
     : mergedLoaded && ranged.settled;
   const mergedUnavailable = mergedSettled && since != null && !ranged.complete && merged.length === 0;
   const mergedPartial = mergedSettled && since != null && !ranged.complete && merged.length > 0;
@@ -186,7 +186,7 @@ export function Overview() {
         </div>
         <div data-overview-column="landed" className="contents min-[1680px]:col-start-2 min-[1680px]:row-start-1 min-[1680px]:flex min-[1680px]:min-w-0 min-[1680px]:flex-col min-[1680px]:gap-10">
           <div ref={weekBars} className="relative z-20 col-start-2 row-span-full hidden min-w-0 self-start min-[1200px]:sticky min-[1200px]:top-(--column-top) min-[1200px]:block min-[1680px]:static min-[1680px]:z-auto min-[1680px]:self-auto">
-            <WeekBars rows={week} now={view.now} colours={colours} />
+            <WeekBars rows={week.completeRows} now={view.now} colours={colours} />
           </div>
           <div className="col-start-1 row-start-2 mt-10 min-w-0 min-[1680px]:mt-0">
             <Section

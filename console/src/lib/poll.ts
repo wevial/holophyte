@@ -199,6 +199,11 @@ async function pollProject<B extends PollBodies>(
   }
 }
 
+type Settled = { ok: true; value: unknown } | { ok: false; reason: unknown };
+
+const isUnauthorized = (reason: unknown): reason is AnswerError =>
+  reason instanceof AnswerError && reason.status === 401;
+
 /** One round trip to the daemon at `base`: its root `/status` and
  *  `/attention`; when the status is a host's, each registered project's
  *  own two under its prefix, side by side. A project the registry cannot
@@ -208,12 +213,23 @@ async function pollProject<B extends PollBodies>(
 export async function pollDaemon<B extends PollBodies>(base: string, fetchImpl: Fetch, signal: AbortSignal | undefined, schemas: PollSchemas<B>): Promise<DaemonAnswer<B>> {
   const url = `${base}/status`;
   const attentionUrl = `${base}/attention`;
-  const statusPromise = fetchJson<unknown>(fetchImpl, url, undefined, signal);
-  const attentionPromise = fetchJson<unknown>(fetchImpl, attentionUrl, undefined, signal).then(
+  const statusPromise: Promise<Settled> = fetchJson<unknown>(fetchImpl, url, undefined, signal).then(
     (value) => ({ ok: true as const, value }),
     (reason: unknown) => ({ ok: false as const, reason }),
   );
-  const body = await statusPromise;
+  const attentionPromise: Promise<Settled> = fetchJson<unknown>(fetchImpl, attentionUrl, undefined, signal).then(
+    (value) => ({ ok: true as const, value }),
+    (reason: unknown) => ({ ok: false as const, reason }),
+  );
+  const first = await new Promise<{ kind: "auth"; reason: AnswerError } | { kind: "status"; result: Settled }>((resolve) => {
+    void statusPromise.then((result) => resolve({ kind: "status", result }));
+    void attentionPromise.then((result) => {
+      if (!result.ok && isUnauthorized(result.reason)) resolve({ kind: "auth", reason: result.reason });
+    });
+  });
+  if (first.kind === "auth") throw first.reason;
+  if (!first.result.ok) throw first.result.reason;
+  const body = first.result.value;
   if (!isHostBody(body)) {
     const status = parseAt(schemas.status, body, url);
     const attentionResult = await attentionPromise;

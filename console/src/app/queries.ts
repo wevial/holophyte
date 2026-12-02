@@ -518,6 +518,7 @@ const WEEK_PAGE = 200;
 interface ShippedRange {
   rows: ShippedWireRow[];
   complete: boolean;
+  completeRows: ShippedWireRow[] | null;
 }
 
 function mergeWireRows(fresh: ShippedWireRow[], prior: ShippedWireRow[] | undefined): ShippedWireRow[] {
@@ -529,8 +530,9 @@ function mergeWireRows(fresh: ShippedWireRow[], prior: ShippedWireRow[] | undefi
 
 /** `base`'s merged `/shipped` rows, newest first, paged back until a page
  *  reaches past `since` or the ledger ends. Keeps received and prior rows
- *  marked incomplete on a continuation failure or 404; throws on a first-page
- *  error so cached pages stay intact. */
+ *  marked incomplete on a continuation failure or 404 while keeping only
+ *  complete snapshots in `completeRows`; throws on a first-page error so
+ *  cached pages stay intact. */
 async function shippedSince(
   fetch: Fetch,
   base: string,
@@ -545,21 +547,32 @@ async function shippedSince(
       page = await routeOrNone(fetch, shippedUrl(base, WEEK_PAGE, before), shippedSchema);
     } catch (failure) {
       if (before == null) throw failure;
-      return { rows: mergeWireRows(rows, prior?.rows), complete: false };
+      return {
+        rows: mergeWireRows(rows, prior?.rows),
+        complete: false,
+        completeRows: prior?.completeRows ?? null,
+      };
     }
-    if (page == null) return { rows: mergeWireRows(rows, prior?.rows), complete: false };
+    if (page == null) {
+      return {
+        rows: mergeWireRows(rows, prior?.rows),
+        complete: false,
+        completeRows: before == null ? null : rows,
+      };
+    }
     rows.push(...page.rows);
     const oldest = page.rows.at(-1);
     if (page.next_before == null || oldest == null || oldest.ended_ms < since) {
-      return { rows, complete: true };
+      return { rows, complete: true, completeRows: rows };
     }
     before = page.next_before;
   }
 }
 
 /** Every host's merges at or after `since`, newest first; idle when `since`
- *  is null. `settled` is whether every asked host completed its first attempt,
- *  and `complete` is whether every host answered completely (or is a confirmed
+ *  is null. `completeRows` holds each host's last complete snapshot alone;
+ *  `settled` is whether every asked host completed its first attempt, and
+ *  `complete` is whether every host answered completely (or is a confirmed
  *  projectless host daemon) with no unqueried unnamed project in scope across
  *  `fleet`. */
 export function useMergedSince(
@@ -568,7 +581,7 @@ export function useMergedSince(
   fetch: Fetch,
   project?: string,
   fleet: HostRecord<PollBodies>[] = hosts,
-): { rows: ShippedRow[]; settled: boolean; complete: boolean } {
+): { rows: ShippedRow[]; completeRows: ShippedRow[]; settled: boolean; complete: boolean } {
   const asked = since == null ? [] : hosts.filter((host) => !isHostRoot(host));
   const path = shippedUrl("", WEEK_PAGE);
   const results = useQueries({
@@ -579,17 +592,24 @@ export function useMergedSince(
       staleTime: POLL_INTERVAL_MS,
     })),
   });
-  if (since == null) return { rows: [], settled: false, complete: false };
+  if (since == null) return { rows: [], completeRows: [], settled: false, complete: false };
   const rows = asked.flatMap((host, index) => {
     const data = results[index]?.data;
     return data ? tagRows(host, data.rows) : [];
   });
+  const completeRows = asked.flatMap((host, index) => {
+    const data = results[index]?.data?.completeRows;
+    return data ? tagRows(host, data) : [];
+  });
+  const inRange = (tagged: ShippedRow[]) =>
+    mergedRows(tagged)
+      .filter((row) => row.ended_ms >= since)
+      .sort((a, b) => b.ended_ms - a.ended_ms || b.id - a.id);
   const rootsComplete = hosts.every((host) => !isHostRoot(host) || isConfirmedProjectless(host))
     && fleet.every((host) => !hasUnnamedProject(host, project));
   return {
-    rows: mergedRows(rows)
-      .filter((row) => row.ended_ms >= since)
-      .sort((a, b) => b.ended_ms - a.ended_ms || b.id - a.id),
+    rows: inRange(rows),
+    completeRows: inRange(completeRows),
     settled: hosts.length > 0 && results.every((result) => result.isFetched),
     complete:
       hosts.length > 0
