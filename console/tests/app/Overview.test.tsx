@@ -1116,3 +1116,138 @@ test("a host daemon advertising both a named and an unnamed project marks All pr
   expect(within(mergedRegion()).getByText("Nothing merged in the last 7 days.")).toBeTruthy();
   expect(within(mergedRegion()).queryByRole("alert")?.textContent ?? null).toBeNull();
 });
+
+test("with a confirmed projectless host and a peer whose attention fails, Merged keeps the range control usable while Today waits for the peer's first shipped read", async () => {
+  const makeFleet = (shipped: () => Promise<Response> | Response): Fetch => async (url) => {
+    if (url === `${DEMO}/peers`) return Response.json({ self: "writer-host:7710", peers: ["writer-host:7711"] });
+    if (url === `${DEMO}/status`) return Response.json({ ...hostFixture, now: WEDNESDAY, projects: [] });
+    if (url === `${DEMO}/attention`) return new Response("unavailable", { status: 503 });
+    if (url === `${WRITER}/status`) return Response.json({ ...working, project: "/srv/dev/croton", runs: [], queued: [] });
+    if (url === `${WRITER}/attention`) return new Response("unavailable", { status: 503 });
+    if (url.startsWith(`${WRITER}/shipped?`)) return shipped();
+    return new Response("not found", { status: 404 });
+  };
+
+  const pending: (() => void)[] = [];
+  const withMerge = makeFleet(() => new Promise<Response>((resolve) => {
+    pending.push(() => resolve(Response.json({ rows: [merged(111, "CROTON-111", on(14, 11, 15))], next_before: null, limit: 50 })));
+  }));
+
+  try {
+    await mountWeek("#/", withMerge);
+    expect(pending).toHaveLength(1);
+    expect(within(mergedRange()).getByRole("button", { name: "Today" }).getAttribute("aria-pressed")).toBe("true");
+    expect(mergedRegion().querySelector("[data-count]")?.textContent ?? null).toBeNull();
+    expect(within(mergedRegion()).queryByText("Nothing merged yet today.")?.textContent ?? null).toBeNull();
+    expect(mergedEntries()).toEqual([]);
+
+    for (const resolve of pending.splice(0)) resolve();
+    for (let round = 0; round < 4; round += 1) await act(settle);
+    expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("1");
+    expect(mergedEntries()).toEqual([["CROTON-111", "11:15"]]);
+    expect(within(mergedRegion()).queryByText("Nothing merged yet today.")?.textContent ?? null).toBeNull();
+  } finally {
+    for (const resolve of pending.splice(0)) resolve();
+  }
+  cleanup();
+
+  const pendingEmpty: (() => void)[] = [];
+  const withEmpty = makeFleet(() => new Promise<Response>((resolve) => {
+    pendingEmpty.push(() => resolve(Response.json({ rows: [], next_before: null, limit: 50 })));
+  }));
+  try {
+    await mountWeek("#/", withEmpty);
+    expect(pendingEmpty).toHaveLength(1);
+    expect(within(mergedRange()).getByRole("button", { name: "Today" }).getAttribute("aria-pressed")).toBe("true");
+    expect(mergedRegion().querySelector("[data-count]")?.textContent ?? null).toBeNull();
+    expect(within(mergedRegion()).queryByText("Nothing merged yet today.")?.textContent ?? null).toBeNull();
+
+    for (const resolve of pendingEmpty.splice(0)) resolve();
+    for (let round = 0; round < 4; round += 1) await act(settle);
+    expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("0");
+    expect(within(mergedRegion()).getByText("Nothing merged yet today.")).toBeTruthy();
+  } finally {
+    for (const resolve of pendingEmpty.splice(0)) resolve();
+  }
+  cleanup();
+
+  await mountWeek("#/", makeFleet(() => new Response("unavailable", { status: 503 })));
+  expect(within(mergedRange()).getByRole("button", { name: "Today" }).getAttribute("aria-pressed")).toBe("true");
+  expect(mergedRegion().querySelector("[data-count]")?.textContent ?? null).toBeNull();
+  expect(within(mergedRegion()).queryByText("Nothing merged yet today.")?.textContent ?? null).toBeNull();
+  await pickMergedRange("7d");
+  expect(mergedRegion().querySelector("[data-count]")?.textContent ?? null).toBeNull();
+  expect(within(mergedRegion()).queryByText("Nothing merged in the last 7 days.")?.textContent ?? null).toBeNull();
+  expect(within(mergedRegion()).getByRole("alert").textContent).toBe("Could not load merge history.");
+});
+
+test("in a project scope, an unnamed registry entry matching that project on an otherwise out-of-scope peer marks 2d and 7d incomplete without querying that peer's shipped routes", async () => {
+  const lotusEntry = { ...hostFixture.projects[0]!, name: "lotus", path: "/srv/dev/lotus", host: "writer-2", runs: [] };
+  const unnamedCroton = { ...hostFixture.projects[0]!, name: null, path: "/another/croton", host: "writer-2", runs: [], error: "bad config" };
+  const unnamedOther = { ...hostFixture.projects[0]!, name: null, path: "/another/broken", host: "writer-2", runs: [], error: "bad config" };
+  const makeScopedFleet = (peerProjects: HostStatus["projects"], demoRows: ShippedRow[], peerShippedAsked: string[]): Fetch => {
+    const origin = {
+      status: { ...working, project: "/srv/dev/croton", runs: [], queued: [] },
+      attention: { level: "none", now: WEDNESDAY, project: "/srv/dev/croton", items: [] },
+    };
+    return async (url) => {
+      if (url === `${DEMO}/peers`) return Response.json({ self: "writer-host:7710", peers: ["writer-host:7711"] });
+      if (url === `${DEMO}/status`) return Response.json(origin.status);
+      if (url === `${DEMO}/attention`) return Response.json(origin.attention);
+      if (url.startsWith(`${DEMO}/shipped?`)) return Response.json({ rows: demoRows, next_before: null, limit: 200 });
+      if (url === `${WRITER}/status`) return Response.json({ ...hostFixture, now: WEDNESDAY, projects: peerProjects });
+      if (url === `${WRITER}/attention`) return Response.json({ level: "none", now: WEDNESDAY, items: [] });
+      if (url.startsWith(`${WRITER}/`) && url.includes("/shipped?")) {
+        peerShippedAsked.push(url);
+        return Response.json({ rows: [], next_before: null, limit: 200 });
+      }
+      for (const entry of peerProjects) {
+        if (entry.name == null) continue;
+        const prefix = `${WRITER}/projects/${entry.name}`;
+        if (url === `${prefix}/status`) return Response.json({ ...working, project: entry.path, host: "writer-2", runs: [], queued: [] });
+        if (url === `${prefix}/attention`) return Response.json({ level: "none", now: WEDNESDAY, project: entry.path, items: [] });
+      }
+      return new Response("not found", { status: 404 });
+    };
+  };
+
+  const askedNamedPeer: string[] = [];
+  await mountWeek("#/?project=croton", makeScopedFleet([lotusEntry, unnamedCroton], [], askedNamedPeer));
+  for (const [label, empty] of [
+    ["2d", "Nothing merged in the last 2 days."],
+    ["7d", "Nothing merged in the last 7 days."],
+  ] as const) {
+    await pickMergedRange(label);
+    expect(mergedRegion().querySelector("[data-count]")?.textContent ?? null).toBeNull();
+    expect(within(mergedRegion()).queryByText(empty)?.textContent ?? null).toBeNull();
+    expect(within(mergedRegion()).getByRole("alert").textContent).toBe("Could not load merge history.");
+  }
+  expect(askedNamedPeer).toEqual([]);
+  cleanup();
+
+  const askedPartialPeer: string[] = [];
+  await mountWeek("#/?project=croton", makeScopedFleet([lotusEntry, unnamedCroton], [merged(112, "CROTON-112", on(13, 14, 5))], askedPartialPeer));
+  await pickMergedRange("7d");
+  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("1");
+  expect(mergedEntries()).toEqual([["CROTON-112", "Tue 14:05"]]);
+  expect(within(mergedRegion()).getByText("Could not load full merge history.")).toBeTruthy();
+  expect(askedPartialPeer).toEqual([]);
+  cleanup();
+
+  const askedUnrelatedPeer: string[] = [];
+  await mountWeek("#/?project=croton", makeScopedFleet([lotusEntry, unnamedOther], [], askedUnrelatedPeer));
+  await pickMergedRange("7d");
+  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("0");
+  expect(within(mergedRegion()).getByText("Nothing merged in the last 7 days.")).toBeTruthy();
+  expect(within(mergedRegion()).queryByRole("alert")?.textContent ?? null).toBeNull();
+  expect(askedUnrelatedPeer).toEqual([]);
+  cleanup();
+
+  const askedUnnamedOnlyPeer: string[] = [];
+  await mountWeek("#/?project=croton", makeScopedFleet([unnamedCroton], [], askedUnnamedOnlyPeer));
+  await pickMergedRange("7d");
+  expect(mergedRegion().querySelector("[data-count]")?.textContent ?? null).toBeNull();
+  expect(within(mergedRegion()).queryByText("Nothing merged in the last 7 days.")?.textContent ?? null).toBeNull();
+  expect(within(mergedRegion()).getByRole("alert").textContent).toBe("Could not load merge history.");
+  expect(askedUnnamedOnlyPeer).toEqual([]);
+});

@@ -475,12 +475,12 @@ function hasUnnamedProject(host: HostRecord<PollBodies>, project?: string): bool
 }
 
 /** Each host's `/shipped` page: `rows` from answering queries only, `known`
- *  including last good pages retained across a refresh failure, and whether
- *  any host has answered. */
+ *  including last good pages retained across a refresh failure, whether any
+ *  host has answered, and whether every asked host completed its first read. */
 export function useTodayShipped(
   hosts: HostRecord<PollBodies>[],
   fetch: Fetch,
-): { rows: ShippedRow[]; known: ShippedRow[]; answered: boolean } {
+): { rows: ShippedRow[]; known: ShippedRow[]; answered: boolean; settled: boolean } {
   const asked = hosts.filter((host) => !isHostRoot(host));
   const path = shippedUrl("", SHIPPED_PAGE, undefined, "merged");
   const results = useQueries({
@@ -499,7 +499,12 @@ export function useTodayShipped(
     const data = results[index]?.data;
     return data ? tagRows(host, data.rows) : [];
   });
-  return { rows, known, answered: results.some((result) => result.data !== undefined) };
+  return {
+    rows,
+    known,
+    answered: results.some((result) => result.data !== undefined),
+    settled: hosts.length > 0 && results.every((result) => result.isFetched),
+  };
 }
 
 /** Every host's merges since local midnight before `now`, newest first:
@@ -555,12 +560,14 @@ async function shippedSince(
 /** Every host's merges at or after `since`, newest first; idle when `since`
  *  is null. `settled` is whether every asked host completed its first attempt,
  *  and `complete` is whether every host answered completely (or is a confirmed
- *  projectless host daemon) with no unqueried unnamed project in scope. */
+ *  projectless host daemon) with no unqueried unnamed project in scope across
+ *  `fleet`. */
 export function useMergedSince(
   hosts: HostRecord<PollBodies>[],
   since: number | null,
   fetch: Fetch,
   project?: string,
+  fleet: HostRecord<PollBodies>[] = hosts,
 ): { rows: ShippedRow[]; settled: boolean; complete: boolean } {
   const asked = since == null ? [] : hosts.filter((host) => !isHostRoot(host));
   const path = shippedUrl("", WEEK_PAGE);
@@ -577,9 +584,8 @@ export function useMergedSince(
     const data = results[index]?.data;
     return data ? tagRows(host, data.rows) : [];
   });
-  const rootsComplete = hosts.every((host) =>
-    isHostRoot(host) ? isConfirmedProjectless(host) : !hasUnnamedProject(host, project),
-  );
+  const rootsComplete = hosts.every((host) => !isHostRoot(host) || isConfirmedProjectless(host))
+    && fleet.every((host) => !hasUnnamedProject(host, project));
   return {
     rows: mergedRows(rows)
       .filter((row) => row.ended_ms >= since)

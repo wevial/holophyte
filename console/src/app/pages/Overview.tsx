@@ -99,13 +99,13 @@ export function Overview() {
   const [range, setRange] = useState<MergedRange>("today");
   const picked = MERGED_RANGES.find((option) => option.value === range) ?? MERGED_RANGES[0];
   const since = mergedSince(view.now, picked.back);
+  const { hosts: everyHost } = useConsolePeers();
   const log = useDayLedger(view.hosts, view.now, deps);
   const week = useMergedSince(view.hosts.filter((host) => host.status != null), localMonday(view.now), deps.fetch).rows;
   const today = useTodayShipped(view.hosts, deps.fetch);
-  const ranged = useMergedSince(view.hosts, since, deps.fetch, view.project);
+  const ranged = useMergedSince(view.hosts, since, deps.fetch, view.project, everyHost);
   const colours = projectColours(view.hosts);
   const origin = useContext(OriginContext);
-  const { hosts: everyHost } = useConsolePeers();
   const peers = usePeerList(origin, everyHost.length === 0, deps);
   const asking = firstLoadLine(view.hosts, origin, peers);
   const loaded = asking == null;
@@ -115,10 +115,13 @@ export function Overview() {
   const running = liveRuns(lanes, view.now);
   const witnesses = witnessLines(lanes, view.now);
   const waiting = waitingRows(view.hosts, view.pullRequests, view.now);
-  const projectlessReady = view.hosts.some(isConfirmedProjectless);
-  const mergedLoaded = loaded || today.answered || projectlessReady;
+  const anyProjectless = view.hosts.some(isConfirmedProjectless);
+  const allProjectless = view.hosts.length > 0 && view.hosts.every(isConfirmedProjectless);
+  const mergedLoaded = loaded || today.answered || anyProjectless;
   const merged = since == null ? view.mergedToday : combineMerges(ranged.rows, [...today.known, ...week], since);
-  const mergedSettled = mergedLoaded && (since == null || ranged.settled);
+  const mergedSettled = since == null
+    ? (loaded || today.answered || allProjectless) && today.settled
+    : mergedLoaded && ranged.settled;
   const mergedUnavailable = mergedSettled && since != null && !ranged.complete && merged.length === 0;
   const mergedPartial = mergedSettled && since != null && !ranged.complete && merged.length > 0;
   const mergedReady = mergedSettled && !mergedUnavailable;
