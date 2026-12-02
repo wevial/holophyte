@@ -1397,3 +1397,70 @@ test("a continuation 503 drops that host from This week on initial load and keep
   expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("222");
   expect(within(mergedRegion()).getByText("Could not load full merge history.")).toBeTruthy();
 });
+
+test("a complete empty 7d response overrides earlier Today and This week cache without stale rows or N more, while an incomplete peer still fills in with a notice", async () => {
+  const crotonEntry = { ...hostFixture.projects[0]!, name: "croton", path: "/srv/dev/croton", host: "writer-2", runs: [] };
+  const initialCroton = mergesOn(500, "CROTON", 4, on(14, 14, 0));
+  const demoMerge = merged(600, "HOLO-600", on(14, 12, 0));
+  let crotonRows: ShippedRow[] = initialCroton;
+  let failCrotonToday = false;
+  let failDemoRanged = false;
+  let demoRows: ShippedRow[] = [];
+
+  const fetch: Fetch = async (url) => {
+    if (url === `${DEMO}/peers`) return Response.json({ self: "writer-host:7710", peers: ["writer-host:7711"] });
+    if (url === `${DEMO}/status`) return Response.json({ ...working, project: "/srv/dev/holophyte", runs: [], queued: [] });
+    if (url === `${DEMO}/attention`) return Response.json({ level: "none", now: WEDNESDAY, project: "/srv/dev/holophyte", items: [] });
+    if (url.startsWith(`${DEMO}/shipped?`)) {
+      if (failDemoRanged && url.includes("limit=200")) return new Response("unavailable", { status: 503 });
+      return Response.json({ rows: demoRows, next_before: null, limit: 200 });
+    }
+    if (url === `${WRITER}/status`) return Response.json({ ...hostFixture, now: WEDNESDAY, projects: [crotonEntry] });
+    if (url === `${WRITER}/attention`) return Response.json({ level: "none", now: WEDNESDAY, items: [] });
+    if (url === `${WRITER}/projects/croton/status`) return Response.json({ ...working, project: "/srv/dev/croton", host: "writer-2", runs: [], queued: [] });
+    if (url === `${WRITER}/projects/croton/attention`) return Response.json({ level: "none", now: WEDNESDAY, project: "/srv/dev/croton", items: [] });
+    if (url.startsWith(`${WRITER}/projects/croton/shipped?`)) {
+      if (failCrotonToday && url.includes("limit=50")) return new Response("unavailable", { status: 503 });
+      return Response.json({ rows: crotonRows, next_before: null, limit: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const queries = await mountWeek("#/", fetch);
+  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("4");
+  expect(within(mergedRegion()).getByRole("link", { name: "1 more" })).toBeTruthy();
+
+  crotonRows = [];
+  await pickMergedRange("7d");
+  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("0");
+  expect(mergedEntries()).toEqual([]);
+  expect(within(mergedRegion()).getByText("Nothing merged in the last 7 days.")).toBeTruthy();
+  expect(within(mergedRegion()).queryByRole("link", { name: /more$/ })).toBeNull();
+  expect(within(mergedRegion()).queryByText("Could not load full merge history.")).toBeNull();
+  expect(within(mergedRegion()).queryByRole("alert")).toBeNull();
+
+  failCrotonToday = true;
+  await act(async () => {
+    await queries.refetchQueries();
+    await settle();
+  });
+  for (let round = 0; round < 4; round += 1) await act(settle);
+  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("0");
+  expect(mergedEntries()).toEqual([]);
+  expect(within(mergedRegion()).getByText("Nothing merged in the last 7 days.")).toBeTruthy();
+  expect(within(mergedRegion()).queryByRole("link", { name: /more$/ })).toBeNull();
+  expect(within(mergedRegion()).queryByText("Could not load full merge history.")).toBeNull();
+  expect(within(mergedRegion()).queryByRole("alert")).toBeNull();
+
+  demoRows = [demoMerge];
+  failDemoRanged = true;
+  await act(async () => {
+    await queries.refetchQueries();
+    await settle();
+  });
+  for (let round = 0; round < 4; round += 1) await act(settle);
+  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("1");
+  expect(mergedEntries()).toEqual([["HOLO-600", "12:00"]]);
+  expect(within(mergedRegion()).queryByRole("link", { name: /more$/ })).toBeNull();
+  expect(within(mergedRegion()).getByText("Could not load full merge history.")).toBeTruthy();
+});

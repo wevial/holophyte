@@ -571,17 +571,18 @@ async function shippedSince(
 
 /** Every host's merges at or after `since`, newest first; idle when `since`
  *  is null. `completeRows` holds each host's last complete snapshot alone;
- *  `settled` is whether every asked host completed its first attempt, and
- *  `complete` is whether every host answered completely (or is a confirmed
- *  projectless host daemon) with no unqueried unnamed project in scope across
- *  `fleet`. */
+ *  `incompleteBases` names asked hosts whose latest ranged read is missing,
+ *  failed or incomplete; `settled` is whether every asked host completed its
+ *  first attempt, and `complete` is whether every host answered completely
+ *  (or is a confirmed projectless host daemon) with no unqueried unnamed
+ *  project in scope across `fleet`. */
 export function useMergedSince(
   hosts: HostRecord<PollBodies>[],
   since: number | null,
   fetch: Fetch,
   project?: string,
   fleet: HostRecord<PollBodies>[] = hosts,
-): { rows: ShippedRow[]; completeRows: ShippedRow[]; settled: boolean; complete: boolean } {
+): { rows: ShippedRow[]; completeRows: ShippedRow[]; incompleteBases: Set<string>; settled: boolean; complete: boolean } {
   const asked = since == null ? [] : hosts.filter((host) => !isHostRoot(host));
   const path = shippedUrl("", WEEK_PAGE);
   const results = useQueries({
@@ -592,7 +593,7 @@ export function useMergedSince(
       staleTime: POLL_INTERVAL_MS,
     })),
   });
-  if (since == null) return { rows: [], completeRows: [], settled: false, complete: false };
+  if (since == null) return { rows: [], completeRows: [], incompleteBases: new Set(), settled: false, complete: false };
   const rows = asked.flatMap((host, index) => {
     const data = results[index]?.data;
     return data ? tagRows(host, data.rows) : [];
@@ -601,6 +602,14 @@ export function useMergedSince(
     const data = results[index]?.data?.completeRows;
     return data ? tagRows(host, data) : [];
   });
+  const incompleteBases = new Set(
+    asked
+      .filter((_, index) => {
+        const result = results[index];
+        return !(result?.status === "success" && result.data.complete);
+      })
+      .map((host) => host.base),
+  );
   const inRange = (tagged: ShippedRow[]) =>
     mergedRows(tagged)
       .filter((row) => row.ended_ms >= since)
@@ -610,11 +619,9 @@ export function useMergedSince(
   return {
     rows: inRange(rows),
     completeRows: inRange(completeRows),
+    incompleteBases,
     settled: hosts.length > 0 && results.every((result) => result.isFetched),
-    complete:
-      hosts.length > 0
-      && rootsComplete
-      && results.every((result) => result.status === "success" && result.data.complete),
+    complete: hosts.length > 0 && rootsComplete && incompleteBases.size === 0,
   };
 }
 

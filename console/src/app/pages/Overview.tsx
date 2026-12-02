@@ -34,12 +34,19 @@ function mergedSince(now: number, back: number | null): number | null {
   return new Date(day.getFullYear(), day.getMonth(), day.getDate() - back).getTime();
 }
 
-function combineMerges(primary: ShippedRow[], known: ShippedRow[], since: number): ShippedRow[] {
+function combineMerges(
+  primary: ShippedRow[],
+  known: ShippedRow[],
+  since: number,
+  fallbackBases: ReadonlySet<string>,
+): ShippedRow[] {
+  if (fallbackBases.size === 0) return primary;
   const keyOf = (row: ShippedRow) => `${row.daemon ?? ""}:${row.id}`;
   const seen = new Set(primary.map(keyOf));
   const extras: ShippedRow[] = [];
   for (const row of mergedRows(known)) {
     if (row.ended_ms < since) continue;
+    if (row.daemon == null || !fallbackBases.has(row.daemon)) continue;
     const key = keyOf(row);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -118,7 +125,7 @@ export function Overview() {
   const anyProjectless = view.hosts.some(isConfirmedProjectless);
   const allProjectless = view.hosts.length > 0 && view.hosts.every(isConfirmedProjectless);
   const mergedLoaded = loaded || today.answered || anyProjectless;
-  const merged = since == null ? view.mergedToday : combineMerges(ranged.rows, [...today.known, ...week.rows], since);
+  const merged = since == null ? view.mergedToday : combineMerges(ranged.rows, [...today.known, ...week.rows], since, ranged.incompleteBases);
   const mergedSettled = since == null
     ? merged.length > 0 || ((loaded || today.answered || allProjectless) && today.settled)
     : mergedLoaded && ranged.settled;

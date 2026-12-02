@@ -201,8 +201,74 @@ async function pollProject<B extends PollBodies>(
 
 type Settled = { ok: true; value: unknown } | { ok: false; reason: unknown };
 
+type ParsedStatus<B extends PollBodies> =
+  | { kind: "project"; status: B["status"] }
+  | { kind: "host"; host: B["host"] };
+
+type RootOutcome =
+  | { kind: "failed"; reason: unknown }
+  | { kind: "both"; status: unknown; attention: Settled };
+
 const isUnauthorized = (reason: unknown): reason is AnswerError =>
   reason instanceof AnswerError && reason.status === 401;
+
+function parseStatusBody<B extends PollBodies>(body: unknown, url: string, schemas: PollSchemas<B>): ParsedStatus<B> {
+  if (!isHostBody(body)) return { kind: "project", status: parseAt(schemas.status, body, url) };
+  return { kind: "host", host: parseAt(schemas.host, body, url) };
+}
+
+function failedWithIdentity<B extends PollBodies>(parsed: ParsedStatus<B>, failure: unknown): DaemonAnswer<B> {
+  return parsed.kind === "project"
+    ? { kind: "failed", project: parsed.status.project, ...pollFailure(failure) }
+    : { kind: "failed", host: parsed.host, ...pollFailure(failure) };
+}
+
+function settleRoot(statusPromise: Promise<Settled>, attentionPromise: Promise<Settled>): Promise<RootOutcome> {
+  return new Promise<RootOutcome>((resolve) => {
+    let status: Settled | undefined;
+    let attention: Settled | undefined;
+    let firstFailed: "status" | "attention" | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (timer != null) clearTimeout(timer);
+      if (status == null) {
+        resolve({ kind: "failed", reason: (attention as { ok: false; reason: unknown }).reason });
+        return;
+      }
+      if (!status.ok) {
+        if (attention != null && !attention.ok) {
+          if (isUnauthorized(attention.reason)) return resolve({ kind: "failed", reason: attention.reason });
+          if (isUnauthorized(status.reason)) return resolve({ kind: "failed", reason: status.reason });
+          if (firstFailed === "attention") return resolve({ kind: "failed", reason: attention.reason });
+        }
+        resolve({ kind: "failed", reason: status.reason });
+        return;
+      }
+      resolve({ kind: "both", status: status.value, attention: attention! });
+    };
+    const onFailure = (which: "status" | "attention", reason: unknown) => {
+      firstFailed ??= which;
+      if (which === "status" && isUnauthorized(reason)) {
+        finish();
+        return;
+      }
+      if (!done && timer == null) timer = setTimeout(finish, 0);
+    };
+    void statusPromise.then((result) => {
+      status = result;
+      if (attention != null) finish();
+      else if (!result.ok) onFailure("status", result.reason);
+    });
+    void attentionPromise.then((result) => {
+      attention = result;
+      if (status != null) finish();
+      else if (!result.ok) onFailure("attention", result.reason);
+    });
+  });
+}
 
 /** One round trip to the daemon at `base`: its root `/status` and
  *  `/attention`; when the status is a host's, each registered project's
@@ -221,39 +287,30 @@ export async function pollDaemon<B extends PollBodies>(base: string, fetchImpl: 
     (value) => ({ ok: true as const, value }),
     (reason: unknown) => ({ ok: false as const, reason }),
   );
-  const first = await new Promise<{ kind: "auth"; reason: AnswerError } | { kind: "status"; result: Settled }>((resolve) => {
-    void statusPromise.then((result) => resolve({ kind: "status", result }));
-    void attentionPromise.then((result) => {
-      if (!result.ok && isUnauthorized(result.reason)) resolve({ kind: "auth", reason: result.reason });
-    });
-  });
-  if (first.kind === "auth") throw first.reason;
-  if (!first.result.ok) throw first.result.reason;
-  const body = first.result.value;
-  if (!isHostBody(body)) {
-    const status = parseAt(schemas.status, body, url);
-    const attentionResult = await attentionPromise;
-    if (!attentionResult.ok) {
-      return { kind: "failed", project: status.project, ...pollFailure(attentionResult.reason) };
-    }
-    try {
-      return { kind: "project", status, attention: parseAt(schemas.attention, attentionResult.value, attentionUrl) };
-    } catch (failure) {
-      return { kind: "failed", project: status.project, ...pollFailure(failure) };
-    }
+  const root = await settleRoot(statusPromise, attentionPromise);
+  if (root.kind === "failed") throw root.reason;
+  let parsed: ParsedStatus<B>;
+  try {
+    parsed = parseStatusBody(root.status, url, schemas);
+  } catch (statusParseError) {
+    if (!root.attention.ok) throw root.attention.reason;
+    throw statusParseError;
   }
-  const host = parseAt(schemas.host, body, url);
-  const attentionResult = await attentionPromise;
-  if (!attentionResult.ok) {
-    return { kind: "failed", host, ...pollFailure(attentionResult.reason) };
+  if (!root.attention.ok) return failedWithIdentity(parsed, root.attention.reason);
+  if (parsed.kind === "project") {
+    try {
+      return { kind: "project", status: parsed.status, attention: parseAt(schemas.attention, root.attention.value, attentionUrl) };
+    } catch (failure) {
+      return failedWithIdentity(parsed, failure);
+    }
   }
   let attention: B["hostAttention"];
   try {
-    attention = parseAt(schemas.hostAttention, attentionResult.value, attentionUrl);
+    attention = parseAt(schemas.hostAttention, root.attention.value, attentionUrl);
   } catch (failure) {
-    return { kind: "failed", host, ...pollFailure(failure) };
+    return failedWithIdentity(parsed, failure);
   }
-  const named = host.projects.filter((project): project is HostProject & { name: string } => project.name != null);
+  const named = parsed.host.projects.filter((project): project is HostProject & { name: string } => project.name != null);
   const projects = await Promise.all(named.map((project) => pollProject(base, project, fetchImpl, signal, schemas)));
-  return { kind: "host", host, attention, projects };
+  return { kind: "host", host: parsed.host, attention, projects };
 }
