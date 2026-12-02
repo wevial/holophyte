@@ -245,9 +245,10 @@ test("an immediate /attention 401 is reported promptly when /status is stalled, 
 
 test("an /attention 401 is reported when /status returns JSON that fails schema validation, driving needs_token and token_rejected", async () => {
   const PEER = "http://second:7710";
+  const validAttention = { ...NO_ATTENTION, project: "/srv/dev/second" };
   const good = peersFetch(ORIGIN, {
     [ORIGIN]: { status: working, attention: NO_ATTENTION },
-    [PEER]: { status: { ...working, host: "second", project: "/srv/dev/second" }, attention: NO_ATTENTION },
+    [PEER]: { status: { ...working, host: "second", project: "/srv/dev/second" }, attention: validAttention },
   });
   const badStatusBody = { project: 42 };
   const makeFetch = (attentionResponse: () => Promise<Response>): Fetch => (url, init) => {
@@ -258,8 +259,14 @@ test("an /attention 401 is reported when /status returns JSON that fails schema 
 
   localStorage.clear();
   try {
-    const schemaOnly = await pollPeers(ORIGIN, [], { fetch: makeFetch(() => Promise.resolve(Response.json(NO_ATTENTION))) }, 2_000, strictSchemas);
-    expect(schemaOnly[1]).toMatchObject({ address: "second:7710", base: PEER, ok: false, contract_error: true });
+    const schemaOnly = await pollPeers(ORIGIN, [], { fetch: makeFetch(() => Promise.resolve(Response.json(validAttention))) }, 2_000, strictSchemas);
+    expect(schemaOnly[1]).toMatchObject({
+      address: "second:7710",
+      base: PEER,
+      ok: false,
+      contract_error: true,
+      error: `Response contract mismatch: ${PEER}/status at project`,
+    });
 
     const immediate401 = makeFetch(() => Promise.resolve(new Response("Unauthorized", { status: 401 })));
     const bare = await pollPeers(ORIGIN, [], { fetch: tokenedFetch(immediate401) }, 2_000, strictSchemas);
