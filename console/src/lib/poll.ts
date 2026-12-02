@@ -156,11 +156,12 @@ export function pollFailure(failure: unknown): PollFailure {
 export type ProjectAnswer<B extends PollBodies> = { name: string; path: string } & (({ ok: true } & PollAnswer<B>) | PollFailure);
 
 /** What one daemon answered: a project daemon's two bodies at its root,
- *  or a host daemon's root `/status` and `/attention` with each project's
- *  own answers. */
+ *  a host daemon's root `/status` and `/attention` with each project's
+ *  own answers, or a failure that preserves valid `/status` identity. */
 export type DaemonAnswer<B extends PollBodies> =
   | ({ kind: "project" } & PollAnswer<B>)
-  | { kind: "host"; host: B["host"]; attention: B["hostAttention"]; projects: ProjectAnswer<B>[] };
+  | { kind: "host"; host: B["host"]; attention: B["hostAttention"]; projects: ProjectAnswer<B>[] }
+  | ({ kind: "failed"; project?: string; host?: B["host"] } & PollFailure);
 
 /** Whether a root `/status` body is a host daemon's: a `projects` list
  *  where a project daemon names its one `project`. */
@@ -207,15 +208,33 @@ async function pollProject<B extends PollBodies>(
 export async function pollDaemon<B extends PollBodies>(base: string, fetchImpl: Fetch, signal: AbortSignal | undefined, schemas: PollSchemas<B>): Promise<DaemonAnswer<B>> {
   const url = `${base}/status`;
   const attentionUrl = `${base}/attention`;
-  const [body, attentionBody] = await Promise.all([
+  const [statusResult, attentionResult] = await Promise.allSettled([
     fetchJson<unknown>(fetchImpl, url, undefined, signal),
     fetchJson<unknown>(fetchImpl, attentionUrl, undefined, signal),
   ]);
+  if (statusResult.status === "rejected") throw statusResult.reason;
+  const body = statusResult.value;
   if (!isHostBody(body)) {
-    return { kind: "project", status: parseAt(schemas.status, body, url), attention: parseAt(schemas.attention, attentionBody, attentionUrl) };
+    const status = parseAt(schemas.status, body, url);
+    if (attentionResult.status === "rejected") {
+      return { kind: "failed", project: status.project, ...pollFailure(attentionResult.reason) };
+    }
+    try {
+      return { kind: "project", status, attention: parseAt(schemas.attention, attentionResult.value, attentionUrl) };
+    } catch (failure) {
+      return { kind: "failed", project: status.project, ...pollFailure(failure) };
+    }
   }
   const host = parseAt(schemas.host, body, url);
-  const attention = parseAt(schemas.hostAttention, attentionBody, attentionUrl);
+  if (attentionResult.status === "rejected") {
+    return { kind: "failed", host, ...pollFailure(attentionResult.reason) };
+  }
+  let attention: B["hostAttention"];
+  try {
+    attention = parseAt(schemas.hostAttention, attentionResult.value, attentionUrl);
+  } catch (failure) {
+    return { kind: "failed", host, ...pollFailure(failure) };
+  }
   const named = host.projects.filter((project): project is HostProject & { name: string } => project.name != null);
   const projects = await Promise.all(named.map((project) => pollProject(base, project, fetchImpl, signal, schemas)));
   return { kind: "host", host, attention, projects };

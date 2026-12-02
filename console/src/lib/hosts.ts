@@ -1,6 +1,6 @@
 import { isSupervisorStale, isStale } from "./derive";
 import type { PollBodies, PollFailure, ProjectAnswer } from "./poll";
-import type { AttentionItem, HostStatus, Status } from "./types";
+import type { AttentionItem, HostProject, HostStatus, Status } from "./types";
 
 /** One project the console polls, at the base its routes hang off: a
  *  project daemon (the origin that served the page, then each address
@@ -34,6 +34,8 @@ export interface HostRecord<B extends PollBodies> {
   /** Under a host daemon: the last poll's failure was the daemon's root,
    *  not this project alone. */
   root_failed?: boolean;
+  /** Under a host daemon: whether the last poll received a valid root `/status`. */
+  root_status_ok?: boolean;
   root_seen_ms?: number;
   /** The last good `/status`, kept beside a later error. */
   status: B["status"] | null;
@@ -123,7 +125,7 @@ export function baseOf(address: string): string {
 export type PollResult<B extends PollBodies> =
   | { address: string; base: string; ok: true; status: B["status"]; attention: B["attention"] }
   | { address: string; base: string; ok: true; host: B["host"]; host_attention: B["hostAttention"]; projects: ProjectAnswer<B>[] }
-  | ({ address: string; base: string } & PollFailure);
+  | ({ address: string; base: string; project?: string; host?: B["host"] } & PollFailure);
 
 /** The project a host serves, from its last good `/status`. */
 export function hostProject(status: Pick<Status, "project"> | null): string | null {
@@ -186,12 +188,47 @@ export function mergeHosts<B extends PollBodies>(previous: HostRecord<B>[], resu
   return results.flatMap((result): HostRecord<B>[] => {
     const { address, base } = result;
     if (!result.ok) {
+      if (result.host != null) {
+        const named = result.host.projects.filter((project): project is HostProject & { name: string } => project.name != null);
+        if (named.length === 0) {
+          const before = byKey.get(address);
+          return [{
+            ...failed({ key: address, address, base }, result, before, now),
+            name: null,
+            project: null,
+            host_status: result.host,
+            host_attention: before?.host_attention ?? null,
+            root_failed: true,
+            root_status_ok: true,
+          }];
+        }
+        return named.map((project) => {
+          const where = { key: projectBase(address, project.name), address, base: projectBase(base, project.name) };
+          const before = byKey.get(where.key);
+          return {
+            ...failed(where, result, before, now),
+            name: project.name,
+            project: before?.project ?? project.path,
+            host_status: result.host,
+            host_attention: before?.host_attention ?? null,
+            root_failed: true,
+            root_status_ok: true,
+          };
+        });
+      }
       const had = previous.filter((host) => host.address === address);
-      if (had.length === 0) return [failed({ key: address, address, base }, result, undefined, now)];
-      return had.map((before) => ({ ...failed({ key: before.key, address, base: before.base }, result, before, now), root_failed: before.host_status != null }));
+      if (had.length === 0) {
+        return [{ ...failed({ key: address, address, base }, result, undefined, now), project: result.project ?? null }];
+      }
+      return had.map((before) => ({
+        ...failed({ key: before.key, address, base: before.base }, result, before, now),
+        project: before.project ?? result.project ?? null,
+        root_failed: before.host_status != null,
+        ...(before.host_status != null ? { root_status_ok: false } : {}),
+      }));
     }
     if (!("host" in result)) return [answered({ key: address, address, base }, result, now)];
-    const root = { host_status: result.host, host_attention: result.host_attention, root_failed: false, root_seen_ms: now };
+    const root = { host_status: result.host, host_attention: result.host_attention, root_failed: false, root_status_ok: true, root_seen_ms: now };
     if (result.projects.length === 0) {
       return [{
         key: address, address, base, label: address, name: null, project: null, status: null, attention: null,

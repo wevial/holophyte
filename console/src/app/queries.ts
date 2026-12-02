@@ -460,22 +460,40 @@ export function usePeerList(origin: string, enabled: boolean, deps: { fetch: Fet
   return data ?? null;
 }
 
-/** Each host's last good `/shipped` page and whether any host has answered it. */
-export function useTodayShipped(hosts: HostRecord<PollBodies>[], fetch: Fetch): { rows: ShippedRow[]; answered: boolean } {
+function isHostRoot(host: HostRecord<PollBodies>): boolean {
+  return host.host_status != null && host.name == null;
+}
+
+function isConfirmedProjectless(host: HostRecord<PollBodies>): boolean {
+  return isHostRoot(host) && host.host_status!.projects.length === 0 && (host.root_status_ok ?? !host.root_failed);
+}
+
+/** Each host's `/shipped` page: `rows` from answering queries only, `known`
+ *  including last good pages retained across a refresh failure, and whether
+ *  any host has answered. */
+export function useTodayShipped(
+  hosts: HostRecord<PollBodies>[],
+  fetch: Fetch,
+): { rows: ShippedRow[]; known: ShippedRow[]; answered: boolean } {
+  const asked = hosts.filter((host) => !isHostRoot(host));
   const path = shippedUrl("", SHIPPED_PAGE, undefined, "merged");
   const results = useQueries({
-    queries: hosts.map((host) => ({
+    queries: asked.map((host) => ({
       queryKey: routeKey(host.base, path),
       queryFn: () => fetchRoute(fetch, `${host.base}${path}`, shippedSchema),
       refetchInterval: POLL_INTERVAL_MS,
       staleTime: POLL_INTERVAL_MS,
     })),
   });
-  const rows = hosts.flatMap((host, index) => {
+  const rows = asked.flatMap((host, index) => {
+    const result = results[index];
+    return result?.status === "success" ? tagRows(host, result.data.rows) : [];
+  });
+  const known = asked.flatMap((host, index) => {
     const data = results[index]?.data;
     return data ? tagRows(host, data.rows) : [];
   });
-  return { rows, answered: results.some((result) => result.data !== undefined) };
+  return { rows, known, answered: results.some((result) => result.data !== undefined) };
 }
 
 /** Every host's merges since local midnight before `now`, newest first:
@@ -486,36 +504,63 @@ export function useMergedToday(hosts: HostRecord<PollBodies>[], now: number, fet
 
 const WEEK_PAGE = 200;
 
+interface ShippedRange {
+  rows: ShippedWireRow[];
+  complete: boolean;
+}
+
+function mergeWireRows(fresh: ShippedWireRow[], prior: ShippedWireRow[] | undefined): ShippedWireRow[] {
+  if (!prior || prior.length === 0) return fresh;
+  const seen = new Set(fresh.map((row) => row.id));
+  const extras = prior.filter((row) => !seen.has(row.id));
+  return extras.length === 0 ? fresh : [...fresh, ...extras];
+}
+
 /** `base`'s merged `/shipped` rows, newest first, paged back until a page
- *  reaches past `since` or the ledger ends; null when the daemon lacks the route. */
-async function shippedSince(fetch: Fetch, base: string, since: number): Promise<ShippedWireRow[] | null> {
+ *  reaches past `since` or the ledger ends. Keeps received and prior rows
+ *  marked incomplete on a continuation failure or 404; throws on a first-page
+ *  error so cached pages stay intact. */
+async function shippedSince(
+  fetch: Fetch,
+  base: string,
+  since: number,
+  prior?: ShippedRange,
+): Promise<ShippedRange> {
   const rows: ShippedWireRow[] = [];
   let before: number | undefined;
   for (;;) {
-    const page = await routeOrNone(fetch, shippedUrl(base, WEEK_PAGE, before), shippedSchema);
-    if (page == null) return before == null ? null : rows;
+    let page: z.infer<typeof shippedSchema> | null;
+    try {
+      page = await routeOrNone(fetch, shippedUrl(base, WEEK_PAGE, before), shippedSchema);
+    } catch (failure) {
+      if (before == null) throw failure;
+      return { rows: mergeWireRows(rows, prior?.rows), complete: false };
+    }
+    if (page == null) return { rows: mergeWireRows(rows, prior?.rows), complete: false };
     rows.push(...page.rows);
     const oldest = page.rows.at(-1);
-    if (page.next_before == null || oldest == null || oldest.ended_ms < since) return rows;
+    if (page.next_before == null || oldest == null || oldest.ended_ms < since) {
+      return { rows, complete: true };
+    }
     before = page.next_before;
   }
 }
 
 /** Every host's merges at or after `since`, newest first; idle when `since`
- *  is null, and a host without `/shipped`, or whose read failed, adds none.
- *  `settled` is whether every host asked has completed its first attempt, and
- *  `complete` is whether every host asked has a cached answer. */
+ *  is null. `settled` is whether every asked host completed its first attempt,
+ *  and `complete` is whether every host either answered completely or is a
+ *  confirmed projectless host daemon. */
 export function useMergedSince(
   hosts: HostRecord<PollBodies>[],
   since: number | null,
   fetch: Fetch,
 ): { rows: ShippedRow[]; settled: boolean; complete: boolean } {
-  const asked = since == null ? [] : hosts;
+  const asked = since == null ? [] : hosts.filter((host) => !isHostRoot(host));
   const path = shippedUrl("", WEEK_PAGE);
   const results = useQueries({
     queries: asked.map((host) => ({
       queryKey: [...routeKey(host.base, path), since],
-      queryFn: () => shippedSince(fetch, host.base, since!),
+      queryFn: ({ client, queryKey }) => shippedSince(fetch, host.base, since!, client.getQueryData<ShippedRange>(queryKey)),
       refetchInterval: POLL_INTERVAL_MS,
       staleTime: POLL_INTERVAL_MS,
     })),
@@ -523,14 +568,18 @@ export function useMergedSince(
   if (since == null) return { rows: [], settled: false, complete: false };
   const rows = asked.flatMap((host, index) => {
     const data = results[index]?.data;
-    return data ? tagRows(host, data) : [];
+    return data ? tagRows(host, data.rows) : [];
   });
+  const rootsComplete = hosts.every((host) => !isHostRoot(host) || isConfirmedProjectless(host));
   return {
     rows: mergedRows(rows)
       .filter((row) => row.ended_ms >= since)
       .sort((a, b) => b.ended_ms - a.ended_ms || b.id - a.id),
-    settled: results.length > 0 && results.every((result) => result.isFetched),
-    complete: results.length > 0 && results.every((result) => result.data !== undefined),
+    settled: hosts.length > 0 && results.every((result) => result.isFetched),
+    complete:
+      hosts.length > 0
+      && rootsComplete
+      && results.every((result) => result.status === "success" && result.data.complete),
   };
 }
 

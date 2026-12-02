@@ -34,10 +34,16 @@ export async function pollPeers<B extends PollBodies>(
     let pending = inFlight.get(address);
     if (!pending) {
       pending = pollDaemon(base, deps.fetch, signal, schemas).then(
-        (answer): PollResult<B> =>
-          answer.kind === "host"
-            ? { address, base, ok: true, host: answer.host, host_attention: answer.attention, projects: answer.projects }
-            : { address, base, ok: true, status: answer.status, attention: answer.attention },
+        (answer): PollResult<B> => {
+          if (answer.kind === "host") {
+            return { address, base, ok: true, host: answer.host, host_attention: answer.attention, projects: answer.projects };
+          }
+          if (answer.kind === "project") {
+            return { address, base, ok: true, status: answer.status, attention: answer.attention };
+          }
+          const { kind: _kind, ...failure } = answer;
+          return { address, base, ...failure };
+        },
         (failure: unknown): PollResult<B> => ({ address, base, ...pollFailure(failure) }),
       );
       inFlight.set(address, pending);

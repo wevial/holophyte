@@ -116,7 +116,7 @@ export function Overview() {
   const witnesses = witnessLines(lanes, view.now);
   const waiting = waitingRows(view.hosts, view.pullRequests, view.now);
   const mergedLoaded = loaded || today.answered;
-  const merged = since == null ? view.mergedToday : combineMerges(ranged.rows, [...today.rows, ...week], since);
+  const merged = since == null ? view.mergedToday : combineMerges(ranged.rows, [...today.known, ...week], since);
   const mergedSettled = mergedLoaded && (since == null || ranged.settled);
   const mergedUnavailable = mergedSettled && since != null && !ranged.complete && merged.length === 0;
   const mergedPartial = mergedSettled && since != null && !ranged.complete && merged.length > 0;
