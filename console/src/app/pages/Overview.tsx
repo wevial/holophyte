@@ -9,7 +9,7 @@ import { FirstLoad, Notices } from "../components/Notices";
 import { PullRequestGlyph, waitingRows, WaitingRows } from "../components/PrLane";
 import { laneGroups, liveRuns, RunningRows, WorkerDots, witnessLines } from "../components/RunLane";
 import { Section } from "../components/Section";
-import { Segmented, type SegmentedOption } from "../components/Segmented";
+import { Segmented } from "../components/Segmented";
 import { STATE_ICONS, TONE_TEXT } from "../components/StateDot";
 import { WeekBars } from "../components/WeekBars";
 import { firstLoadLine, noticeLines, silentHosts, staleConsole, tokenWanted } from "../notices";
@@ -18,26 +18,18 @@ import { localMonday, useDayLedger, useMergedSince, usePeerList } from "../queri
 import { keepScope, OriginContext, PollDepsContext, useConsolePeers, type ScopeSearch } from "../scope";
 import type { Tone } from "../state";
 
-type MergedRange = "today" | "2d" | "7d";
+const MERGED_RANGES = [
+  { value: "today", label: "Today", back: null, empty: "Nothing merged yet today." },
+  { value: "2d", label: "2d", back: 1, empty: "Nothing merged in the last 2 days." },
+  { value: "7d", label: "7d", back: 6, empty: "Nothing merged in the last 7 days." },
+] as const;
 
-const MERGED_RANGES: readonly SegmentedOption<MergedRange>[] = [
-  { value: "today", label: "Today" },
-  { value: "2d", label: "2d" },
-  { value: "7d", label: "7d" },
-];
+type MergedRange = (typeof MERGED_RANGES)[number]["value"];
 
-const MERGED_BACK: Record<Exclude<MergedRange, "today">, number> = { "2d": 1, "7d": 6 };
-
-const MERGED_EMPTY: Record<MergedRange, string> = {
-  today: "Nothing merged yet today.",
-  "2d": "Nothing merged in the last 2 days.",
-  "7d": "Nothing merged in the last 7 days.",
-};
-
-function mergedSince(now: number, range: MergedRange): number | null {
-  if (range === "today") return null;
+function mergedSince(now: number, back: number | null): number | null {
+  if (back == null) return null;
   const day = new Date(now);
-  return new Date(day.getFullYear(), day.getMonth(), day.getDate() - MERGED_BACK[range]).getTime();
+  return new Date(day.getFullYear(), day.getMonth(), day.getDate() - back).getTime();
 }
 
 function Glyph({ children, className = "" }: { children: ReactNode; className?: string }) {
@@ -88,9 +80,10 @@ export function Overview() {
   const view = useOverview();
   const deps = useContext(PollDepsContext);
   const [range, setRange] = useState<MergedRange>("today");
+  const picked = MERGED_RANGES.find((option) => option.value === range) ?? MERGED_RANGES[0];
   const log = useDayLedger(view.hosts, view.now, deps);
   const week = useMergedSince(view.hosts, localMonday(view.now), deps.fetch);
-  const ranged = useMergedSince(view.hosts, mergedSince(view.now, range), deps.fetch);
+  const ranged = useMergedSince(view.hosts, mergedSince(view.now, picked.back), deps.fetch);
   const colours = projectColours(view.hosts);
   const origin = useContext(OriginContext);
   const { hosts: everyHost } = useConsolePeers();
@@ -171,7 +164,7 @@ export function Overview() {
             <Section
               label="Merged"
               count={shown(merged.length)}
-              empty={MERGED_EMPTY[range]}
+              empty={picked.empty}
               aside={loaded ? (
                 <span className="inline-flex items-center gap-3 py-1">
                   {more > 0 && (
