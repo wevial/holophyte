@@ -267,12 +267,14 @@ async function mountWeek(hash: string, fetchImpl: Fetch, now = WEDNESDAY) {
   window.location.hash = hash;
   const fake = fakeDeps(fetchImpl);
   fake.clock.now = now;
+  const queries = consoleQueryClient();
   render(
-    <QueryClientProvider client={consoleQueryClient()}>
+    <QueryClientProvider client={queries}>
       <ConsoleApp base={DEMO} pollDeps={fake.deps} />
     </QueryClientProvider>,
   );
   for (let round = 0; round < 6; round += 1) await act(settle);
+  return queries;
 }
 
 const weekTotal = () => within(screen.getByRole("heading", { name: "This week" }).parentElement!).getByText(/merged$/).textContent;
@@ -607,4 +609,164 @@ test("an uncached 2d or 7d selection stays uncounted with no empty line until ev
     for (const resolvers of pending.values()) for (const resolve of resolvers) resolve();
     pending.clear();
   }
+});
+
+test("with one scoped daemon whose attention fails, Merged still shows the range control, today's rows and N more link once shipped answers", async () => {
+  const rows = [
+    merged(84, "HOLO-84", on(14, 14, 0)),
+    merged(83, "HOLO-83", on(14, 13, 0)),
+    merged(82, "HOLO-82", on(14, 12, 0)),
+    merged(81, "HOLO-81", on(14, 11, 0)),
+    merged(80, "HOLO-80", on(13, 15, 30)),
+    merged(79, "HOLO-79", on(9, 10, 0)),
+  ];
+  const polls = peersFetch(DEMO, {
+    [DEMO]: {
+      status: { ...working, project: "/srv/dev/holophyte", runs: [], queued: [] },
+      attention: { level: "none", now: WEDNESDAY, project: "/srv/dev/holophyte", items: [] },
+    },
+  });
+  await mountWeek("#/", async (url, init) => {
+    if (url === `${DEMO}/attention`) return new Response("unavailable", { status: 503 });
+    if (url.startsWith(`${DEMO}/shipped?`)) return Response.json({ rows, next_before: null, limit: 200 });
+    return polls(url, init);
+  });
+
+  expect(within(mergedRange()).getByRole("button", { name: "Today" }).getAttribute("aria-pressed")).toBe("true");
+  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("4");
+  expect(mergedEntries()).toEqual([["HOLO-84", "14:00"], ["HOLO-83", "13:00"], ["HOLO-82", "12:00"]]);
+  expect(within(mergedRegion()).getByRole("link", { name: "1 more" }).getAttribute("href")).toBe("/#/runs?state=merged&range=today");
+
+  await pickMergedRange("2d");
+  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("5");
+  expect(within(mergedRegion()).getByRole("link", { name: "2 more" }).getAttribute("href")).toBe("/#/runs?state=merged&range=2d");
+
+  await pickMergedRange("7d");
+  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("6");
+  expect(within(mergedRegion()).getByRole("link", { name: "3 more" }).getAttribute("href")).toBe("/#/runs?state=merged&range=7d");
+});
+
+test("a failing peer retrying its shipped read in 2d or 7d does not hide healthy peers' rows, count or N more link", async () => {
+  const base = weekFleet({
+    [DEMO]: [[
+      merged(94, "HOLO-94", on(14, 11, 0)),
+      merged(93, "HOLO-93", on(13, 18, 0)),
+      merged(92, "HOLO-92", on(13, 15, 0)),
+      merged(91, "HOLO-91", on(13, 10, 0)),
+      merged(90, "HOLO-90", on(9, 9, 30)),
+    ]],
+  });
+  let holdWriter = false;
+  let writerRetries = 0;
+  const pending: (() => void)[] = [];
+  const queries = await mountWeek("#/", async (url, init) => {
+    if (url.startsWith(`${WRITER}/shipped?limit=200`)) {
+      if (!holdWriter) return new Response("unavailable", { status: 503 });
+      writerRetries += 1;
+      await new Promise<void>((resolve) => pending.push(resolve));
+      return new Response("unavailable", { status: 503 });
+    }
+    return base(url, init);
+  });
+
+  try {
+    for (const [label, count, more] of [
+      ["2d", "4", "1 more"],
+      ["7d", "5", "2 more"],
+    ] as const) {
+      holdWriter = false;
+      await pickMergedRange(label);
+      expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe(count);
+      expect(mergedEntries()).toEqual([["HOLO-94", "11:00"], ["HOLO-93", "Tue 18:00"], ["HOLO-92", "Tue 15:00"]]);
+      expect(within(mergedRegion()).getByRole("link", { name: more }).getAttribute("href")).toBe(`/#/runs?state=merged&range=${label}`);
+
+      holdWriter = true;
+      const before = writerRetries;
+      act(() => {
+        void queries.refetchQueries();
+      });
+      await act(settle);
+      await act(settle);
+      expect(writerRetries).toBeGreaterThan(before);
+      expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe(count);
+      expect(mergedEntries()).toEqual([["HOLO-94", "11:00"], ["HOLO-93", "Tue 18:00"], ["HOLO-92", "Tue 15:00"]]);
+      expect(within(mergedRegion()).getByRole("link", { name: more }).getAttribute("href")).toBe(`/#/runs?state=merged&range=${label}`);
+
+      for (const resolve of pending.splice(0)) resolve();
+      for (let round = 0; round < 4; round += 1) await act(settle);
+    }
+  } finally {
+    for (const resolve of pending.splice(0)) resolve();
+  }
+});
+
+test("a failed 2d or 7d history read preserves known in-range merges and never reports unavailable history as empty", async () => {
+  const singleDaemon = (rows: ShippedRow[]) => {
+    let failShipped = false;
+    const polls = peersFetch(DEMO, {
+      [DEMO]: {
+        status: { ...working, project: "/srv/dev/holophyte", runs: [], queued: [] },
+        attention: { level: "none", now: WEDNESDAY, project: "/srv/dev/holophyte", items: [] },
+      },
+    });
+    const fetch: Fetch = async (url, init) => {
+      if (url.startsWith(`${DEMO}/shipped?`)) {
+        if (failShipped) return new Response("unavailable", { status: 503 });
+        return Response.json({ rows, next_before: null, limit: 200 });
+      }
+      return polls(url, init);
+    };
+    return { fetch, setFail: (next: boolean) => { failShipped = next; } };
+  };
+
+  const withMerge = singleDaemon([merged(95, "HOLO-95", on(14, 11, 15))]);
+  const withMergeQueries = await mountWeek("#/", withMerge.fetch);
+  expect(screen.getByRole("img", { name: "1 merged today" })).toBeTruthy();
+  expect(mergedEntries()).toEqual([["HOLO-95", "11:15"]]);
+
+  withMerge.setFail(true);
+  for (const [label, empty] of [
+    ["2d", "Nothing merged in the last 2 days."],
+    ["7d", "Nothing merged in the last 7 days."],
+  ] as const) {
+    await pickMergedRange(label);
+    expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("1");
+    expect(mergedEntries()).toEqual([["HOLO-95", "11:15"]]);
+    expect(within(mergedRegion()).queryByText(empty)).toBeNull();
+    expect(within(mergedRegion()).getByText("Could not load full merge history.")).toBeTruthy();
+    expect(screen.getByRole("img", { name: "1 merged today" })).toBeTruthy();
+  }
+  withMerge.setFail(false);
+  await act(async () => {
+    await withMergeQueries.refetchQueries();
+    await settle();
+  });
+  for (let round = 0; round < 4; round += 1) await act(settle);
+  expect(within(mergedRegion()).queryByText("Could not load full merge history.")).toBeNull();
+  cleanup();
+
+  const emptyDaemon = singleDaemon([]);
+  const queries = await mountWeek("#/", emptyDaemon.fetch);
+  expect(within(mergedRegion()).getByText("Nothing merged yet today.")).toBeTruthy();
+
+  emptyDaemon.setFail(true);
+  for (const [label, empty] of [
+    ["2d", "Nothing merged in the last 2 days."],
+    ["7d", "Nothing merged in the last 7 days."],
+  ] as const) {
+    await pickMergedRange(label);
+    expect(mergedRegion().querySelector("[data-count]")).toBeNull();
+    expect(within(mergedRegion()).queryByText(empty)).toBeNull();
+    expect(within(mergedRegion()).getByRole("alert").textContent).toBe("Could not load merge history.");
+  }
+
+  emptyDaemon.setFail(false);
+  await act(async () => {
+    await queries.refetchQueries();
+    await settle();
+  });
+  for (let round = 0; round < 4; round += 1) await act(settle);
+  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("0");
+  expect(within(mergedRegion()).getByText("Nothing merged in the last 7 days.")).toBeTruthy();
+  expect(within(mergedRegion()).queryByRole("alert")).toBeNull();
 });

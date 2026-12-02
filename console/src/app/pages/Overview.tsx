@@ -14,9 +14,11 @@ import { STATE_ICONS, TONE_TEXT } from "../components/StateDot";
 import { WeekBars } from "../components/WeekBars";
 import { firstLoadLine, noticeLines, silentHosts, staleConsole, tokenWanted } from "../notices";
 import { useOverview } from "../overview";
-import { localMonday, useDayLedger, useMergedSince, usePeerList } from "../queries";
+import { localMonday, useDayLedger, useMergedSince, usePeerList, useTodayShipped } from "../queries";
 import { keepScope, OriginContext, PollDepsContext, useConsolePeers, type ScopeSearch } from "../scope";
 import type { Tone } from "../state";
+import { mergedRows } from "../../lib/shipped";
+import type { ShippedRow } from "../../lib/types";
 
 const MERGED_RANGES = [
   { value: "today", label: "Today", back: null, empty: "Nothing merged yet today." },
@@ -30,6 +32,21 @@ function mergedSince(now: number, back: number | null): number | null {
   if (back == null) return null;
   const day = new Date(now);
   return new Date(day.getFullYear(), day.getMonth(), day.getDate() - back).getTime();
+}
+
+function combineMerges(primary: ShippedRow[], known: ShippedRow[], since: number): ShippedRow[] {
+  const keyOf = (row: ShippedRow) => `${row.daemon ?? ""}:${row.id}`;
+  const seen = new Set(primary.map(keyOf));
+  const extras: ShippedRow[] = [];
+  for (const row of mergedRows(known)) {
+    if (row.ended_ms < since) continue;
+    const key = keyOf(row);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    extras.push(row);
+  }
+  if (extras.length === 0) return primary;
+  return [...primary, ...extras].sort((a, b) => b.ended_ms - a.ended_ms || b.id - a.id);
 }
 
 function Glyph({ children, className = "" }: { children: ReactNode; className?: string }) {
@@ -81,9 +98,11 @@ export function Overview() {
   const deps = useContext(PollDepsContext);
   const [range, setRange] = useState<MergedRange>("today");
   const picked = MERGED_RANGES.find((option) => option.value === range) ?? MERGED_RANGES[0];
+  const since = mergedSince(view.now, picked.back);
   const log = useDayLedger(view.hosts, view.now, deps);
   const week = useMergedSince(view.hosts.filter((host) => host.status != null), localMonday(view.now), deps.fetch).rows;
-  const ranged = useMergedSince(view.hosts, mergedSince(view.now, picked.back), deps.fetch);
+  const today = useTodayShipped(view.hosts, deps.fetch);
+  const ranged = useMergedSince(view.hosts, since, deps.fetch);
   const colours = projectColours(view.hosts);
   const origin = useContext(OriginContext);
   const { hosts: everyHost } = useConsolePeers();
@@ -96,8 +115,12 @@ export function Overview() {
   const running = liveRuns(lanes, view.now);
   const witnesses = witnessLines(lanes, view.now);
   const waiting = waitingRows(view.hosts, view.pullRequests, view.now);
-  const merged = range === "today" ? view.mergedToday : ranged.rows;
-  const mergedReady = loaded && (range === "today" || ranged.settled);
+  const mergedLoaded = loaded || today.answered;
+  const merged = since == null ? view.mergedToday : combineMerges(ranged.rows, [...today.rows, ...week], since);
+  const mergedSettled = mergedLoaded && (since == null || ranged.settled);
+  const mergedUnavailable = mergedSettled && since != null && !ranged.complete && merged.length === 0;
+  const mergedPartial = mergedSettled && since != null && !ranged.complete && merged.length > 0;
+  const mergedReady = mergedSettled && !mergedUnavailable;
   const more = merged.length - SHOWN_MERGES;
   const shown = (count: number) => (loaded ? count : undefined);
   const weekBars = useRef<HTMLDivElement>(null);
@@ -166,7 +189,9 @@ export function Overview() {
               label="Merged"
               count={mergedReady ? merged.length : undefined}
               empty={picked.empty}
-              aside={loaded ? (
+              fallback={mergedUnavailable ? <p role="alert" className="px-2.5 py-2.5 font-sans text-[13px] text-ink-2">Could not load merge history.</p> : undefined}
+              footer={mergedPartial ? <p className="px-2.5 pt-2.5 font-mono text-[12px] text-ink-3">Could not load full merge history.</p> : undefined}
+              aside={mergedLoaded ? (
                 <span className="inline-flex items-center gap-3 py-1">
                   {mergedReady && more > 0 && (
                     <Link to="/runs" search={(previous: ScopeSearch) => ({ ...keepScope(previous), state: "merged", range })} className="inline-flex items-center gap-1.5 font-sans text-[13px] text-ink-2 hover:text-ink">

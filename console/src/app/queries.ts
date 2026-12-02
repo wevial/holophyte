@@ -460,9 +460,8 @@ export function usePeerList(origin: string, enabled: boolean, deps: { fetch: Fet
   return data ?? null;
 }
 
-/** Every host's merges since local midnight before `now`, newest first:
- *  one `/shipped` query per host, shared by every page that reads it. */
-export function useMergedToday(hosts: HostRecord<PollBodies>[], now: number, fetch: Fetch): ShippedRow[] {
+/** Each host's last good `/shipped` page and whether any host has answered it. */
+export function useTodayShipped(hosts: HostRecord<PollBodies>[], fetch: Fetch): { rows: ShippedRow[]; answered: boolean } {
   const path = shippedUrl("", SHIPPED_PAGE, undefined, "merged");
   const results = useQueries({
     queries: hosts.map((host) => ({
@@ -473,10 +472,16 @@ export function useMergedToday(hosts: HostRecord<PollBodies>[], now: number, fet
     })),
   });
   const rows = hosts.flatMap((host, index) => {
-    const result = results[index];
-    return result?.status === "success" ? tagRows(host, result.data.rows) : [];
+    const data = results[index]?.data;
+    return data ? tagRows(host, data.rows) : [];
   });
-  return todayMerges(rows, now);
+  return { rows, answered: results.some((result) => result.data !== undefined) };
+}
+
+/** Every host's merges since local midnight before `now`, newest first:
+ *  one `/shipped` query per host, shared by every page that reads it. */
+export function useMergedToday(hosts: HostRecord<PollBodies>[], now: number, fetch: Fetch): ShippedRow[] {
+  return todayMerges(useTodayShipped(hosts, fetch).rows, now);
 }
 
 const WEEK_PAGE = 200;
@@ -498,12 +503,13 @@ async function shippedSince(fetch: Fetch, base: string, since: number): Promise<
 
 /** Every host's merges at or after `since`, newest first; idle when `since`
  *  is null, and a host without `/shipped`, or whose read failed, adds none.
- *  `settled` is whether every host asked has answered or failed. */
+ *  `settled` is whether every host asked has completed its first attempt, and
+ *  `complete` is whether every host asked has a cached answer. */
 export function useMergedSince(
   hosts: HostRecord<PollBodies>[],
   since: number | null,
   fetch: Fetch,
-): { rows: ShippedRow[]; settled: boolean } {
+): { rows: ShippedRow[]; settled: boolean; complete: boolean } {
   const asked = since == null ? [] : hosts;
   const path = shippedUrl("", WEEK_PAGE);
   const results = useQueries({
@@ -514,7 +520,7 @@ export function useMergedSince(
       staleTime: POLL_INTERVAL_MS,
     })),
   });
-  if (since == null) return { rows: [], settled: false };
+  if (since == null) return { rows: [], settled: false, complete: false };
   const rows = asked.flatMap((host, index) => {
     const data = results[index]?.data;
     return data ? tagRows(host, data) : [];
@@ -523,7 +529,8 @@ export function useMergedSince(
     rows: mergedRows(rows)
       .filter((row) => row.ended_ms >= since)
       .sort((a, b) => b.ended_ms - a.ended_ms || b.id - a.id),
-    settled: results.every((result) => result.status !== "pending"),
+    settled: results.length > 0 && results.every((result) => result.isFetched),
+    complete: results.length > 0 && results.every((result) => result.data !== undefined),
   };
 }
 
