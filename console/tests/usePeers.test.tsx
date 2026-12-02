@@ -47,3 +47,73 @@ test("a /peers that hangs to the deadline does not mark a known, healthy peer un
     ["second:7710", true],
   ]);
 });
+
+test("a peer whose /status fails immediately does not wait for a slow /attention, while a valid /status still awaits /attention and keeps parsed identity on failure", async () => {
+  const PEER = "http://second:7710";
+  const good = peersFetch(ORIGIN, {
+    [ORIGIN]: { status: working, attention: NO_ATTENTION },
+    [PEER]: { status: { ...working, host: "second", project: "/srv/dev/second" }, attention: NO_ATTENTION },
+  });
+
+  let attentionStarted = false;
+  let attentionSettled = false;
+  let releaseAttention: ((response: Response) => void) | undefined;
+  const slowAttentionFetch: Fetch = (url, init) => {
+    if (url === `${PEER}/status`) return Promise.resolve(new Response("unavailable", { status: 503 }));
+    if (url === `${PEER}/attention`) {
+      attentionStarted = true;
+      return new Promise<Response>((resolve) => {
+        releaseAttention = (response) => {
+          attentionSettled = true;
+          resolve(response);
+        };
+      });
+    }
+    return good(url, init);
+  };
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const poll = pollPeers(ORIGIN, [], { fetch: slowAttentionFetch }, 2_000, unchecked);
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("pollPeers waited for slow /attention")), 200);
+  });
+  try {
+    const results = await Promise.race([poll, timeout]);
+    expect(attentionStarted).toBe(true);
+    expect(attentionSettled).toBe(false);
+    expect(results).toEqual([
+      { address: "writer:7710", base: ORIGIN, ok: true, status: working, attention: NO_ATTENTION },
+      expect.objectContaining({ address: "second:7710", base: PEER, ok: false, status: 503 }),
+    ]);
+  } finally {
+    if (timer != null) clearTimeout(timer);
+    releaseAttention?.(new Response("unavailable", { status: 503 }));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  let releaseSecondAttention!: (response: Response) => void;
+  let secondAttentionStarted!: () => void;
+  const attentionReady = new Promise<void>((resolve) => {
+    secondAttentionStarted = resolve;
+  });
+  const failingAttentionFetch: Fetch = (url, init) => {
+    if (url === `${PEER}/attention`) {
+      return new Promise<Response>((resolve) => {
+        releaseSecondAttention = resolve;
+        secondAttentionStarted();
+      });
+    }
+    return good(url, init);
+  };
+  const withIdentity = pollPeers(ORIGIN, [], { fetch: failingAttentionFetch }, 2_000, unchecked);
+  await attentionReady;
+  releaseSecondAttention(new Response("unavailable", { status: 503 }));
+  const identityResults = await withIdentity;
+  expect(identityResults[1]).toMatchObject({
+    address: "second:7710",
+    base: PEER,
+    ok: false,
+    status: 503,
+    project: "/srv/dev/second",
+  });
+});

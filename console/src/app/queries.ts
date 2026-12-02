@@ -464,8 +464,14 @@ function isHostRoot(host: HostRecord<PollBodies>): boolean {
   return host.host_status != null && host.name == null;
 }
 
-function isConfirmedProjectless(host: HostRecord<PollBodies>): boolean {
+export function isConfirmedProjectless(host: HostRecord<PollBodies>): boolean {
   return isHostRoot(host) && host.host_status!.projects.length === 0 && (host.root_status_ok ?? !host.root_failed);
+}
+
+function hasUnnamedProject(host: HostRecord<PollBodies>, project?: string): boolean {
+  const entries = host.host_status?.projects;
+  if (!entries) return false;
+  return entries.some((entry) => entry.name == null && (project == null || projectName(entry.path) === project));
 }
 
 /** Each host's `/shipped` page: `rows` from answering queries only, `known`
@@ -548,12 +554,13 @@ async function shippedSince(
 
 /** Every host's merges at or after `since`, newest first; idle when `since`
  *  is null. `settled` is whether every asked host completed its first attempt,
- *  and `complete` is whether every host either answered completely or is a
- *  confirmed projectless host daemon. */
+ *  and `complete` is whether every host answered completely (or is a confirmed
+ *  projectless host daemon) with no unqueried unnamed project in scope. */
 export function useMergedSince(
   hosts: HostRecord<PollBodies>[],
   since: number | null,
   fetch: Fetch,
+  project?: string,
 ): { rows: ShippedRow[]; settled: boolean; complete: boolean } {
   const asked = since == null ? [] : hosts.filter((host) => !isHostRoot(host));
   const path = shippedUrl("", WEEK_PAGE);
@@ -570,7 +577,9 @@ export function useMergedSince(
     const data = results[index]?.data;
     return data ? tagRows(host, data.rows) : [];
   });
-  const rootsComplete = hosts.every((host) => !isHostRoot(host) || isConfirmedProjectless(host));
+  const rootsComplete = hosts.every((host) =>
+    isHostRoot(host) ? isConfirmedProjectless(host) : !hasUnnamedProject(host, project),
+  );
   return {
     rows: mergedRows(rows)
       .filter((row) => row.ended_ms >= since)

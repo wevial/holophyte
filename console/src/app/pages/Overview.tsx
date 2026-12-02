@@ -14,7 +14,7 @@ import { STATE_ICONS, TONE_TEXT } from "../components/StateDot";
 import { WeekBars } from "../components/WeekBars";
 import { firstLoadLine, noticeLines, silentHosts, staleConsole, tokenWanted } from "../notices";
 import { useOverview } from "../overview";
-import { localMonday, useDayLedger, useMergedSince, usePeerList, useTodayShipped } from "../queries";
+import { isConfirmedProjectless, localMonday, useDayLedger, useMergedSince, usePeerList, useTodayShipped } from "../queries";
 import { keepScope, OriginContext, PollDepsContext, useConsolePeers, type ScopeSearch } from "../scope";
 import type { Tone } from "../state";
 import { mergedRows } from "../../lib/shipped";
@@ -102,7 +102,7 @@ export function Overview() {
   const log = useDayLedger(view.hosts, view.now, deps);
   const week = useMergedSince(view.hosts.filter((host) => host.status != null), localMonday(view.now), deps.fetch).rows;
   const today = useTodayShipped(view.hosts, deps.fetch);
-  const ranged = useMergedSince(view.hosts, since, deps.fetch);
+  const ranged = useMergedSince(view.hosts, since, deps.fetch, view.project);
   const colours = projectColours(view.hosts);
   const origin = useContext(OriginContext);
   const { hosts: everyHost } = useConsolePeers();
@@ -115,7 +115,8 @@ export function Overview() {
   const running = liveRuns(lanes, view.now);
   const witnesses = witnessLines(lanes, view.now);
   const waiting = waitingRows(view.hosts, view.pullRequests, view.now);
-  const mergedLoaded = loaded || today.answered;
+  const projectlessReady = view.hosts.some(isConfirmedProjectless);
+  const mergedLoaded = loaded || today.answered || projectlessReady;
   const merged = since == null ? view.mergedToday : combineMerges(ranged.rows, [...today.known, ...week], since);
   const mergedSettled = mergedLoaded && (since == null || ranged.settled);
   const mergedUnavailable = mergedSettled && since != null && !ranged.complete && merged.length === 0;

@@ -208,15 +208,16 @@ async function pollProject<B extends PollBodies>(
 export async function pollDaemon<B extends PollBodies>(base: string, fetchImpl: Fetch, signal: AbortSignal | undefined, schemas: PollSchemas<B>): Promise<DaemonAnswer<B>> {
   const url = `${base}/status`;
   const attentionUrl = `${base}/attention`;
-  const [statusResult, attentionResult] = await Promise.allSettled([
-    fetchJson<unknown>(fetchImpl, url, undefined, signal),
-    fetchJson<unknown>(fetchImpl, attentionUrl, undefined, signal),
-  ]);
-  if (statusResult.status === "rejected") throw statusResult.reason;
-  const body = statusResult.value;
+  const statusPromise = fetchJson<unknown>(fetchImpl, url, undefined, signal);
+  const attentionPromise = fetchJson<unknown>(fetchImpl, attentionUrl, undefined, signal).then(
+    (value) => ({ ok: true as const, value }),
+    (reason: unknown) => ({ ok: false as const, reason }),
+  );
+  const body = await statusPromise;
   if (!isHostBody(body)) {
     const status = parseAt(schemas.status, body, url);
-    if (attentionResult.status === "rejected") {
+    const attentionResult = await attentionPromise;
+    if (!attentionResult.ok) {
       return { kind: "failed", project: status.project, ...pollFailure(attentionResult.reason) };
     }
     try {
@@ -226,7 +227,8 @@ export async function pollDaemon<B extends PollBodies>(base: string, fetchImpl: 
     }
   }
   const host = parseAt(schemas.host, body, url);
-  if (attentionResult.status === "rejected") {
+  const attentionResult = await attentionPromise;
+  if (!attentionResult.ok) {
     return { kind: "failed", host, ...pollFailure(attentionResult.reason) };
   }
   let attention: B["hostAttention"];
