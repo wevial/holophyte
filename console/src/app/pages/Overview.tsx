@@ -1,21 +1,44 @@
-import { useContext, useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
+import { useContext, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Link } from "@tanstack/react-router";
 import { projectColours } from "../dayLog";
 import { DayLog } from "../components/DayLog";
 import { FocusCard, useOpenEntry } from "../components/FocusCard";
 import { Hint } from "../components/Hint";
-import { MergedToday, SHOWN_MERGES } from "../components/MergedToday";
+import { MergedRows, SHOWN_MERGES } from "../components/MergedRows";
 import { FirstLoad, Notices } from "../components/Notices";
 import { PullRequestGlyph, waitingRows, WaitingRows } from "../components/PrLane";
 import { laneGroups, liveRuns, RunningRows, WorkerDots, witnessLines } from "../components/RunLane";
 import { Section } from "../components/Section";
+import { Segmented, type SegmentedOption } from "../components/Segmented";
 import { STATE_ICONS, TONE_TEXT } from "../components/StateDot";
 import { WeekBars } from "../components/WeekBars";
 import { firstLoadLine, noticeLines, silentHosts, staleConsole, tokenWanted } from "../notices";
 import { useOverview } from "../overview";
-import { useDayLedger, useMergedWeek, usePeerList } from "../queries";
+import { localMonday, useDayLedger, useMergedSince, usePeerList } from "../queries";
 import { keepScope, OriginContext, PollDepsContext, useConsolePeers, type ScopeSearch } from "../scope";
 import type { Tone } from "../state";
+
+type MergedRange = "today" | "2d" | "7d";
+
+const MERGED_RANGES: readonly SegmentedOption<MergedRange>[] = [
+  { value: "today", label: "Today" },
+  { value: "2d", label: "2d" },
+  { value: "7d", label: "7d" },
+];
+
+const MERGED_BACK: Record<Exclude<MergedRange, "today">, number> = { "2d": 1, "7d": 6 };
+
+const MERGED_EMPTY: Record<MergedRange, string> = {
+  today: "Nothing merged yet today.",
+  "2d": "Nothing merged in the last 2 days.",
+  "7d": "Nothing merged in the last 7 days.",
+};
+
+function mergedSince(now: number, range: MergedRange): number | null {
+  if (range === "today") return null;
+  const day = new Date(now);
+  return new Date(day.getFullYear(), day.getMonth(), day.getDate() - MERGED_BACK[range]).getTime();
+}
 
 function Glyph({ children, className = "" }: { children: ReactNode; className?: string }) {
   return (
@@ -64,8 +87,10 @@ const COLUMNS = [
 export function Overview() {
   const view = useOverview();
   const deps = useContext(PollDepsContext);
+  const [range, setRange] = useState<MergedRange>("today");
   const log = useDayLedger(view.hosts, view.now, deps);
-  const week = useMergedWeek(view.hosts, view.now, deps.fetch);
+  const week = useMergedSince(view.hosts, localMonday(view.now), deps.fetch);
+  const ranged = useMergedSince(view.hosts, mergedSince(view.now, range), deps.fetch);
   const colours = projectColours(view.hosts);
   const origin = useContext(OriginContext);
   const { hosts: everyHost } = useConsolePeers();
@@ -78,7 +103,7 @@ export function Overview() {
   const running = liveRuns(lanes, view.now);
   const witnesses = witnessLines(lanes, view.now);
   const waiting = waitingRows(view.hosts, view.pullRequests, view.now);
-  const merged = view.mergedToday;
+  const merged = range === "today" ? view.mergedToday : ranged;
   const more = merged.length - SHOWN_MERGES;
   const shown = (count: number) => (loaded ? count : undefined);
   const weekBars = useRef<HTMLDivElement>(null);
@@ -100,7 +125,7 @@ export function Overview() {
                     <GlyphCount count={running.length} words="running" tone="live" icon={STATE_ICONS.running} />
                     <GlyphCount count={waiting.length} words="waiting on a pull request" tone="wait" icon={<PullRequestGlyph />} />
                     <GlyphCount count={view.queued.length} words="queued" tone="ink-2" icon={STATE_ICONS.queued} />
-                    <GlyphCount count={merged.length} words="merged today" tone="live" icon={STATE_ICONS.merged} />
+                    <GlyphCount count={view.mergedToday.length} words="merged today" tone="live" icon={STATE_ICONS.merged} />
                   </div>
                 </div>
                 {need === 0 && (
@@ -144,16 +169,21 @@ export function Overview() {
           </div>
           <div className="col-start-1 row-start-2 mt-10 min-w-0 min-[1680px]:mt-0">
             <Section
-              label="Merged today"
+              label="Merged"
               count={shown(merged.length)}
-              empty="Nothing merged yet today."
-              aside={more > 0 ? (
-                <Link to="/runs" search={(previous: ScopeSearch) => ({ ...keepScope(previous), state: "merged", range: "today" })} className="inline-flex items-center gap-1.5 font-sans text-[13px] text-ink-2 hover:text-ink">
-                  {more} more <span aria-hidden="true">→</span>
-                </Link>
+              empty={MERGED_EMPTY[range]}
+              aside={loaded ? (
+                <span className="inline-flex items-center gap-3 py-1">
+                  {more > 0 && (
+                    <Link to="/runs" search={(previous: ScopeSearch) => ({ ...keepScope(previous), state: "merged", range })} className="inline-flex items-center gap-1.5 font-sans text-[13px] text-ink-2 hover:text-ink">
+                      {more} more <span aria-hidden="true">→</span>
+                    </Link>
+                  )}
+                  <Segmented label="Merged range" options={MERGED_RANGES} value={range} onPick={setRange} />
+                </span>
               ) : undefined}
             >
-              <MergedToday rows={merged.slice(0, SHOWN_MERGES)} colours={colours} />
+              <MergedRows rows={merged.slice(0, SHOWN_MERGES)} colours={colours} now={view.now} />
             </Section>
           </div>
         </div>

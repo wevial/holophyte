@@ -320,7 +320,7 @@ const WINDOW_DAYS = 7;
 const FINDINGS_LIMIT = 500;
 
 /** The local midnight that starts `now`'s Monday-to-Sunday week. */
-function localMonday(now: number): number {
+export function localMonday(now: number): number {
   const day = new Date(localMidnight(now));
   day.setDate(day.getDate() - ((day.getDay() + 6) % 7));
   return day.getTime();
@@ -496,26 +496,28 @@ async function shippedSince(fetch: Fetch, base: string, since: number): Promise<
   }
 }
 
-/** Every status-answering host's merges since local Monday's midnight
- *  before `now`; a host without `/shipped`, or whose read
+/** Every status-answering host's merges at or after `since`, newest first;
+ *  idle when `since` is null, and a host without `/shipped`, or whose read
  *  failed, adds none. */
-export function useMergedWeek(hosts: HostRecord<PollBodies>[], now: number, fetch: Fetch): ShippedRow[] {
-  const since = localMonday(now);
-  const asked = hosts.filter((host) => host.status != null);
+export function useMergedSince(hosts: HostRecord<PollBodies>[], since: number | null, fetch: Fetch): ShippedRow[] {
+  const asked = since == null ? [] : hosts.filter((host) => host.status != null);
   const path = shippedUrl("", WEEK_PAGE);
   const results = useQueries({
     queries: asked.map((host) => ({
       queryKey: [...routeKey(host.base, path), since],
-      queryFn: () => shippedSince(fetch, host.base, since),
+      queryFn: () => shippedSince(fetch, host.base, since!),
       refetchInterval: POLL_INTERVAL_MS,
       staleTime: POLL_INTERVAL_MS,
     })),
   });
+  if (since == null) return [];
   const rows = asked.flatMap((host, index) => {
     const data = results[index]?.data;
     return data ? tagRows(host, data) : [];
   });
-  return mergedRows(rows).filter((row) => row.ended_ms >= since);
+  return mergedRows(rows)
+    .filter((row) => row.ended_ms >= since)
+    .sort((a, b) => b.ended_ms - a.ended_ms || b.id - a.id);
 }
 
 function useBoardResults<R extends HostRecord<PollBodies>>(hosts: R[], deps: { fetch: Fetch }) {

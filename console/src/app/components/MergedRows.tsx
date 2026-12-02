@@ -1,13 +1,19 @@
 import { Hint } from "./Hint";
 import { Sha } from "./MergeFacts";
 import { formatClock } from "../../lib/format";
+import { localMidnight } from "../../lib/ledger";
 import { prLabel } from "../../lib/shipped";
 import type { ShippedRow } from "../../lib/types";
 import { StateDot } from "./StateDot";
 import { TitleText } from "./TitleText";
 
-/** How many of today's merges the Overview lists before its "N more" link. */
+/** How many merges the Overview lists before its "N more" link. */
 export const SHOWN_MERGES = 3;
+
+function mergedTime(ms: number, todayStart: number): string {
+  const clock = formatClock(ms);
+  return ms >= todayStart ? clock : `${new Date(ms).toLocaleDateString("en-US", { weekday: "short" })} ${clock}`;
+}
 
 function MergedPr({ url, sha }: { url: string; sha: string | null }) {
   const link = (trigger?: Record<string, unknown>) => (
@@ -25,10 +31,11 @@ function ProjectDot({ project, colour }: { project: string; colour: string | und
   return project ? <Hint tip={project}>{dot}</Hint> : dot();
 }
 
-/** Today's merges as hairline rows, newest first, each with its project's dot. */
-export function MergedToday({ rows, colours }: { rows: ShippedRow[]; colours: Map<string, string> }) {
+/** Merged runs as hairline rows, newest first, each with its project's dot. */
+export function MergedRows({ rows, colours, now }: { rows: ShippedRow[]; colours: Map<string, string>; now: number }) {
+  const todayStart = localMidnight(now);
   return (
-    <ul aria-label="Today's merges">
+    <ul aria-label="Merged runs">
       {rows.map((row) => (
         <li
           key={`${row.daemon ?? ""}:${row.id}`}
@@ -43,7 +50,7 @@ export function MergedToday({ rows, colours }: { rows: ShippedRow[]; colours: Ma
           <span className="flex items-center gap-3 whitespace-nowrap">
             <ProjectDot project={row.project} colour={colours.get(row.project)} />
             {row.pr_url ? <MergedPr url={row.pr_url} sha={row.merge_sha} /> : <Sha row={row} />}
-            <time>{formatClock(row.ended_ms)}</time>
+            <time>{mergedTime(row.ended_ms, todayStart)}</time>
           </span>
         </li>
       ))}
