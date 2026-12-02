@@ -527,3 +527,84 @@ test("with no merges in the picked range, Merged shows that range's empty line",
   await pickMergedRange("7d");
   expect(within(mergedRegion()).getByText("Nothing merged in the last 7 days.")).toBeTruthy();
 });
+
+test("2d and 7d include merges from a peer whose status failed while This week keeps its status-answering host policy", async () => {
+  const asked: string[] = [];
+  const base = weekFleet({
+    [DEMO]: [[merged(60, "HOLO-60", on(14, 11, 0)), merged(58, "HOLO-58", on(13, 15, 0))]],
+    [WRITER]: [[merged(59, "CROTON-59", on(14, 10, 0)), merged(57, "CROTON-57", on(13, 16, 0)), merged(56, "CROTON-56", on(9, 9, 30))]],
+  }, asked);
+  await mountWeek("#/", async (url, init) => (url === `${WRITER}/status` ? new Response("unavailable", { status: 503 }) : base(url, init)));
+
+  expect(mergedEntries()).toEqual([["HOLO-60", "11:00"], ["CROTON-59", "10:00"]]);
+  expect(weekTotal()).toBe("2 merged");
+  expect(asked.filter((url) => url.startsWith(`${WRITER}/shipped?limit=200`))).toEqual([]);
+
+  await pickMergedRange("2d");
+  expect(mergedEntries()).toEqual([["HOLO-60", "11:00"], ["CROTON-59", "10:00"], ["CROTON-57", "Tue 16:00"]]);
+  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("4");
+  expect(within(mergedRegion()).getByRole("link", { name: "1 more" }).getAttribute("href")).toBe("/#/runs?state=merged&range=2d");
+  expect(weekTotal()).toBe("2 merged");
+
+  await pickMergedRange("7d");
+  expect(mergedEntries()).toEqual([["HOLO-60", "11:00"], ["CROTON-59", "10:00"], ["CROTON-57", "Tue 16:00"]]);
+  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("5");
+  expect(within(mergedRegion()).getByRole("link", { name: "2 more" }).getAttribute("href")).toBe("/#/runs?state=merged&range=7d");
+  expect(weekTotal()).toBe("2 merged");
+  expect(screen.getByRole("img", { name: "2 merged today" })).toBeTruthy();
+});
+
+test("an uncached 2d or 7d selection stays uncounted with no empty line until every host's initial shipped read settles", async () => {
+  const base = weekFleet({ [DEMO]: [[merged(70, "HOLO-70", on(13, 14, 5))]] });
+  let hold = false;
+  const pending = new Map<string, (() => void)[]>();
+  const daemons: Fetch = async (url, init) => {
+    if (hold && url.includes("/shipped?limit=200")) {
+      if (url.startsWith(`${LOTUS}/`)) return new Response("unavailable", { status: 503 });
+      const host = [DEMO, WRITER].find((candidate) => url.startsWith(`${candidate}/`));
+      if (host != null) {
+        await new Promise<void>((resolve) => {
+          pending.set(host, [...(pending.get(host) ?? []), resolve]);
+        });
+      }
+    }
+    return base(url, init);
+  };
+  async function release(host?: string) {
+    const keys = host == null ? [...pending.keys()] : [host];
+    for (const key of keys) {
+      for (const resolve of pending.get(key) ?? []) resolve();
+      pending.delete(key);
+    }
+    for (let round = 0; round < 4; round += 1) await act(settle);
+  }
+
+  await mountWeek("#/", daemons);
+  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("0");
+  expect(within(mergedRegion()).getByText("Nothing merged yet today.")).toBeTruthy();
+  hold = true;
+
+  try {
+    for (const [label, empty] of [
+      ["2d", "Nothing merged in the last 2 days."],
+      ["7d", "Nothing merged in the last 7 days."],
+    ] as const) {
+      await pickMergedRange(label);
+      expect(within(mergedRange()).getByRole("button", { name: label }).getAttribute("aria-pressed")).toBe("true");
+      expect(mergedRegion().querySelector("[data-count]")?.textContent ?? null).toBeNull();
+      expect(within(mergedRegion()).queryByText(empty)?.textContent ?? null).toBeNull();
+      expect(mergedEntries()).toEqual([]);
+
+      await release(WRITER);
+      expect(mergedRegion().querySelector("[data-count]")?.textContent ?? null).toBeNull();
+      expect(within(mergedRegion()).queryByText(empty)?.textContent ?? null).toBeNull();
+
+      await release();
+      expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("1");
+      expect(mergedEntries()).toEqual([["HOLO-70", "Tue 14:05"]]);
+    }
+  } finally {
+    for (const resolvers of pending.values()) for (const resolve of resolvers) resolve();
+    pending.clear();
+  }
+});

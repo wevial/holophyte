@@ -496,11 +496,15 @@ async function shippedSince(fetch: Fetch, base: string, since: number): Promise<
   }
 }
 
-/** Every status-answering host's merges at or after `since`, newest first;
- *  idle when `since` is null, and a host without `/shipped`, or whose read
- *  failed, adds none. */
-export function useMergedSince(hosts: HostRecord<PollBodies>[], since: number | null, fetch: Fetch): ShippedRow[] {
-  const asked = since == null ? [] : hosts.filter((host) => host.status != null);
+/** Every host's merges at or after `since`, newest first; idle when `since`
+ *  is null, and a host without `/shipped`, or whose read failed, adds none.
+ *  `settled` is whether every host asked has answered or failed. */
+export function useMergedSince(
+  hosts: HostRecord<PollBodies>[],
+  since: number | null,
+  fetch: Fetch,
+): { rows: ShippedRow[]; settled: boolean } {
+  const asked = since == null ? [] : hosts;
   const path = shippedUrl("", WEEK_PAGE);
   const results = useQueries({
     queries: asked.map((host) => ({
@@ -510,14 +514,17 @@ export function useMergedSince(hosts: HostRecord<PollBodies>[], since: number | 
       staleTime: POLL_INTERVAL_MS,
     })),
   });
-  if (since == null) return [];
+  if (since == null) return { rows: [], settled: false };
   const rows = asked.flatMap((host, index) => {
     const data = results[index]?.data;
     return data ? tagRows(host, data) : [];
   });
-  return mergedRows(rows)
-    .filter((row) => row.ended_ms >= since)
-    .sort((a, b) => b.ended_ms - a.ended_ms || b.id - a.id);
+  return {
+    rows: mergedRows(rows)
+      .filter((row) => row.ended_ms >= since)
+      .sort((a, b) => b.ended_ms - a.ended_ms || b.id - a.id),
+    settled: results.every((result) => result.status !== "pending"),
+  };
 }
 
 function useBoardResults<R extends HostRecord<PollBodies>>(hosts: R[], deps: { fetch: Fetch }) {

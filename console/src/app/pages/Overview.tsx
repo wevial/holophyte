@@ -82,7 +82,7 @@ export function Overview() {
   const [range, setRange] = useState<MergedRange>("today");
   const picked = MERGED_RANGES.find((option) => option.value === range) ?? MERGED_RANGES[0];
   const log = useDayLedger(view.hosts, view.now, deps);
-  const week = useMergedSince(view.hosts, localMonday(view.now), deps.fetch);
+  const week = useMergedSince(view.hosts.filter((host) => host.status != null), localMonday(view.now), deps.fetch).rows;
   const ranged = useMergedSince(view.hosts, mergedSince(view.now, picked.back), deps.fetch);
   const colours = projectColours(view.hosts);
   const origin = useContext(OriginContext);
@@ -96,7 +96,8 @@ export function Overview() {
   const running = liveRuns(lanes, view.now);
   const witnesses = witnessLines(lanes, view.now);
   const waiting = waitingRows(view.hosts, view.pullRequests, view.now);
-  const merged = range === "today" ? view.mergedToday : ranged;
+  const merged = range === "today" ? view.mergedToday : ranged.rows;
+  const mergedReady = loaded && (range === "today" || ranged.settled);
   const more = merged.length - SHOWN_MERGES;
   const shown = (count: number) => (loaded ? count : undefined);
   const weekBars = useRef<HTMLDivElement>(null);
@@ -163,11 +164,11 @@ export function Overview() {
           <div className="col-start-1 row-start-2 mt-10 min-w-0 min-[1680px]:mt-0">
             <Section
               label="Merged"
-              count={shown(merged.length)}
+              count={mergedReady ? merged.length : undefined}
               empty={picked.empty}
               aside={loaded ? (
                 <span className="inline-flex items-center gap-3 py-1">
-                  {more > 0 && (
+                  {mergedReady && more > 0 && (
                     <Link to="/runs" search={(previous: ScopeSearch) => ({ ...keepScope(previous), state: "merged", range })} className="inline-flex items-center gap-1.5 font-sans text-[13px] text-ink-2 hover:text-ink">
                       {more} more <span aria-hidden="true">→</span>
                     </Link>
