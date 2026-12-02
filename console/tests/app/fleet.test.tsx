@@ -206,3 +206,40 @@ test("a daemon that answers 401 with no token stored gets a token field; Use sto
   expect(document.querySelector("[data-connection]")?.getAttribute("aria-label")).toBe("writer-host · 1 project answering · polled 0s ago");
   localStorage.clear();
 });
+
+test("a late /status from a superseded poll does not overwrite a newer poll's host state", async () => {
+  let poll = 1;
+  let releaseFirstStatus!: () => void;
+  const fetch: Fetch = (url) => {
+    if (url === `${ORIGIN}/peers`) return Promise.resolve(Response.json({ self: "writer-host:7710", peers: [] }));
+    if (poll === 1) {
+      if (url === `${ORIGIN}/attention`) return Promise.resolve(new Response("unavailable", { status: 503 }));
+      if (url === `${ORIGIN}/status`) {
+        return new Promise<Response>((resolve) => {
+          releaseFirstStatus = () => resolve(Response.json({ ...status, project: "/srv/dev/stale" }));
+        });
+      }
+    }
+    if (url === `${ORIGIN}/status`) return Promise.resolve(Response.json({ ...status, project: "/srv/dev/current" }));
+    if (url === `${ORIGIN}/attention`) return Promise.resolve(Response.json({ ...attention, project: "/srv/dev/current" }));
+    return Promise.resolve(new Response("not found", { status: 404 }));
+  };
+
+  const { queries, hook } = await fleetOf(fetch);
+  expect(hook.result.current.polls).toBe(1);
+  expect(hook.result.current.hosts[0]).toMatchObject({ project: null, error: `${ORIGIN}/attention answered 503` });
+
+  poll = 2;
+  await refetch(queries);
+  expect(hook.result.current.polls).toBe(2);
+  expect(hook.result.current.hosts[0]).toMatchObject({ project: "/srv/dev/current", error: null });
+
+  releaseFirstStatus();
+  await act(() => new Promise((resolve) => setTimeout(resolve, 10)));
+  expect(hook.result.current.polls).toBe(2);
+  expect(hook.result.current.hosts[0]).toMatchObject({
+    project: "/srv/dev/current",
+    error: null,
+    status: expect.objectContaining({ project: "/srv/dev/current" }),
+  });
+});

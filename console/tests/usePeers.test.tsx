@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { ContractBodies } from "../src/app/fleet";
 import { pollPeers } from "../src/hooks/usePeers";
 import { attentionSchema, hostAttentionSchema, hostStatusSchema, statusSchema } from "../src/lib/contract.gen";
-import { mergeHosts } from "../src/lib/hosts";
+import { mergeHosts, type PollResult } from "../src/lib/hosts";
 import { tokenedFetch, type Fetch, type PollSchemas } from "../src/lib/poll";
 import { forgetToken, storeToken } from "../src/lib/token";
 import type { Attention, HostStatus, Status } from "../src/lib/types";
@@ -11,6 +11,9 @@ import { NO_ATTENTION, fixture, peersFetch } from "./harness";
 
 const ORIGIN = "http://writer:7710";
 const working = await fixture<Status>("working.json");
+const serveStatus = (await Bun.file(new URL("../../tests/fixtures/serve/status.json", import.meta.url)).json()) as Status;
+const serveAttention = (await Bun.file(new URL("../../tests/fixtures/serve/attention.json", import.meta.url)).json()) as Attention;
+const serveHost = (await Bun.file(new URL("../../tests/fixtures/serve/host-status.json", import.meta.url)).json()) as HostStatus;
 
 const unchecked: PollSchemas<{ status: Status; attention: Attention; host: HostStatus; hostAttention: Attention }> = {
   status: z.custom<Status>(),
@@ -297,4 +300,125 @@ test("an /attention 401 is reported when /status returns JSON that fails schema 
     forgetToken("second:7710");
     localStorage.clear();
   }
+});
+
+test("when /attention fails with 503 before a pending /status returns 401 ahead of the zero-delay timer, pollPeers preserves the attention 503 instead of triggering token handling", async () => {
+  const PEER = "http://second:7710";
+  const good = peersFetch(ORIGIN, {
+    [ORIGIN]: { status: working, attention: NO_ATTENTION },
+    [PEER]: { status: { ...working, host: "second", project: "/srv/dev/second" }, attention: NO_ATTENTION },
+  });
+
+  const attentionFirstFetch: Fetch = (url, init) => {
+    if (url === `${PEER}/attention`) return Promise.resolve(new Response("unavailable", { status: 503 }));
+    if (url === `${PEER}/status`) return Promise.resolve().then(() => new Response("Unauthorized", { status: 401 }));
+    return good(url, init);
+  };
+  const statusFirstFetch: Fetch = (url, init) => {
+    if (url === `${PEER}/status`) return Promise.resolve(new Response("Unauthorized", { status: 401 }));
+    if (url === `${PEER}/attention`) return Promise.resolve().then(() => new Response("unavailable", { status: 503 }));
+    return good(url, init);
+  };
+
+  localStorage.clear();
+  try {
+    storeToken("second:7710", "stale-secret");
+    const attentionFirst = await pollPeers(ORIGIN, [], { fetch: tokenedFetch(attentionFirstFetch) }, 2_000, unchecked);
+    expect(attentionFirst[1]).toMatchObject({
+      address: "second:7710",
+      base: PEER,
+      ok: false,
+      status: 503,
+      error: `${PEER}/attention answered 503`,
+    });
+    expect(mergeHosts([], attentionFirst, 1000)[1]).toMatchObject({
+      error: `${PEER}/attention answered 503`,
+      needs_token: false,
+      token_rejected: false,
+    });
+
+    const statusFirst = await pollPeers(ORIGIN, [], { fetch: tokenedFetch(statusFirstFetch) }, 2_000, unchecked);
+    expect(statusFirst[1]).toMatchObject({
+      address: "second:7710",
+      base: PEER,
+      ok: false,
+      status: 401,
+      token_sent: true,
+    });
+    expect(mergeHosts([], statusFirst, 2000)[1]).toMatchObject({
+      error: null,
+      needs_token: true,
+      token_rejected: true,
+    });
+  } finally {
+    forgetToken("second:7710");
+    localStorage.clear();
+  }
+});
+
+test("a prompt /attention 503 reports immediately while delivering a late schema-valid /status identity, and ignores a late schema-invalid /status", async () => {
+  const PEER = "http://second:7710";
+  const good = peersFetch(ORIGIN, {
+    [ORIGIN]: { status: serveStatus, attention: serveAttention },
+    [PEER]: { status: { ...serveStatus, host: "second", project: "/srv/dev/second" }, attention: serveAttention },
+  });
+
+  const runDelayed = async (statusBody: object) => {
+    let statusSettled = false;
+    let releaseStatus!: () => void;
+    const late: PollResult<ContractBodies>[] = [];
+    const delayedFetch: Fetch = (url, init) => {
+      if (url === `${PEER}/attention`) return Promise.resolve(new Response("unavailable", { status: 503 }));
+      if (url === `${PEER}/status`) {
+        return new Promise<Response>((resolve) => {
+          releaseStatus = () => {
+            statusSettled = true;
+            resolve(Response.json(statusBody));
+          };
+        });
+      }
+      return good(url, init);
+    };
+    const results = await pollPeers(ORIGIN, [], { fetch: delayedFetch }, 2_000, strictSchemas, (updated) => late.push(updated));
+    expect(statusSettled).toBe(false);
+    expect(results[1]).toMatchObject({
+      address: "second:7710",
+      base: PEER,
+      ok: false,
+      status: 503,
+      error: `${PEER}/attention answered 503`,
+    });
+    expect(late).toEqual([]);
+
+    releaseStatus();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return late;
+  };
+
+  const validProject = await runDelayed({ ...serveStatus, host: "second", project: "/srv/dev/second" });
+  expect(validProject).toEqual([
+    expect.objectContaining({
+      address: "second:7710",
+      base: PEER,
+      ok: false,
+      status: 503,
+      error: `${PEER}/attention answered 503`,
+      project: "/srv/dev/second",
+    }),
+  ]);
+
+  const validHost = await runDelayed(serveHost);
+  expect(validHost).toEqual([
+    expect.objectContaining({
+      address: "second:7710",
+      base: PEER,
+      ok: false,
+      status: 503,
+      error: `${PEER}/attention answered 503`,
+      host: serveHost,
+    }),
+  ]);
+
+  const invalidStatus = await runDelayed({ project: 42 });
+  expect(invalidStatus).toEqual([]);
 });

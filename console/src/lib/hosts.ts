@@ -150,9 +150,26 @@ function answered<B extends PollBodies>(where: Where, answer: { status: B["statu
   };
 }
 
+function sameProjectBefore<B extends PollBodies>(
+  before: HostRecord<B> | undefined,
+  project: string,
+  onHost: boolean,
+): HostRecord<B> | undefined {
+  if (before == null) return undefined;
+  if ((before.host_status != null) !== onHost) return undefined;
+  if (before.project != null && before.project !== project) return undefined;
+  return before;
+}
+
 /** A record for a failed answer at `where`, keeping `before`'s last good
  *  bodies; a 401 is `needs_token` rather than an error. */
-function failed<B extends PollBodies>(where: Where, failure: PollFailure, before: HostRecord<B> | undefined, now: number): HostRecord<B> {
+function failed<B extends PollBodies>(
+  where: Where,
+  failure: PollFailure,
+  before: HostRecord<B> | undefined,
+  now: number,
+  priorTokenRejected = false,
+): HostRecord<B> {
   const needsToken = failure.status === 401;
   return {
     ...before,
@@ -165,7 +182,7 @@ function failed<B extends PollBodies>(where: Where, failure: PollFailure, before
     seen_ms: before?.seen_ms ?? null,
     error: needsToken ? null : failure.error,
     needs_token: needsToken,
-    token_rejected: needsToken && (failure.token_sent === true || before?.token_rejected === true),
+    token_rejected: needsToken && (failure.token_sent === true || before?.token_rejected === true || priorTokenRejected),
     contract_error: failure.contract_error,
   };
 }
@@ -188,41 +205,54 @@ export function mergeHosts<B extends PollBodies>(previous: HostRecord<B>[], resu
   return results.flatMap((result): HostRecord<B>[] => {
     const { address, base } = result;
     if (!result.ok) {
+      const priorTokenRejected = previous.some((host) => host.address === address && host.token_rejected === true);
       if (result.host != null) {
+        const hadHost = previous.filter((host) => host.address === address && host.host_status != null);
+        const priorHostAttention = hadHost.find((host) => host.host_attention != null)?.host_attention ?? null;
+        const priorRootSeen = hadHost.find((host) => host.root_seen_ms != null)?.root_seen_ms;
         const named = result.host.projects.filter((project): project is HostProject & { name: string } => project.name != null);
         if (named.length === 0) {
-          const before = byKey.get(address);
+          const existing = byKey.get(address);
+          const prior = existing != null && existing.host_status != null && existing.name == null ? existing : undefined;
           return [{
-            ...failed({ key: address, address, base }, result, before, now),
+            ...failed({ key: address, address, base }, result, prior, now, priorTokenRejected),
             name: null,
             project: null,
             host_status: result.host,
-            host_attention: before?.host_attention ?? null,
+            host_attention: priorHostAttention,
             root_failed: true,
             root_status_ok: true,
+            ...(priorRootSeen != null ? { root_seen_ms: priorRootSeen } : {}),
           }];
         }
         return named.map((project) => {
           const where = { key: projectBase(address, project.name), address, base: projectBase(base, project.name) };
-          const before = byKey.get(where.key);
+          const prior = sameProjectBefore(byKey.get(where.key), project.path, true);
           return {
-            ...failed(where, result, before, now),
+            ...failed(where, result, prior, now, priorTokenRejected),
             name: project.name,
-            project: before?.project ?? project.path,
+            project: project.path,
             host_status: result.host,
-            host_attention: before?.host_attention ?? null,
+            host_attention: priorHostAttention,
             root_failed: true,
             root_status_ok: true,
+            ...(priorRootSeen != null ? { root_seen_ms: priorRootSeen } : {}),
           };
         });
       }
+      if (result.project != null) {
+        const prior = sameProjectBefore(byKey.get(address), result.project, false);
+        return [{
+          ...failed({ key: address, address, base }, result, prior, now, priorTokenRejected),
+          project: result.project,
+        }];
+      }
       const had = previous.filter((host) => host.address === address);
       if (had.length === 0) {
-        return [{ ...failed({ key: address, address, base }, result, undefined, now), project: result.project ?? null }];
+        return [failed({ key: address, address, base }, result, undefined, now)];
       }
       return had.map((before) => ({
         ...failed({ key: before.key, address, base: before.base }, result, before, now),
-        project: before.project ?? result.project ?? null,
         root_failed: before.host_status != null,
         ...(before.host_status != null ? { root_status_ok: false } : {}),
       }));
@@ -237,8 +267,18 @@ export function mergeHosts<B extends PollBodies>(previous: HostRecord<B>[], resu
     }
     return result.projects.map((project) => {
       const where = { key: projectBase(address, project.name), address, base: projectBase(base, project.name) };
-      const record = project.ok ? answered(where, project, now) : failed(where, project, byKey.get(where.key), now);
-      return { ...record, name: project.name, project: record.project ?? project.path, ...root };
+      if (project.ok) {
+        const record = answered(where, project, now);
+        return { ...record, name: project.name, project: record.project ?? project.path, ...root };
+      }
+      const existing = byKey.get(where.key);
+      const prior = sameProjectBefore(existing, project.path, true);
+      return {
+        ...failed(where, project, prior, now, existing?.token_rejected === true),
+        name: project.name,
+        project: project.path,
+        ...root,
+      };
     });
   });
 }

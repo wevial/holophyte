@@ -1,5 +1,5 @@
 import { peerAddresses, rootOf, type HostRecord, type PeersBody, type PollResult } from "../lib/hosts";
-import { fetchJson, pollDaemon, pollFailure, type PollBodies, type PollDeps, type PollSchemas } from "../lib/poll";
+import { fetchJson, pollDaemon, pollFailure, type FailedDaemonAnswer, type PollBodies, type PollDeps, type PollSchemas } from "../lib/poll";
 
 export interface PeersState<B extends PollBodies> {
   /** The origin first, then each peer `/peers` named, in its order. */
@@ -27,13 +27,26 @@ export async function pollPeers<B extends PollBodies>(
   deps: Pick<PollDeps, "fetch">,
   timeoutMs: number,
   schemas: PollSchemas<B>,
+  onIdentity?: (result: PollResult<B>) => void,
 ): Promise<PollResult<B>[]> {
   const signal = AbortSignal.timeout(timeoutMs);
   const inFlight = new Map<string, Promise<PollResult<B>>>();
+  const late = new Map<string, PollResult<B>>();
+  let settled = false;
+  let active = new Set<string>();
   const start = ({ address, base }: { address: string; base: string }): Promise<PollResult<B>> => {
     let pending = inFlight.get(address);
     if (!pending) {
-      pending = pollDaemon(base, deps.fetch, signal, schemas).then(
+      const acceptIdentity = (answer: FailedDaemonAnswer<B>) => {
+        const { kind: _kind, ...failure } = answer;
+        const updated: PollResult<B> = { address, base, ...failure };
+        if (settled) {
+          if (active.has(address)) onIdentity?.(updated);
+        } else {
+          late.set(address, updated);
+        }
+      };
+      pending = pollDaemon(base, deps.fetch, signal, schemas, acceptIdentity).then(
         (answer): PollResult<B> => {
           if (answer.kind === "host") {
             return { address, base, ok: true, host: answer.host, host_attention: answer.attention, projects: answer.projects };
@@ -59,5 +72,8 @@ export async function pollPeers<B extends PollBodies>(
   } catch {
     // Discovery failed: the tick reports the addresses it started with.
   }
-  return Promise.all(addresses.map(start));
+  const results = await Promise.all(addresses.map(start));
+  active = new Set(addresses.map((entry) => entry.address));
+  settled = true;
+  return results.map((result) => late.get(result.address) ?? result);
 }

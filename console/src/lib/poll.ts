@@ -155,13 +155,17 @@ export function pollFailure(failure: unknown): PollFailure {
  *  why they could not be had. */
 export type ProjectAnswer<B extends PollBodies> = { name: string; path: string } & (({ ok: true } & PollAnswer<B>) | PollFailure);
 
+/** A failed root poll answer that preserves any validated `/status` identity. */
+export type FailedDaemonAnswer<B extends PollBodies> =
+  { kind: "failed"; project?: string; host?: B["host"] } & PollFailure;
+
 /** What one daemon answered: a project daemon's two bodies at its root,
  *  a host daemon's root `/status` and `/attention` with each project's
  *  own answers, or a failure that preserves valid `/status` identity. */
 export type DaemonAnswer<B extends PollBodies> =
   | ({ kind: "project" } & PollAnswer<B>)
   | { kind: "host"; host: B["host"]; attention: B["hostAttention"]; projects: ProjectAnswer<B>[] }
-  | ({ kind: "failed"; project?: string; host?: B["host"] } & PollFailure);
+  | FailedDaemonAnswer<B>;
 
 /** Whether a root `/status` body is a host daemon's: a `projects` list
  *  where a project daemon names its one `project`. */
@@ -206,18 +210,15 @@ type ParsedStatus<B extends PollBodies> =
   | { kind: "host"; host: B["host"] };
 
 type RootOutcome =
-  | { kind: "failed"; reason: unknown }
+  | { kind: "failed"; reason: unknown; statusPending: boolean }
   | { kind: "both"; status: unknown; attention: Settled };
-
-const isUnauthorized = (reason: unknown): reason is AnswerError =>
-  reason instanceof AnswerError && reason.status === 401;
 
 function parseStatusBody<B extends PollBodies>(body: unknown, url: string, schemas: PollSchemas<B>): ParsedStatus<B> {
   if (!isHostBody(body)) return { kind: "project", status: parseAt(schemas.status, body, url) };
   return { kind: "host", host: parseAt(schemas.host, body, url) };
 }
 
-function failedWithIdentity<B extends PollBodies>(parsed: ParsedStatus<B>, failure: unknown): DaemonAnswer<B> {
+function failedWithIdentity<B extends PollBodies>(parsed: ParsedStatus<B>, failure: unknown): FailedDaemonAnswer<B> {
   return parsed.kind === "project"
     ? { kind: "failed", project: parsed.status.project, ...pollFailure(failure) }
     : { kind: "failed", host: parsed.host, ...pollFailure(failure) };
@@ -227,7 +228,6 @@ function settleRoot(statusPromise: Promise<Settled>, attentionPromise: Promise<S
   return new Promise<RootOutcome>((resolve) => {
     let status: Settled | undefined;
     let attention: Settled | undefined;
-    let firstFailed: "status" | "attention" | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let done = false;
     const finish = () => {
@@ -235,37 +235,24 @@ function settleRoot(statusPromise: Promise<Settled>, attentionPromise: Promise<S
       done = true;
       if (timer != null) clearTimeout(timer);
       if (status == null) {
-        resolve({ kind: "failed", reason: (attention as { ok: false; reason: unknown }).reason });
+        resolve({ kind: "failed", reason: (attention as { ok: false; reason: unknown }).reason, statusPending: true });
         return;
       }
       if (!status.ok) {
-        if (attention != null && !attention.ok) {
-          if (isUnauthorized(attention.reason)) return resolve({ kind: "failed", reason: attention.reason });
-          if (isUnauthorized(status.reason)) return resolve({ kind: "failed", reason: status.reason });
-          if (firstFailed === "attention") return resolve({ kind: "failed", reason: attention.reason });
-        }
-        resolve({ kind: "failed", reason: status.reason });
+        const reason = attention != null && !attention.ok ? attention.reason : status.reason;
+        resolve({ kind: "failed", reason, statusPending: false });
         return;
       }
       resolve({ kind: "both", status: status.value, attention: attention! });
     };
-    const onFailure = (which: "status" | "attention", reason: unknown) => {
-      firstFailed ??= which;
-      if (which === "status" && isUnauthorized(reason)) {
-        finish();
-        return;
-      }
-      if (!done && timer == null) timer = setTimeout(finish, 0);
-    };
     void statusPromise.then((result) => {
       status = result;
-      if (attention != null) finish();
-      else if (!result.ok) onFailure("status", result.reason);
+      if (!result.ok || attention != null) finish();
     });
     void attentionPromise.then((result) => {
       attention = result;
       if (status != null) finish();
-      else if (!result.ok) onFailure("attention", result.reason);
+      else if (!result.ok && !done && timer == null) timer = setTimeout(finish, 0);
     });
   });
 }
@@ -275,8 +262,16 @@ function settleRoot(statusPromise: Promise<Settled>, attentionPromise: Promise<S
  *  own two under its prefix, side by side. A project the registry cannot
  *  name (its config does not load) is listed by the root and not asked.
  *  Every request is bounded by `signal` when given, and every body parsed
- *  with `schemas`. */
-export async function pollDaemon<B extends PollBodies>(base: string, fetchImpl: Fetch, signal: AbortSignal | undefined, schemas: PollSchemas<B>): Promise<DaemonAnswer<B>> {
+ *  with `schemas`. When `/attention` fails before `/status` arrives,
+ *  `onIdentity` receives the validated failure identity if `/status` settles
+ *  within `signal`. */
+export async function pollDaemon<B extends PollBodies>(
+  base: string,
+  fetchImpl: Fetch,
+  signal: AbortSignal | undefined,
+  schemas: PollSchemas<B>,
+  onIdentity?: (answer: FailedDaemonAnswer<B>) => void,
+): Promise<DaemonAnswer<B>> {
   const url = `${base}/status`;
   const attentionUrl = `${base}/attention`;
   const statusPromise: Promise<Settled> = fetchJson<unknown>(fetchImpl, url, undefined, signal).then(
@@ -288,7 +283,19 @@ export async function pollDaemon<B extends PollBodies>(base: string, fetchImpl: 
     (reason: unknown) => ({ ok: false as const, reason }),
   );
   const root = await settleRoot(statusPromise, attentionPromise);
-  if (root.kind === "failed") throw root.reason;
+  if (root.kind === "failed") {
+    if (root.statusPending && onIdentity) {
+      void statusPromise.then((result) => {
+        if (!result.ok) return;
+        try {
+          onIdentity(failedWithIdentity(parseStatusBody(result.value, url, schemas), root.reason));
+        } catch {
+          // Ignore schema-invalid late /status; the attention failure was already reported.
+        }
+      });
+    }
+    throw root.reason;
+  }
   let parsed: ParsedStatus<B>;
   try {
     parsed = parseStatusBody(root.status, url, schemas);
