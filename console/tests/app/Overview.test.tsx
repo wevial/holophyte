@@ -459,19 +459,16 @@ test("picking 2d and 7d filters merges across hosts and pages newest first, keep
     [WRITER]: [[merged(19, "CROTON-19", on(13, 16, 30))]],
   };
   await mountWeek("#/", weekFleet(pages));
-
-  expect(mergedTickets()).toEqual(["HOLO-30"]);
-  expect(screen.getByRole("img", { name: "1 merged today" })).toBeTruthy();
-
-  await pickMergedRange("2d");
-  expect(mergedTickets()).toEqual(["HOLO-30", "CROTON-19"]);
-  expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("2");
-  expect(screen.getByRole("img", { name: "1 merged today" })).toBeTruthy();
-
-  await pickMergedRange("7d");
-  expect(mergedTickets()).toEqual(["HOLO-30", "CROTON-19", "HOLO-25"]);
-  expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("3");
-  expect(screen.getByRole("img", { name: "1 merged today" })).toBeTruthy();
+  for (const [label, tickets, count] of [
+    ["Today", ["HOLO-30"], "1"],
+    ["2d", ["HOLO-30", "CROTON-19"], "2"],
+    ["7d", ["HOLO-30", "CROTON-19", "HOLO-25"], "3"],
+  ] as const) {
+    if (label !== "Today") await pickMergedRange(label);
+    expect(mergedTickets()).toEqual([...tickets]);
+    expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe(count);
+    expect(screen.getByRole("img", { name: "1 merged today" })).toBeTruthy();
+  }
   cleanup();
 
   await mountWeek("#/?project=holophyte", weekFleet(pages));
@@ -504,10 +501,10 @@ test("with more than three merges in a range, Merged lists the three newest and 
     [DEMO]: [[...mergesOn(41, "HOLO", 4, on(14, 14, 40)), merged(40, "HOLO-40", on(13, 16, 0)), merged(39, "HOLO-39", on(9, 11, 0))]],
   });
 
-  for (const { label, preset, more, hash, runsRange } of [
-    { label: "Today", preset: "today", more: "1 more", hash: "#/runs?state=merged&range=today", runsRange: "Range: Today" },
-    { label: "2d", preset: "2d", more: "2 more", hash: "#/runs?state=merged&range=2d", runsRange: "Range: 2 days" },
-    { label: "7d", preset: "7d", more: "3 more", hash: "#/runs?state=merged&range=7d", runsRange: "Range: 7 days" },
+  for (const { label, more, hash, runsRange } of [
+    { label: "Today", more: "1 more", hash: "#/runs?state=merged&range=today", runsRange: "Range: Today" },
+    { label: "2d", more: "2 more", hash: "#/runs?state=merged&range=2d", runsRange: "Range: 2 days" },
+    { label: "7d", more: "3 more", hash: "#/runs?state=merged&range=7d", runsRange: "Range: 7 days" },
   ] as const) {
     await mountWeek("#/", fetchImpl);
     if (label !== "Today") await pickMergedRange(label);
@@ -519,23 +516,21 @@ test("with more than three merges in a range, Merged lists the three newest and 
     expect(screen.getByRole("heading", { level: 1, name: "Runs" })).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Merged\b/ }).getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByRole("button", { name: runsRange })).toBeTruthy();
-    expect(window.location.hash).toBe(preset === "7d" ? "#/runs?state=merged" : hash);
+    expect(window.location.hash).toBe(label === "7d" ? "#/runs?state=merged" : hash);
     cleanup();
   }
 });
 
 test("when a range has no merges, Merged shows that range's empty line", async () => {
   await mountWeek("#/", weekFleet({ [DEMO]: [[merged(10, "HOLO-10", on(7, 23, 59))]] }));
-
-  expect(within(mergedRegion()).getByText("Nothing merged yet today.")).toBeTruthy();
-  expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("0");
-  expect(within(mergedRegion()).queryByRole("link", { name: /more$/ })).toBeNull();
-
-  await pickMergedRange("2d");
-  expect(within(mergedRegion()).getByText("Nothing merged in the last 2 days.")).toBeTruthy();
-  expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("0");
-
-  await pickMergedRange("7d");
-  expect(within(mergedRegion()).getByText("Nothing merged in the last 7 days.")).toBeTruthy();
-  expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("0");
+  for (const [label, empty] of [
+    ["Today", "Nothing merged yet today."],
+    ["2d", "Nothing merged in the last 2 days."],
+    ["7d", "Nothing merged in the last 7 days."],
+  ] as const) {
+    if (label !== "Today") await pickMergedRange(label);
+    expect(within(mergedRegion()).getByText(empty)).toBeTruthy();
+    expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("0");
+    expect(within(mergedRegion()).queryByRole("link", { name: /more$/ })).toBeNull();
+  }
 });
