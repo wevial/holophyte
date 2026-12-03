@@ -1,63 +1,45 @@
 import { afterEach, expect, test } from "bun:test";
-import { act, cleanup, render, within } from "@testing-library/react";
+import { cleanup, render } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { createHashHistory, createRootRoute, createRouter, RouterProvider } from "@tanstack/react-router";
 import type { PeersState } from "../../src/hooks/usePeers";
 import type { LedgerEntry } from "../../src/lib/contract.gen";
 import { DayLog } from "../../src/app/components/DayLog";
-import { EVERYTHING, type DayLogFilter } from "../../src/app/dayLog";
+import { EVERYTHING } from "../../src/app/dayLog";
 import { consoleQueryClient, type ContractBodies } from "../../src/app/fleet";
-import { OriginContext, PeersContext, PollDepsContext } from "../../src/app/scope";
-import { fakeDeps, settle } from "../harness";
+import { PeersContext, PollDepsContext } from "../../src/app/scope";
+import { fakeDeps } from "../harness";
 
-const ORIGIN = "http://writer-host:7710";
-const NOW = new Date(2026, 9, 15, 12, 0).getTime();
-const at = (hour: number, minute: number) => new Date(2026, 9, 15, hour, minute).getTime();
-
-const entry = (time: number, kind: string, source: string, ticket: string, text: string): LedgerEntry => ({
-  at: time, run: 1, ticket, pr_url: null, kind, source, text, project: "/srv/dev/demo",
+const entry = (kind: string, source = "loop", text = ""): LedgerEntry => ({
+  at: 0, run: null, ticket: null, pr_url: null, kind, source, text,
 });
 
 const fillOf = (element: Element) => [...element.classList].filter((name) => /^(bg|from|to)-/.test(name));
 const SOLID = ["bg-rule"];
 const FADE = ["bg-linear-to-b", "from-rule", "to-transparent"];
 
-async function renderLog(entries: LedgerEntry[], preview: DayLogFilter = EVERYTHING) {
-  window.location.hash = "#/";
-  const peers: PeersState<ContractBodies> = { hosts: [], polledAgo: 0, polls: 1, now: NOW };
+function renderLog(entries: LedgerEntry[]) {
+  const peers: PeersState<ContractBodies> = { hosts: [], polledAgo: 0, polls: 1, now: 0 };
   const fake = fakeDeps(async () => Response.json({ day_log: null, updated_ms: null }));
-  const queries = consoleQueryClient();
-  const root = createRootRoute({
-    component: () => (
-      <QueryClientProvider client={queries}>
-        <OriginContext.Provider value={ORIGIN}>
-          <PollDepsContext.Provider value={fake.deps}>
-            <PeersContext.Provider value={peers}>
-              <DayLog entries={entries} preview={preview} />
-            </PeersContext.Provider>
-          </PollDepsContext.Provider>
-        </OriginContext.Provider>
-      </QueryClientProvider>
-    ),
-  });
-  const view = render(<RouterProvider router={createRouter({ routeTree: root, history: createHashHistory() })} />);
-  await act(settle);
-  await act(settle);
-  return within(view.container).getAllByRole("listitem");
+  return render(
+    <QueryClientProvider client={consoleQueryClient()}>
+      <PollDepsContext.Provider value={fake.deps}>
+        <PeersContext.Provider value={peers}>
+          <DayLog entries={entries} preview={EVERYTHING} />
+        </PeersContext.Provider>
+      </PollDepsContext.Provider>
+    </QueryClientProvider>,
+  ).getAllByRole("listitem");
 }
 
-afterEach(() => {
-  cleanup();
-  window.location.hash = "";
-});
+afterEach(cleanup);
 
-test("glyph elements carry no background class across merged, failed, needs-you, operator and quiet dot rows", async () => {
-  const rows = await renderLog([
-    entry(at(11, 25), "merge", "loop", "DEMO-5", "MERGED to main as 5acc138."),
-    entry(at(11, 20), "failure", "factory", "DEMO-4", "verify failed"),
-    entry(at(11, 15), "park", "factory", "DEMO-3", "which flag name should ship?"),
-    entry(at(11, 10), "intervention", "operator", "DEMO-2", "human requeue: retry after flaky check"),
-    entry(at(11, 5), "round", "loop", "DEMO-1", "Round 1: APPROVE"),
+test("glyph elements carry no background class across merged, failed, needs-you, operator and quiet dot rows", () => {
+  const rows = renderLog([
+    entry("merge"),
+    entry("failure"),
+    entry("park"),
+    entry("intervention", "operator", "human requeue: retry after flaky check"),
+    entry("round", "loop", "Round 1: APPROVE"),
   ]);
   const glyphs = rows.map((row) => row.querySelector("[data-tone]")!);
   expect(glyphs.map((glyph) => glyph.getAttribute("data-tone"))).toEqual(["live", "bad", "ask", "act", "ink-3"]);
@@ -67,11 +49,11 @@ test("glyph elements carry no background class across merged, failed, needs-you,
   }
 });
 
-test("a middle row with a glyph draws decorative rail segments above and below the glyph without covering it", async () => {
-  const rows = await renderLog([
-    entry(at(11, 30), "merge", "loop", "DEMO-3", "MERGED to main."),
-    entry(at(11, 20), "intervention", "operator", "DEMO-2", "human steer: keep the rail broken"),
-    entry(at(11, 10), "round", "loop", "DEMO-1", "Round 1: APPROVE"),
+test("a middle row with a glyph draws decorative rail segments above and below the glyph without covering it", () => {
+  const rows = renderLog([
+    entry("merge"),
+    entry("intervention", "operator", "human steer: keep the rail broken"),
+    entry("round", "loop", "Round 1: APPROVE"),
   ]);
   const glyph = rows[1]!.querySelector("[data-tone]")!;
   const cell = glyph.parentElement!;
@@ -90,11 +72,11 @@ test("a middle row with a glyph draws decorative rail segments above and below t
   expect(below.classList.contains("flex-1")).toBe(true);
 });
 
-test("the first row has no rail above its glyph and the last row fades only below its glyph", async () => {
-  const three = await renderLog([
-    entry(at(11, 30), "merge", "loop", "DEMO-3", "MERGED to main."),
-    entry(at(11, 20), "intervention", "operator", "DEMO-2", "human requeue: retry"),
-    entry(at(11, 10), "round", "loop", "DEMO-1", "Round 1: APPROVE"),
+test("the first row has no rail above its glyph and the last row fades only below its glyph", () => {
+  const three = renderLog([
+    entry("merge"),
+    entry("intervention", "operator", "human requeue: retry"),
+    entry("round", "loop", "Round 1: APPROVE"),
   ]);
   const firstCell = three[0]!.querySelector("[data-tone]")!.parentElement!;
   expect(three[0]!.querySelector('[data-rail="above"]')).toBeNull();
@@ -110,18 +92,16 @@ test("the first row has no rail above its glyph and the last row fades only belo
   expect(fillOf(lastCell.lastElementChild!)).toEqual(FADE);
   cleanup();
 
-  const one = await renderLog([entry(at(11, 30), "merge", "loop", "DEMO-1", "MERGED to main.")]);
+  const one = renderLog([entry("merge")]);
   const onlyCell = one[0]!.querySelector("[data-tone]")!.parentElement!;
   expect(one[0]!.querySelector('[data-rail="above"]')).toBeNull();
   expect([...onlyCell.children].map((child) => child.getAttribute("data-rail") ?? child.getAttribute("data-tone"))).toEqual(["live", "below"]);
   expect(fillOf(onlyCell.lastElementChild!)).toEqual(FADE);
 });
 
-test("a row without a glyph keeps one continuous decorative rail segment", async () => {
-  const many = Array.from({ length: 27 }, (_, index) =>
-    entry(at(11, 59 - index), "merge", "loop", `DEMO-${index + 1}`, "MERGED to main."),
-  );
-  const rows = await renderLog(many);
+test("a row without a glyph keeps one continuous decorative rail segment", () => {
+  const many = Array.from({ length: 27 }, () => entry("merge"));
+  const rows = renderLog(many);
   const overflow = rows.at(-1)!;
   expect(overflow.textContent).toBe("and 2 earlier today");
   expect(overflow.querySelector("[data-tone]")).toBeNull();
