@@ -7,7 +7,7 @@ import type { Attention, Status } from "../../src/lib/contract.gen";
 import { tokenedFetch, type Fetch } from "../../src/lib/poll";
 import { tokenKey } from "../../src/lib/token";
 import { consoleQueryClient, useFleet, type ContractBodies } from "../../src/app/fleet";
-import { weekSince } from "../../src/app/queries";
+import { routeKey, weekSince } from "../../src/app/queries";
 import { ConsoleApp } from "../../src/app/router";
 import { fakeDeps, peersFetch, settle } from "../harness";
 
@@ -242,4 +242,68 @@ test("a late /status from a superseded poll does not overwrite a newer poll's ho
     error: null,
     status: expect.objectContaining({ project: "/srv/dev/current" }),
   });
+});
+
+test("a superseded poll does not clear or reset route queries committed by a newer poll", async () => {
+  let poll = 1;
+  let releaseSupersededStatus!: () => void;
+  let releaseSupersededAttention!: () => void;
+  const fetch: Fetch = (url) => {
+    if (url === `${ORIGIN}/peers`) return Promise.resolve(Response.json({ self: "writer-host:7710", peers: [] }));
+    if (poll === 1) {
+      if (url === `${ORIGIN}/status`) return Promise.resolve(Response.json({ ...status, project: "/srv/dev/old" }));
+      if (url === `${ORIGIN}/attention`) return Promise.resolve(Response.json({ ...attention, project: "/srv/dev/old" }));
+    }
+    if (poll === 2) {
+      if (url === `${ORIGIN}/status`) {
+        return new Promise<Response>((resolve) => {
+          releaseSupersededStatus = () => resolve(Response.json({ ...status, project: "/srv/dev/new" }));
+        });
+      }
+      if (url === `${ORIGIN}/attention`) {
+        return new Promise<Response>((resolve) => {
+          releaseSupersededAttention = () => resolve(Response.json({ ...attention, project: "/srv/dev/new" }));
+        });
+      }
+    }
+    if (url === `${ORIGIN}/status`) return Promise.resolve(Response.json({ ...status, project: "/srv/dev/new" }));
+    if (url === `${ORIGIN}/attention`) return Promise.resolve(Response.json({ ...attention, project: "/srv/dev/new" }));
+    return Promise.resolve(new Response("not found", { status: 404 }));
+  };
+
+  const { queries, hook } = await fleetOf(fetch);
+  expect(hook.result.current.polls).toBe(1);
+  expect(hook.result.current.hosts[0]).toMatchObject({ project: "/srv/dev/old", error: null });
+
+  const shippedKey = routeKey(ORIGIN, "/shipped?limit=200");
+  queries.setQueryData(shippedKey, { rows: [{ id: 1 }] });
+
+  poll = 2;
+  const superseded = queries.refetchQueries({ queryKey: ["fleet", ORIGIN], exact: true });
+  await act(settle);
+
+  poll = 3;
+  await act(async () => {
+    await queries.refetchQueries({ queryKey: ["fleet", ORIGIN], exact: true }, { cancelRefetch: true });
+    await settle();
+  });
+  expect(hook.result.current.polls).toBe(2);
+  expect(hook.result.current.hosts[0]).toMatchObject({ project: "/srv/dev/new", error: null });
+  expect(queries.getQueryData(shippedKey)).toBeUndefined();
+
+  const currentData = { rows: [{ id: 2 }] };
+  queries.setQueryData(shippedKey, currentData);
+
+  try {
+    releaseSupersededStatus();
+    releaseSupersededAttention();
+    await act(async () => {
+      await superseded;
+      await settle();
+    });
+  } finally {
+    releaseSupersededStatus?.();
+    releaseSupersededAttention?.();
+  }
+  expect(queries.getQueryData<typeof currentData>(shippedKey)).toEqual(currentData);
 });

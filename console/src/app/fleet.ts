@@ -179,7 +179,7 @@ export function useFleet(origin: string, deps: PollDeps): PeersState<ContractBod
       pendingLate.clear();
       committed = true;
       const hosts = mergeHosts(known, mergedResults, pollNow);
-      clearSwitchedRoutes(client, known, hosts);
+      if (isLatestPoll(client, origin, token)) clearSwitchedRoutes(client, known, hosts);
       return { hosts, polls: pollNumber };
     },
     refetchInterval: POLL_INTERVAL_MS,

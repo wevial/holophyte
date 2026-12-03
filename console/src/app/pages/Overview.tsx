@@ -109,7 +109,7 @@ export function Overview() {
   const since = mergedSince(view.now, picked.back);
   const { hosts: everyHost } = useConsolePeers();
   const log = useDayLedger(view.hosts, view.now, deps);
-  const week = useMergedSince(view.hosts.filter((host) => host.status != null), localMonday(view.now), deps.fetch);
+  const week = useMergedSince(view.hosts.filter((host) => host.status != null), localMonday(view.now), deps.fetch, view.project, everyHost);
   const today = useTodayShipped(view.hosts, deps.fetch, view.project, everyHost);
   const ranged = useMergedSince(view.hosts, since, deps.fetch, view.project, everyHost);
   const colours = projectColours(view.hosts);
