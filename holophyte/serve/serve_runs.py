@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-import threading
 from datetime import datetime, timezone
 from time import time
 from urllib.parse import parse_qs
@@ -736,14 +735,12 @@ def scrubbed_answer(project, run_id, body):
     return 200, scrubbed(body, secrets)
 
 
-SECRETS_SEEN = {}
-SECRETS_SEEN_LOCK = threading.Lock()
 READ_FILE = object()
 
 
 def current_secrets(project, *snapshots, on_disk=READ_FILE):
     from holophyte.config.reader import load_config
-    from holophyte.redact import known_secrets
+    from holophyte.redact import known_secrets, remember_secrets, seen_secrets
     found = frozenset().union(*map(known_secrets, snapshots))
     if on_disk is READ_FILE:
         try:
@@ -752,10 +749,8 @@ def current_secrets(project, *snapshots, on_disk=READ_FILE):
             on_disk = None
     if on_disk is not None:
         found |= known_secrets(project.config()) | known_secrets(on_disk)
-    with SECRETS_SEEN_LOCK:
-        seen = SECRETS_SEEN.setdefault(str(project.config_path), set())
-        seen |= found
-        return None if on_disk is None else frozenset(seen)
+    remember_secrets(project.config_path, found)
+    return None if on_disk is None else seen_secrets(project.config_path)
 
 
 def served_pipeline(pinned):

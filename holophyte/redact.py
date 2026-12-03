@@ -4,6 +4,7 @@ import builtins
 import contextlib
 import os
 import re
+import threading
 import tomllib
 
 REDACTED = "[redacted]"
@@ -385,6 +386,23 @@ def known_secrets(document, environ=None):
     values = [str(v) for v in secret_leaves(document or {}).values()]
     values += [environ.get(name, "") for name in ENV_SECRETS]
     return frozenset(v for v in values if v.strip()) | _environment_values
+
+
+_SECRETS_SEEN = {}
+_SECRETS_SEEN_LOCK = threading.Lock()
+
+
+def remember_secrets(config_path, secrets):
+    values = tuple(v for v in secrets if v)
+    if not values:
+        return
+    with _SECRETS_SEEN_LOCK:
+        _SECRETS_SEEN.setdefault(str(config_path), set()).update(values)
+
+
+def seen_secrets(config_path):
+    with _SECRETS_SEEN_LOCK:
+        return frozenset(_SECRETS_SEEN.get(str(config_path), ()))
 
 
 def redact_prose(text, secrets=(), *, assignments=True):

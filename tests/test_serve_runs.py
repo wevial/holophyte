@@ -1,11 +1,13 @@
 """HTTP run, shipped and startup-outage read regressions."""
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import socket
 import sqlite3
 import sys
+import threading
 from pathlib import Path
 from time import time
 from unittest.mock import patch
@@ -26,8 +28,14 @@ import holophyte.loop.pipeline  # noqa: E402 - after the sys.path insert above
 import holophyte.pr.pullrequest  # noqa: E402 - after the sys.path insert above
 import holophyte.serve.serve_runs  # noqa: E402 - after the sys.path insert above
 import store  # noqa: E402 - after the sys.path insert above
+import store.stages  # noqa: E402 - after the sys.path insert above
 import store.tickets  # noqa: E402 - after the sys.path insert above
 from holophyte.config.config_tables import LOOP_KEYS  # noqa: E402
+from holophyte.config.project import Project  # noqa: E402
+from holophyte.host.registry import Host, settings  # noqa: E402
+from holophyte.redact import seen_secrets  # noqa: E402
+from holophyte.serve.serve_host import HostServer, host_tokens  # noqa: E402
+from tests.host_fixture import HostFixture
 from tests.phase_fixture import finish_run
 from tests.ticket_url_fixture import assert_api_url
 from tests.transcript_fixture import TranscriptCase
@@ -1197,3 +1205,86 @@ class TurnTests(TranscriptCase):
                 self.assertEqual(body['run'], self.run)
                 self.assertNotIn('turns', body)
                 self.assertNotIn('implement', self.raw_body)
+
+
+class HostSecretsTests(HostFixture):
+    def setUp(self):
+        super().setUp()
+        self.paths = {name: self.repo(name) for name in ('alpha', 'beta')}
+        for name in ('alpha', 'beta'):
+            self.cli('project', 'add', str(self.paths[name]))
+
+    def seed_attempt(self, name, detail):
+        path = self.paths[name]
+        now = int(time() * 1000)
+        with store.open(str(Project.locate(path).store_path)) as conn:
+            project = store.tickets.ensure_project(conn, f'team-{name}', path)
+            ticket = store.tickets.mirror_ticket(
+                conn, project, linear_issue_id=f'issue-{name}',
+                linear_identifier='KO-7', title=f'{name} ticket',
+                acceptance_criteria=['Given the ticket, then it is worked'],
+                verification_commands=['echo ok'], time_box_ms=25 * MIN)
+            store.tickets.transition(conn, ticket, 'in_flight')
+            run = store.claim(conn, project, ticket, now=now - 2 * MIN)
+            attempt = store.stages.open_stage(
+                conn, run, 'implement', 'a' * 40, detail, now=now - MIN)
+            store.stages.close_stage(
+                conn, attempt, 'fail', 'end', 'b' * 40, (), now=now)
+            conn.commit()
+        return run
+
+    def start_host(self):
+        host = Host.locate()
+        knobs = settings(host)
+        read, write = host_tokens(host, knobs, '127.0.0.1', host.projects())
+        server = HostServer(host, knobs, ('127.0.0.1', 0),
+                            console_dir=self.root / 'no-console',
+                            read_token=read, write_token=write)
+        thread = threading.Thread(target=server.serve_forever,
+                                  kwargs={'poll_interval': 0.01}, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        self.port = server.server_address[1]
+
+    def get(self, path):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        try:
+            conn.request('GET', path)
+            response = conn.getresponse()
+            raw = response.read().decode()
+            return response.status, raw, json.loads(raw)
+        finally:
+            conn.close()
+
+    def test_one_projects_secret_is_not_redacted_in_another_projects_attempt(self):
+        secret = 'alpha-only-secret-0123456789'
+        alpha_config = Project.locate(self.paths['alpha']).config_path
+        alpha_config.write_text(
+            alpha_config.read_text() + f"\n[extra]\napi_key = '{secret}'\n")
+        alpha_run = self.seed_attempt('alpha', {'error': f'saw {secret}'})
+        beta_run = self.seed_attempt('beta', {'error': f'ordinary {secret}'})
+        self.start_host()
+        code, raw, body = self.get(f'/projects/alpha/runs/{alpha_run}/stages')
+        self.assertEqual(code, 200)
+        self.assertEqual(body['attempts'][0]['detail']['error'],
+                         'saw [redacted]')
+        self.assertNotIn(secret, raw)
+        code, _, body = self.get(f'/projects/beta/runs/{beta_run}/stages')
+        self.assertEqual(code, 200)
+        self.assertEqual(body['attempts'][0]['detail']['error'],
+                         f'ordinary {secret}')
+
+    def test_an_unreadable_project_config_adds_no_secrets_and_keeps_its_error(self):
+        secret = 'healthy-alpha-secret-0123456789'
+        alpha_config = Project.locate(self.paths['alpha']).config_path
+        beta_config = Project.locate(self.paths['beta']).config_path
+        alpha_config.write_text(
+            alpha_config.read_text() + f"\n[extra]\napi_key = '{secret}'\n")
+        beta_config.write_text("[extra]\napi_key = 'broken-secret'\n[[\n")
+        entries = {entry.path: entry for entry in Host.locate().projects()}
+        self.assertIsNone(entries[self.paths['alpha']].error)
+        self.assertIn(secret, seen_secrets(alpha_config))
+        self.assertIsNotNone(entries[self.paths['beta']].error)
+        self.assertEqual(seen_secrets(beta_config), frozenset())

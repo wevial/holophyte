@@ -10,7 +10,7 @@ from holophyte.config.config_tables import board_config, board_mode, split_addre
 from holophyte.config.project import DEFAULT_HOLOPHYTE_HOME, Project
 from holophyte.config.serve_settings import serve_config
 from holophyte.config.worktree_settings import ENV_NAME, process_value
-from holophyte.redact import values_held
+from holophyte.redact import known_secrets, remember_secrets, values_held
 
 HOST_FILE = "host.toml"
 # Any other key is refused, so a typo is not a knob the operator believes set.
@@ -220,6 +220,10 @@ class Host:
         configs = tuple(_stamp(Project.locate(path, adopt=False).config_path)
                         for path in paths)
         entries = tuple(_entry(path) for path in paths)
+        for entry in entries:
+            if entry.error is None:
+                remember_secrets(entry.target.config_path,
+                                 known_secrets(entry.target.config()))
         _refuse_duplicates(entries, self.path)
         state = ((registry, configs), table, entries)
         self._state = state
