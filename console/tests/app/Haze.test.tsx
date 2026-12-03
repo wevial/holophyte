@@ -20,6 +20,7 @@ const status = await Bun.file(new URL("../../../tests/fixtures/serve/status.json
 let canvasDraws: [number, number][] = [];
 /** Every drawArrays call, offscreen passes included. */
 let drawCalls = 0;
+let drawCallsAtCanvasDraw: number[] = [];
 let lastReveal: number | undefined;
 
 /** A WebGL2 context that grants float targets, compiles every shader, links every program and records draws and uReveal. */
@@ -39,7 +40,7 @@ function grantingGl(canvas: HTMLCanvasElement) {
       if (name === "getExtension") return (extension: string) => (extension === "EXT_color_buffer_float" ? {} : null);
       if (name === "bindFramebuffer") return (_target: unknown, bound: unknown) => { framebuffer = bound; };
       if (name === "viewport") return (_x: number, _y: number, width: number, height: number) => { viewport = [width, height]; };
-      if (name === "drawArrays") return () => { drawCalls += 1; if (framebuffer === null) canvasDraws.push(viewport); };
+      if (name === "drawArrays") return () => { drawCalls += 1; if (framebuffer === null) { canvasDraws.push(viewport); drawCallsAtCanvasDraw.push(drawCalls); } };
       return () => ({});
     },
   });
@@ -55,6 +56,7 @@ beforeEach(() => {
   contextAlpha = undefined;
   canvasDraws = [];
   drawCalls = 0;
+  drawCallsAtCanvasDraw = [];
   lastReveal = undefined;
   spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation((function (this: HTMLCanvasElement, kind: string, attributes?: WebGLContextAttributes) {
     if (kind !== "webgl2") return null;
@@ -251,14 +253,17 @@ function countDraws(run: () => void): number {
   return drawCalls - before;
 }
 
-function withLava<T>(motion: boolean, run: (ctx: { handle: lava.LavaHandle; canvas: HTMLCanvasElement; mountDraws: number; held: ReturnType<typeof heldFrames> }) => T): T {
+function withLava<T>(motion: boolean, run: (ctx: { handle: lava.LavaHandle; canvas: HTMLCanvasElement; mountDraws: number; mountCanvasDrawAt: number[]; held: ReturnType<typeof heldFrames> }) => T): T {
   const held = heldFrames();
   const container = document.createElement("div");
   let handle: lava.LavaHandle | undefined;
   try {
     const before = drawCalls;
+    const beforeCanvas = drawCallsAtCanvasDraw.length;
+    lastReveal = undefined;
     handle = lava.mount(container, { motion });
-    return run({ handle, canvas: container.querySelector("canvas")!, mountDraws: drawCalls - before, held });
+    const mountCanvasDrawAt = drawCallsAtCanvasDraw.slice(beforeCanvas).map((at) => at - before);
+    return run({ handle, canvas: container.querySelector("canvas")!, mountDraws: drawCalls - before, mountCanvasDrawAt, held });
   } finally {
     handle?.destroy();
     held.restore();
@@ -336,10 +341,11 @@ test("a moving lava runs less than a second of simulation on mount, then finishe
   });
 });
 
-test("a still lava finishes its full warm-up before mount returns, with Motion off or reduced motion", () => {
+test("a still lava finishes its full warm-up before drawing its still frame on mount, with Motion off or reduced motion", () => {
   const threeSecondDraws = lavaAdvanceDraws(3);
-  const checkStill = (motion: boolean) => withLava(motion, ({ mountDraws }) => {
-    expect(mountDraws).toBeGreaterThanOrEqual(threeSecondDraws);
+  const checkStill = (motion: boolean) => withLava(motion, ({ mountCanvasDrawAt }) => {
+    expect(mountCanvasDrawAt).toHaveLength(1);
+    expect(mountCanvasDrawAt[0]).toBeGreaterThanOrEqual(threeSecondDraws);
     expect(lastReveal).toBe(1);
   });
   checkStill(false);
