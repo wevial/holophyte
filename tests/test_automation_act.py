@@ -7,10 +7,13 @@ Run: python3 -m unittest discover -s tests -p 'test_automation_act.py' -v
 import contextlib
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -19,6 +22,8 @@ import store.automations
 from holophyte.config.project import Project
 from holophyte.host.registry import HOST_FILE
 from holophyte.isolation import launcher
+from holophyte.loop.gates import InfraFailure
+from holophyte.pr import github
 from tests.host_fixture import git
 from tests.main_watch_fixture import job, sweep_pass
 from tests.test_automation_switches import SwitchFixture
@@ -289,6 +294,51 @@ class ActTests(ActFixture):
         self.assertEqual(self.only("alpha").state, "confirmed")
         self.assertEqual(self.pauses("alpha"), [])
 
+    def test_a_pause_sent_during_a_slow_rerun_post_waits_and_commits(self):
+        self.act("alpha")
+        self.recorded_pass()
+        firing_id = self.only("alpha").id
+        self.act_github.answer(
+            self.paths["alpha"],
+            "EXEC BEFORE POST repos/o/alpha/actions/runs/7/rerun-failed-jobs",
+            "import time\ntime.sleep(90)\n")
+        proc = subprocess.Popen(
+            [sys.executable, FACTORY, "--automation-firing", str(firing_id),
+             str(self.paths["alpha"])],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True)
+        try:
+            deadline = time.monotonic() + 30
+            while not self.rerun_posts("alpha"):
+                if proc.poll() is not None:
+                    self.fail(f"worker exited early ({proc.returncode}):"
+                              f" {proc.stderr.read()}")
+                if time.monotonic() >= deadline:
+                    self.fail("worker never logged the rerun POST")
+                time.sleep(0.05)
+            self.assertIsNone(proc.poll(),
+                              "worker ended before pause was sent")
+
+            code, err = self.holo("automation", "pause", "main_watch", "stop",
+                                  "-p", "alpha")
+            self.assertEqual(code, 0, err)
+            _, worker_err = proc.communicate(timeout=30)
+            self.assertEqual(proc.returncode, 0, worker_err)
+        finally:
+            if proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5)
+            proc.stdout.close()
+            proc.stderr.close()
+
+        self.assertEqual(self.pauses("alpha"),
+                         [("main_watch", "stop", "operator", None, None)])
+        firing = self.only("alpha")
+        self.assertEqual(firing.state, "refused")
+        self.assertIn("did not answer in 15s", firing.reason)
+        self.assertFalse(firing.detail["github_refused"])
+
     def test_a_failed_later_read_still_starts_the_leased_firing(self):
         self.act("alpha")
         repo, path = "repos/o/alpha", self.paths["alpha"]
@@ -411,6 +461,86 @@ class ActTests(ActFixture):
         self.assertEqual(firing.state, "canceled")
         self.assertIn("report-only repository o/alpha", firing.reason)
         self.assertEqual(self.act_github.writes(self.paths["alpha"]), [])
+
+
+class RerunTimeoutTests(ActFixture):
+    def test_rest_timeout_skips_retries_past_the_bound(self):
+        self.act("alpha")
+        target = self.target("alpha")
+        pull = github.PullRequest("github.com", "o", "alpha", 0,
+                                  "https://github.com/o/alpha/pull/0")
+        path = "repos/o/alpha/actions/runs/7/rerun-failed-jobs"
+        self.act_github.answer(
+            self.paths["alpha"], f"EXEC BEFORE POST {path}",
+            "sys.exit(print('Post https://api.github.com:"
+            " dial tcp 127.0.0.1:443: connection refused',"
+            " file=sys.stderr) or 1)")
+
+        started = time.monotonic()
+        with patch.object(github, "GH_RETRY_S", (0.2, 5.0)), \
+                self.assertRaisesRegex(InfraFailure, "connection refused"):
+            github.rest(target, pull, "POST", path, timeout=1.5)
+        elapsed = time.monotonic() - started
+
+        self.assertEqual(len(self.rerun_posts("alpha")), 2)
+        self.assertLess(elapsed, 2.5)
+
+    def test_rest_timeout_caps_a_retry_attempt_to_the_time_left(self):
+        self.act("alpha")
+        target = self.target("alpha")
+        pull = github.PullRequest("github.com", "o", "alpha", 0,
+                                  "https://github.com/o/alpha/pull/0")
+        path = "repos/o/alpha/actions/runs/7/rerun-failed-jobs"
+        marker = self.root / "attempt-1"
+        self.act_github.answer(
+            self.paths["alpha"], f"EXEC BEFORE POST {path}",
+            f"marker = Path({str(marker)!r})\n"
+            "if not marker.exists():\n"
+            "    marker.write_text('1')\n"
+            "    sys.exit(print('dial tcp 127.0.0.1:443: connection refused',"
+            " file=sys.stderr) or 1)\n"
+            "import time\n"
+            "time.sleep(5)\n")
+
+        started = time.monotonic()
+        with patch.object(github, "GH_RETRY_S", (0.8, 5.0)), \
+                self.assertRaisesRegex(InfraFailure,
+                                       r"did not answer in 1\.8s"):
+            github.rest(target, pull, "POST", path, timeout=1.8)
+        elapsed = time.monotonic() - started
+
+        self.assertEqual(len(self.rerun_posts("alpha")), 2)
+        self.assertLess(elapsed, 2.4)
+
+    def test_rest_timeout_bounds_the_token_path(self):
+        release = threading.Event()
+
+        class SlowHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                release.wait(timeout=5)
+
+            def log_message(self, *_args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), SlowHandler)
+        threading.Thread(target=server.serve_forever,
+                         kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(release.set)
+        pull = github.PullRequest("github.com", "o", "alpha", 0,
+                                  "https://github.com/o/alpha/pull/0")
+
+        started = time.monotonic()
+        with patch.object(github.shutil, "which", return_value=None), \
+                patch.object(github, "API",
+                             f"http://127.0.0.1:{server.server_address[1]}"), \
+                patch.dict(os.environ, {"GH_TOKEN": "ghp-timeout-test"}), \
+                self.assertRaisesRegex(InfraFailure, "timed out"):
+            github.rest(SimpleNamespace(), pull, "POST",
+                        "repos/o/alpha/actions/runs/7/rerun-failed-jobs",
+                        timeout=0.3)
+        self.assertLess(time.monotonic() - started, 2.0)
 
 
 class PolicyTests(ActFixture):

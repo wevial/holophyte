@@ -66,6 +66,10 @@ class MergeRefused(Exception):
     pass
 
 
+class _GhTimeout(InfraFailure):
+    pass
+
+
 @dataclass(frozen=True)
 class PullRequest:
     host: str
@@ -548,8 +552,10 @@ def graphql(target, pull, query, variables):
     return answer.get("data") or {}
 
 
-def rest(target, pull, method, path, payload=None):
-    return _call(target, pull.host, method, path, payload)
+def rest(target, pull, method, path, payload=None, *, timeout=None):
+    if timeout is None:
+        return _call(target, pull.host, method, path, payload)
+    return _call(target, pull.host, method, path, payload, timeout=timeout)
 
 
 def pull_body_html(target, pull):
@@ -590,10 +596,12 @@ def artifact_zip(target, pull, artifact_id):
     return r.stdout
 
 
-def _call(target, host, method, path, payload, accept=JSON):
+def _call(target, host, method, path, payload, accept=JSON, timeout=None):
     if shutil.which(GH) is not None:
-        return _call_with_gh(target, host, method, path, payload, accept)
-    return _call_with_api(host, method, path, payload, _route_token(), accept)
+        return _call_with_gh(target, host, method, path, payload, accept,
+                             timeout=timeout)
+    return _call_with_api(host, method, path, payload, _route_token(), accept,
+                          timeout=timeout)
 
 
 def _route_token():
@@ -604,8 +612,9 @@ def _route_token():
     return token
 
 
-def _call_with_gh(target, host, method, path, payload, accept):
-    stdout = _gh_output(target, host, method, path, payload, accept)
+def _call_with_gh(target, host, method, path, payload, accept, timeout=None):
+    stdout = _gh_output(target, host, method, path, payload, accept,
+                        timeout=timeout)
     try:
         return json.loads(stdout) if stdout.strip() else {}
     except ValueError:
@@ -613,7 +622,8 @@ def _call_with_gh(target, host, method, path, payload, accept):
                            f" JSON: {_short(stdout)}") from None
 
 
-def _gh_output(target, host, method, path, payload, accept=JSON, flags=()):
+def _gh_output(target, host, method, path, payload, accept=JSON, flags=(),
+               timeout=None):
     deadline.admit(f"GitHub's {method} {path} request")
     argv = [GH, "api", *flags, "--hostname", host, "--method", method, path]
     if accept != JSON:
@@ -622,11 +632,14 @@ def _gh_output(target, host, method, path, payload, accept=JSON, flags=()):
     if payload is not None:
         argv += ["--input", "-"]
         body = json.dumps(payload)
+    end = None if timeout is None else time.monotonic() + timeout
     for wait in (*GH_RETRY_S, None):
-        r = _gh_run(target, argv, body, path)
+        r = _gh_attempt(target, argv, body, path, timeout, end)
         if not r.returncode:
             return r.stdout
         if wait is None or not _never_connected(r.stderr):
+            break
+        if end is not None and end - time.monotonic() <= wait:
             break
         SLEEP(wait)
         deadline.admit(f"GitHub's {method} {path} request")
@@ -634,6 +647,19 @@ def _gh_output(target, host, method, path, payload, accept=JSON, flags=()):
         return r.stdout
     detail = " ".join((r.stderr or r.stdout).split())[-500:]
     raise InfraFailure(f"{GH} api {path} failed: {detail or 'no output'}")
+
+
+def _gh_attempt(target, argv, body, path, timeout, end):
+    if end is None:
+        return _gh_run(target, argv, body, path)
+    left = end - time.monotonic()
+    if left <= 0:
+        raise InfraFailure(f"{GH} api {path} did not answer in {timeout:g}s")
+    try:
+        return _gh_run(target, argv, body, path, timeout=left)
+    except _GhTimeout:
+        raise InfraFailure(f"{GH} api {path} did not answer in"
+                           f" {timeout:g}s") from None
 
 
 def _graphql_errors(stdout):
@@ -644,14 +670,15 @@ def _graphql_errors(stdout):
     return isinstance(answer, dict) and bool(answer.get("errors"))
 
 
-def _gh_run(target, argv, body, path):
+def _gh_run(target, argv, body, path, timeout=None):
+    limit = PR_TIMEOUT if timeout is None else timeout
     try:
         return subprocess.run(argv, cwd=target.path, input=body or "",
                               capture_output=True, text=True,
-                              timeout=PR_TIMEOUT)
+                              timeout=limit)
     except subprocess.TimeoutExpired:
-        raise InfraFailure(f"{GH} api {path} did not answer in"
-                           f" {PR_TIMEOUT}s") from None
+        raise _GhTimeout(f"{GH} api {path} did not answer in"
+                         f" {limit:g}s") from None
 
 
 def _never_connected(stderr):
@@ -661,8 +688,9 @@ def _never_connected(stderr):
     return any(pattern in text for pattern in GH_NEVER_CONNECTED)
 
 
-def _call_with_api(host, method, path, payload, token, accept):
-    text = _api_output(host, method, path, payload, token, accept)
+def _call_with_api(host, method, path, payload, token, accept, timeout=None):
+    text = _api_output(host, method, path, payload, token, accept,
+                       timeout=timeout)
     try:
         return json.loads(text) if text.strip() else {}
     except ValueError:
@@ -684,12 +712,13 @@ class _TokenStaysHome(urllib.request.HTTPRedirectHandler):
         return new
 
 
-def _api_output(host, method, path, payload, token, accept=JSON):
-    return _api_bytes(host, method, path, payload, token,
-                      accept).decode("utf-8", "replace")
+def _api_output(host, method, path, payload, token, accept=JSON,
+                timeout=None):
+    return _api_bytes(host, method, path, payload, token, accept,
+                      timeout=timeout).decode("utf-8", "replace")
 
 
-def _api_bytes(host, method, path, payload, token, accept):
+def _api_bytes(host, method, path, payload, token, accept, timeout=None):
     deadline.admit(f"GitHub's {method} {path} request")
     base = API if host == "github.com" else f"https://{host}/api/v3"
     if path == "graphql":
@@ -704,9 +733,13 @@ def _api_bytes(host, method, path, payload, token, accept):
                  "Accept": accept,
                  "Content-Type": "application/json",
                  "User-Agent": "holophyte"})
+    limit = PR_TIMEOUT if timeout is None else timeout
+    if limit <= 0:
+        raise InfraFailure(f"GitHub did not answer {method} {path}:"
+                           f" timed out in {limit:g}s")
     try:
         opener = urllib.request.build_opener(_TokenStaysHome)
-        with opener.open(request, timeout=PR_TIMEOUT) as response:
+        with opener.open(request, timeout=limit) as response:
             return response.read()
     except urllib.error.HTTPError as e:
         detail = " ".join(e.read().decode("utf-8", "replace").split())[-500:]
