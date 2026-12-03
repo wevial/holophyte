@@ -1187,14 +1187,7 @@ class TurnTests(TranscriptCase):
         self.assertNotIn(json.dumps(secret)[1:-1], self.raw_body)
 
     def test_turns_withhold_answer_when_config_cannot_be_read(self):
-        self.seed()
-        with store.open(str(self.db)) as conn:
-            store.record_event(
-                conn, self.run, 'agent_turn', 'implement ended',
-                level='detail',
-                payload=json.dumps(dict(
-                    role='implement', route='primary',
-                    label='claude secret-turn-label', seconds=10)))
+        path = self.turns()
         self.start("[extra]\napi_key = 'initial-secret'\n")
         config = self.db.parent / 'config.toml'
         cases = (
@@ -1205,9 +1198,9 @@ class TurnTests(TranscriptCase):
         for name, break_config in cases:
             with self.subTest(config=name):
                 break_config()
-                code, _, body = self.request('GET', f'/runs/{self.run}/turns')
+                code, _, body = self.request('GET', path)
                 self.assertEqual(code, 503)
                 self.assertIn('secrets cannot be redacted', body['error'])
                 self.assertEqual(body['run'], self.run)
                 self.assertNotIn('turns', body)
-                self.assertNotIn('secret-turn-label', self.raw_body)
+                self.assertNotIn('implement', self.raw_body)
