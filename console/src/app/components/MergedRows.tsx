@@ -40,10 +40,10 @@ export function MergedRows({ rows, colours, now }: { rows: ShippedRow[]; colours
         <li
           key={`${row.daemon ?? ""}:${row.id}`}
           data-merge={row.ticket}
-          className="grid min-h-10 grid-cols-[16px_84px_minmax(0,1fr)_auto] items-center gap-x-3 border-b border-rule-2 px-2.5 font-mono text-[12px] text-ink-3 @max-[400px]:grid-cols-[16px_minmax(0,1fr)] @max-[400px]:gap-y-0.5 @max-[400px]:py-2"
+          className="grid min-h-10 grid-cols-[16px_84px_minmax(0,1fr)_auto] items-center gap-x-3 border-b border-rule-2 px-2.5 font-mono text-[12px] text-ink-3 max-[720px]:grid-cols-[16px_minmax(0,1fr)_auto] @max-[400px]:grid-cols-[16px_minmax(0,1fr)] @max-[400px]:gap-y-0.5 @max-[400px]:py-2"
         >
           <StateDot state="merged" hideWord />
-          <span className="truncate text-ink-2 @max-[400px]:hidden">{row.ticket}</span>
+          <span className="truncate text-ink-2 max-[720px]:hidden @max-[400px]:hidden">{row.ticket}</span>
           <span className="min-w-0 truncate font-read text-[14.5px] font-medium text-ink">
             <TitleText>{row.title ?? row.ticket}</TitleText>
           </span>

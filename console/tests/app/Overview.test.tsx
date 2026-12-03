@@ -549,7 +549,7 @@ test("on Today during a first-load status failure, Merged still shows the N more
   expect(link.getAttribute("href")).toBe("/#/runs?state=merged&range=today");
 });
 
-test("Merged's header wraps its overflow link and range control, and narrow merge rows stack their metadata under the title", async () => {
+test("Merged's header wraps its overflow link and range control, and merge rows keep the compact 720px grid while stacking below 400px", async () => {
   const merges = [
     ...mergesOn(61, "HOLO", 2, on(14, 14, 40)),
     { ...merged(60, "HOLO-60", on(13, 9, 5)), pr_url: null, merge_sha: "3c9a2f1d0e4b5a6978877665544332211aabbccd", commit_url: null },
@@ -569,7 +569,12 @@ test("Merged's header wraps its overflow link and range control, and narrow merg
   expect(classes(list)).toContain("@container");
   const row = region.querySelector<HTMLElement>('li[data-merge="HOLO-60"]')!;
   expect(row.querySelector("time")?.textContent).toBe("Tue 09:05");
-  expect(classes(row)).toEqual(expect.arrayContaining(["@max-[400px]:grid-cols-[16px_minmax(0,1fr)]"]));
+  expect(classes(row)).toEqual(expect.arrayContaining([
+    "max-[720px]:grid-cols-[16px_minmax(0,1fr)_auto]",
+    "@max-[400px]:grid-cols-[16px_minmax(0,1fr)]",
+  ]));
+  const ticket = within(row).getByText("HOLO-60");
+  expect(classes(ticket)).toEqual(expect.arrayContaining(["max-[720px]:hidden", "@max-[400px]:hidden"]));
   const meta = row.querySelector("time")!.parentElement!;
   expect(classes(meta)).toEqual(expect.arrayContaining(["@max-[400px]:col-start-2", "@max-[400px]:flex-wrap"]));
 });
