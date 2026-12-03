@@ -4,10 +4,13 @@ the factory's `gh api` path to a `gh` on PATH that logs each method and path.
 
 Run: python3 -m unittest discover -s tests -p 'test_automation_act.py' -v
 """
+import base64
 import contextlib
+import hashlib
 import http.client
 import json
 import os
+import secrets
 import signal
 import socket
 import ssl
@@ -16,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -464,6 +468,134 @@ class ActTests(ActFixture):
         self.assertEqual(self.act_github.writes(self.paths["alpha"]), [])
 
 
+P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+P256_G = (
+    0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
+    0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5,
+)
+
+
+def _ec_add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2:
+        if (y1 + y2) % P256_P == 0:
+            return None
+        slope = (3 * x1 * x1 - 3) * pow(2 * y1, -1, P256_P) % P256_P
+    else:
+        slope = (y2 - y1) * pow(x2 - x1, -1, P256_P) % P256_P
+    x3 = (slope * slope - x1 - x2) % P256_P
+    return x3, (slope * (x1 - x3) - y1) % P256_P
+
+
+def _ec_mul(scalar, point):
+    acc, cur = None, point
+    while scalar:
+        if scalar & 1:
+            acc = _ec_add(acc, cur)
+        cur = _ec_add(cur, cur)
+        scalar >>= 1
+    return acc
+
+
+def _der(tag, body):
+    size = len(body)
+    if size < 128:
+        length = bytes([size])
+    else:
+        raw = size.to_bytes((size.bit_length() + 7) // 8, "big")
+        length = bytes([0x80 | len(raw)]) + raw
+    return bytes([tag]) + length + body
+
+
+def _der_int(value):
+    raw = value.to_bytes((value.bit_length() + 8) // 8, "big") if value else b"\x00"
+    return _der(0x02, raw)
+
+
+def _der_bits(data, unused=0):
+    return _der(0x03, bytes([unused]) + data)
+
+
+def _der_oid(arcs):
+    out = bytearray([40 * arcs[0] + arcs[1]])
+    for arc in arcs[2:]:
+        chunks = [arc & 0x7F]
+        arc >>= 7
+        while arc:
+            chunks.append(0x80 | (arc & 0x7F))
+            arc >>= 7
+        out.extend(reversed(chunks))
+    return _der(0x06, bytes(out))
+
+
+def _der_time(moment):
+    if 1950 <= moment.year <= 2049:
+        return _der(0x17, moment.strftime("%y%m%d%H%M%SZ").encode("ascii"))
+    return _der(0x18, moment.strftime("%Y%m%d%H%M%SZ").encode("ascii"))
+
+
+def _der_ext(oid, value, critical=False):
+    flag = b"\x01\x01\xff" if critical else b""
+    return _der(0x30, _der_oid(oid) + flag + _der(0x04, value))
+
+
+def _pem(label, der):
+    raw = base64.b64encode(der).decode("ascii")
+    body = "\n".join(raw[i:i + 64] for i in range(0, len(raw), 64))
+    return f"-----BEGIN {label}-----\n{body}\n-----END {label}-----\n"
+
+
+def _loopback_cert_and_key():
+    secret = secrets.randbelow(P256_N - 1) + 1
+    qx, qy = _ec_mul(secret, P256_G)
+    pub = b"\x04" + qx.to_bytes(32, "big") + qy.to_bytes(32, "big")
+    ec_alg = _der(0x30, _der_oid((1, 2, 840, 10045, 2, 1))
+                  + _der_oid((1, 2, 840, 10045, 3, 1, 7)))
+    sig_alg = _der(0x30, _der_oid((1, 2, 840, 10045, 4, 3, 2)))
+    name = _der(0x30, _der(0x31, _der(
+        0x30, _der_oid((2, 5, 4, 3)) + _der(0x0C, b"127.0.0.1"))))
+    now = datetime.now(timezone.utc)
+    validity = _der(0x30, _der_time(now - timedelta(days=1))
+                    + _der_time(now + timedelta(days=1)))
+    ski = hashlib.sha1(pub, usedforsecurity=False).digest()
+    extensions = _der(0xA3, _der(0x30, b"".join((
+        _der_ext((2, 5, 29, 19), _der(0x30, b"\x01\x01\xff"), critical=True),
+        _der_ext((2, 5, 29, 15), _der_bits(b"\x84", unused=2), critical=True),
+        _der_ext((2, 5, 29, 37),
+                 _der(0x30, _der_oid((1, 3, 6, 1, 5, 5, 7, 3, 1)))),
+        _der_ext((2, 5, 29, 14), _der(0x04, ski)),
+        _der_ext((2, 5, 29, 35), _der(0x30, _der(0x80, ski))),
+        _der_ext((2, 5, 29, 17), _der(0x30, _der(0x87, b"\x7f\x00\x00\x01"))),
+    ))))
+    tbs = _der(0x30, b"".join((
+        _der(0xA0, _der_int(2)),
+        _der_int(secrets.randbits(63) | 1),
+        sig_alg, name, validity, name,
+        _der(0x30, ec_alg + _der_bits(pub)),
+        extensions,
+    )))
+    digest = int.from_bytes(hashlib.sha256(tbs).digest(), "big")
+    while True:
+        nonce = secrets.randbelow(P256_N - 1) + 1
+        r = _ec_mul(nonce, P256_G)[0] % P256_N
+        s = pow(nonce, -1, P256_N) * (digest + r * secret) % P256_N
+        if r and s:
+            break
+    sig = _der(0x30, _der_int(r) + _der_int(s))
+    cert_der = _der(0x30, tbs + sig_alg + _der_bits(sig))
+    ec_priv = _der(0x30, _der_int(1)
+                   + _der(0x04, secret.to_bytes(32, "big"))
+                   + _der(0xA1, _der_bits(pub)))
+    key_der = _der(0x30, _der_int(0) + ec_alg + _der(0x04, ec_priv))
+    return _pem("CERTIFICATE", cert_der), _pem("PRIVATE KEY", key_der)
+
+
 class RerunTimeoutTests(ActFixture):
     PULL = github.PullRequest("github.com", "o", "alpha", 0,
                               "https://github.com/o/alpha/pull/0")
@@ -531,31 +663,11 @@ class RerunTimeoutTests(ActFixture):
         return server, served
 
     def loopback_tls(self):
-        config = self.root / "loopback-tls.cnf"
         cert = self.root / "loopback-tls.pem"
         key = self.root / "loopback-tls.key"
-        config.write_text(
-            "[req]\n"
-            "distinguished_name = dn\n"
-            "x509_extensions = v3\n"
-            "prompt = no\n"
-            "[dn]\n"
-            "CN = 127.0.0.1\n"
-            "[v3]\n"
-            "basicConstraints = critical, CA:TRUE\n"
-            "keyUsage = critical, digitalSignature, keyEncipherment,"
-            " keyCertSign\n"
-            "extendedKeyUsage = serverAuth\n"
-            "subjectKeyIdentifier = hash\n"
-            "authorityKeyIdentifier = keyid:always\n"
-            "subjectAltName = IP:127.0.0.1\n"
-        )
-        ran = subprocess.run(
-            ["openssl", "req", "-x509", "-newkey", "rsa:2048",
-             "-keyout", str(key), "-out", str(cert),
-             "-days", "1", "-nodes", "-config", str(config)],
-            capture_output=True, text=True)
-        self.assertEqual(ran.returncode, 0, ran.stderr)
+        cert_pem, key_pem = _loopback_cert_and_key()
+        cert.write_text(cert_pem)
+        key.write_text(key_pem)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(certfile=str(cert), keyfile=str(key))
         return context, cert
