@@ -69,8 +69,9 @@ class RevertActionTests(ConfigTestCase):
                           "[revert]\nenabled = true\n"
                           f'[serve]\ntoken_file = "{token}"\nactions = true\n')
         self.git("init", "-q", "-b", "main")
-        self.commit({"tests/test_thing.py": "", "src/header.py": "header\n",
-                     "README.md": "readme\n"}, "base")
+        self.base_sha = self.commit(
+            {"tests/test_thing.py": "", "src/header.py": "header\n",
+             "README.md": "readme\n"}, "base")
         for title in ("Header", "Footer"):
             path = self.root / f"{title}.md"
             path.write_text(body(title))
@@ -277,6 +278,7 @@ class RevertActionTests(ConfigTestCase):
     def test_a_stalled_origin_fetch_ends_at_the_bound_and_answers_preview(self):
         self.serve({"src/header.py": "broken\n"},
                    {"src/header.py": "fixed\n", "README.md": "later\n"})
+        self.git("reset", "-q", "--hard", self.base_sha)
         self.git("config", "remote.origin.uploadpack",
                  "sleep 120; git-upload-pack")
 
