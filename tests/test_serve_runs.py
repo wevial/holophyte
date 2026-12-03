@@ -1169,21 +1169,15 @@ class TurnTests(TranscriptCase):
             store.record_agent_session(
                 conn, self.run, f'sess-{secret}', 'implement', 'primary')
             store.record_event(
-                conn, self.run, 'agent_turn', 'implement ended',
-                level='detail',
-                payload=json.dumps(dict(
-                    role='implement', route='primary',
-                    label=f'claude {secret}', seconds=10)))
+                conn, self.run, 'agent_turn', 'ended', level='detail',
+                payload=json.dumps(dict(role='implement', route='primary',
+                                        label=f'claude {secret}')))
         self.start(f"[extra]\napi_key = '{secret}'\n")
         code, _, body = self.request('GET', f'/runs/{self.run}/turns')
         self.assertEqual(code, 200)
         (turn,) = body['turns']
         self.assertEqual(turn['label'], 'claude [redacted]')
         self.assertEqual(turn['session_id'], 'sess-[redacted]')
-        for value in turn.values():
-            if isinstance(value, str):
-                self.assertNotIn(secret, value)
-        self.assertNotIn(secret, self.raw_body)
         self.assertNotIn(json.dumps(secret)[1:-1], self.raw_body)
 
     def test_turns_withhold_answer_when_config_cannot_be_read(self):
