@@ -163,15 +163,17 @@ test("a ticket the daemon has not mirrored says so in one sans line and shows no
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 const factLabels = () => [...peek()!.querySelectorAll("dl > dt")].map((term) => term.textContent);
+const withRevisions = (...revisions: [number, number][]): TicketDetail => ({
+  ...demo3,
+  revisions: revisions.map(([revision, at]) => ({ revision, at, author: "maintainer" })),
+});
+async function openRevisions(...revisions: [number, number][]) {
+  await mount("#/tickets", boardFetch(withRevisions(...revisions)));
+  await press(cardLink("DEMO-3"));
+}
 
 test("a ticket with one revision shows Filed after Project with short date and age in number style, and no Updated fact", async () => {
-  const single: TicketDetail = {
-    ...demo3,
-    revisions: [{ revision: 1, at: NOW - 21 * DAY, author: "maintainer" }],
-  };
-  await mount("#/tickets", boardFetch(single));
-  await act(async () => void fireEvent.click(cardLink("DEMO-3")));
-  for (let round = 0; round < 3; round += 1) await act(settle);
+  await openRevisions([1, NOW - 21 * DAY]);
 
   expect(factLabels()).toEqual(["Project", "Filed", "Time box", "Run"]);
   const filed = fact("Filed");
@@ -181,17 +183,7 @@ test("a ticket with one revision shows Filed after Project with short date and a
 });
 
 test("a ticket with three revisions shows Filed from the first and Updated from the third", async () => {
-  const revised: TicketDetail = {
-    ...demo3,
-    revisions: [
-      { revision: 3, at: NOW - 3 * HOUR, author: "operator" },
-      { revision: 2, at: NOW - 5 * DAY, author: "operator" },
-      { revision: 1, at: NOW - 21 * DAY, author: "maintainer" },
-    ],
-  };
-  await mount("#/tickets", boardFetch(revised));
-  await act(async () => void fireEvent.click(cardLink("DEMO-3")));
-  for (let round = 0; round < 3; round += 1) await act(settle);
+  await openRevisions([3, NOW - 3 * HOUR], [2, NOW - 5 * DAY], [1, NOW - 21 * DAY]);
 
   expect(factLabels()).toEqual(["Project", "Filed", "Updated", "Time box", "Run"]);
   expect(fact("Filed").textContent).toBe("Sep 24 · 21d ago");
@@ -200,16 +192,7 @@ test("a ticket with three revisions shows Filed from the first and Updated from 
 });
 
 test("a revision from a previous year includes the year in its short date", async () => {
-  const previousYear: TicketDetail = {
-    ...demo3,
-    revisions: [
-      { revision: 2, at: NOW - 5 * DAY, author: "operator" },
-      { revision: 1, at: new Date(2025, 10, 12, 10, 0).getTime(), author: "maintainer" },
-    ],
-  };
-  await mount("#/tickets", boardFetch(previousYear));
-  await act(async () => void fireEvent.click(cardLink("DEMO-3")));
-  for (let round = 0; round < 3; round += 1) await act(settle);
+  await openRevisions([2, NOW - 5 * DAY], [1, new Date(2025, 10, 12, 10, 0).getTime()]);
 
   expect(fact("Filed").textContent).toBe("Nov 12, 2025 · 337d ago");
   expect(fact("Updated").textContent).toBe("Oct 10 · 5d ago");
@@ -224,21 +207,13 @@ test("neither Filed nor Updated shows while the ticket detail is still loading, 
   const delayedFetch: Fetch = (url, init) => (url === `${DEMO}/tickets/DEMO-3` ? pending : baseFetch(url, init));
 
   await mount("#/tickets", delayedFetch);
-  await act(async () => void fireEvent.click(cardLink("DEMO-3")));
-  for (let round = 0; round < 3; round += 1) await act(settle);
+  await press(cardLink("DEMO-3"));
 
   expect(factLabels()).toEqual(["Project", "Time box", "Run"]);
   expect(within(peek()!).queryByText("Filed", { selector: "dt" })).toBeNull();
   expect(within(peek()!).queryByText("Updated", { selector: "dt" })).toBeNull();
 
-  const loaded: TicketDetail = {
-    ...demo3,
-    revisions: [
-      { revision: 2, at: NOW - 2 * DAY, author: "operator" },
-      { revision: 1, at: NOW - 10 * DAY, author: "maintainer" },
-    ],
-  };
-  resolveDetail(Response.json(loaded));
+  resolveDetail(Response.json(withRevisions([2, NOW - 2 * DAY], [1, NOW - 10 * DAY])));
   for (let round = 0; round < 3; round += 1) await act(settle);
 
   expect(factLabels()).toEqual(["Project", "Filed", "Updated", "Time box", "Run"]);
