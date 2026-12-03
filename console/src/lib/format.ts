@@ -73,6 +73,13 @@ export function formatStamp(ms: number): string {
   return `${date.toLocaleDateString("en-US", { month: "short" })} ${date.getDate()} ${formatClock(ms)}`;
 }
 
+/** Short date in the viewer's zone: `Nov 12`, or `Nov 12, 2025` outside `now`'s year. */
+export function formatShortDate(ms: number, now: number): string {
+  const date = new Date(ms);
+  const sameYear = date.getFullYear() === new Date(now).getFullYear();
+  return date.toLocaleDateString("en-US", sameYear ? { month: "short", day: "numeric" } : { month: "short", day: "numeric", year: "numeric" });
+}
+
 /** A host's age line: days keep their hours (`3d 4h`), anything shorter is
  *  one unit rounded down (`11h`, `20m`, `12s`). */
 export function age(ms: number): string {

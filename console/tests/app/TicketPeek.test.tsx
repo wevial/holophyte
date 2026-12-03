@@ -160,6 +160,92 @@ test("a ticket the daemon has not mirrored says so in one sans line and shows no
   expect(marks()).toHaveLength(0);
 });
 
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+const factLabels = () => [...peek()!.querySelectorAll("dl > dt")].map((term) => term.textContent);
+
+test("a ticket with one revision shows Filed after Project with short date and age in number style, and no Updated fact", async () => {
+  const single: TicketDetail = {
+    ...demo3,
+    revisions: [{ revision: 1, at: NOW - 21 * DAY, author: "maintainer" }],
+  };
+  await mount("#/tickets", boardFetch(single));
+  await act(async () => void fireEvent.click(cardLink("DEMO-3")));
+  for (let round = 0; round < 3; round += 1) await act(settle);
+
+  expect(factLabels()).toEqual(["Project", "Filed", "Time box", "Run"]);
+  const filed = fact("Filed");
+  expect(filed.textContent).toBe("Sep 24 · 21d ago");
+  expect(filed.querySelector(".font-mono.tabular-nums")?.textContent).toBe("Sep 24 · 21d ago");
+  expect(within(peek()!).queryByText("Updated", { selector: "dt" })).toBeNull();
+});
+
+test("a ticket with three revisions shows Filed from the first and Updated from the third", async () => {
+  const revised: TicketDetail = {
+    ...demo3,
+    revisions: [
+      { revision: 3, at: NOW - 3 * HOUR, author: "operator" },
+      { revision: 2, at: NOW - 5 * DAY, author: "operator" },
+      { revision: 1, at: NOW - 21 * DAY, author: "maintainer" },
+    ],
+  };
+  await mount("#/tickets", boardFetch(revised));
+  await act(async () => void fireEvent.click(cardLink("DEMO-3")));
+  for (let round = 0; round < 3; round += 1) await act(settle);
+
+  expect(factLabels()).toEqual(["Project", "Filed", "Updated", "Time box", "Run"]);
+  expect(fact("Filed").textContent).toBe("Sep 24 · 21d ago");
+  expect(fact("Updated").textContent).toBe("Oct 15 · 3h ago");
+  expect(fact("Updated").querySelector(".font-mono.tabular-nums")?.textContent).toBe("Oct 15 · 3h ago");
+});
+
+test("a revision from a previous year includes the year in its short date", async () => {
+  const previousYear: TicketDetail = {
+    ...demo3,
+    revisions: [
+      { revision: 2, at: NOW - 5 * DAY, author: "operator" },
+      { revision: 1, at: new Date(2025, 10, 12, 10, 0).getTime(), author: "maintainer" },
+    ],
+  };
+  await mount("#/tickets", boardFetch(previousYear));
+  await act(async () => void fireEvent.click(cardLink("DEMO-3")));
+  for (let round = 0; round < 3; round += 1) await act(settle);
+
+  expect(fact("Filed").textContent).toBe("Nov 12, 2025 · 337d ago");
+  expect(fact("Updated").textContent).toBe("Oct 10 · 5d ago");
+});
+
+test("neither Filed nor Updated shows while the ticket detail is still loading, and both appear once it lands", async () => {
+  let resolveDetail!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    resolveDetail = resolve;
+  });
+  const baseFetch = boardFetch(demo3);
+  const delayedFetch: Fetch = (url, init) => (url === `${DEMO}/tickets/DEMO-3` ? pending : baseFetch(url, init));
+
+  await mount("#/tickets", delayedFetch);
+  await act(async () => void fireEvent.click(cardLink("DEMO-3")));
+  for (let round = 0; round < 3; round += 1) await act(settle);
+
+  expect(factLabels()).toEqual(["Project", "Time box", "Run"]);
+  expect(within(peek()!).queryByText("Filed", { selector: "dt" })).toBeNull();
+  expect(within(peek()!).queryByText("Updated", { selector: "dt" })).toBeNull();
+
+  const loaded: TicketDetail = {
+    ...demo3,
+    revisions: [
+      { revision: 2, at: NOW - 2 * DAY, author: "operator" },
+      { revision: 1, at: NOW - 10 * DAY, author: "maintainer" },
+    ],
+  };
+  resolveDetail(Response.json(loaded));
+  for (let round = 0; round < 3; round += 1) await act(settle);
+
+  expect(factLabels()).toEqual(["Project", "Filed", "Updated", "Time box", "Run"]);
+  expect(fact("Filed").textContent).toBe("Oct 5 · 10d ago");
+  expect(fact("Updated").textContent).toBe("Oct 13 · 2d ago");
+});
+
 test("Esc or Close preview shuts the peek and puts focus back on the card that opened it", async () => {
   await mount("#/tickets");
   await act(async () => void fireEvent.click(cardLink("DEMO-2")));
