@@ -33,8 +33,9 @@ DECLARED_RE = re.compile(
     r"(?:[—–:-]+[ \t]*)?(.*?)[*`_ \t]*$", re.IGNORECASE | re.MULTILINE)
 IMPORT_RE = re.compile(r"^\s*import\s+(.+)$")
 FROM_RE = re.compile(r"^\s*from\s+([\w.]+)\s+import\s+(.+)$")
-OPEN_FROM_RE = re.compile(r"^\s*from\s+([\w.]+)\s+import\s*(\(.*)$")
-IMPORT_LINE = r"^[[:space:]]*(import|from)[[:space:]]"
+OPEN_FROM_RE = re.compile(r"^\s*from\s+([^\s#]+)\s+import\s*(\(.*)$")
+ASCII_MODULE_RE = re.compile(r"[A-Za-z0-9_.]+")
+IMPORT_LINE = b"(^(\xef\xbb\xbf)?|\r)[[:space:]]*(import|from)[[:space:]]"
 _INTERP_START = {tok for name in ("FSTRING_START", "TSTRING_START")
                  if (tok := getattr(tokenize, name, None)) is not None}
 _INTERP_END = {tok for name in ("FSTRING_END", "TSTRING_END")
@@ -113,19 +114,20 @@ def imported(line, source):
     return _names(found.group(1)) if found else set()
 
 
-def _open_from_package(line, source):
+def _open_from_module(line):
     if not (found := OPEN_FROM_RE.match(line)):
         return None
     head = found.group(2).split("#", 1)[0]
-    return _absolute(found.group(1), source) if ")" not in head else None
+    return found.group(1) if ")" not in head else None
 
 
 def _decode_blob(data):
     try:
-        encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
-        return data.decode(encoding, "replace")
+        encoding, _ = tokenize.detect_encoding(iter(data.splitlines(True)).__next__)
+        text = data.decode(encoding, "replace")
     except (SyntaxError, LookupError, UnicodeError):
-        return data.decode("utf-8", "replace")
+        text = data.decode("utf-8-sig", "replace")
+    return text.encode("utf-8", "replace").decode("utf-8")
 
 
 def _read_blobs(root, sha, paths):
@@ -133,7 +135,7 @@ def _read_blobs(root, sha, paths):
         return
     raw = subprocess.run(
         ["git", "cat-file", "--batch"], cwd=root,
-        input="".join(f"{sha}:{path}\n" for path in paths).encode(),
+        input=b"".join(os.fsencode(f"{sha}:{path}\n") for path in paths),
         capture_output=True, check=True).stdout
     pos = 0
     for path in paths:
@@ -148,10 +150,14 @@ def _read_blobs(root, sha, paths):
             pos += size + 1
 
 
+def _source_lines(text):
+    return io.StringIO(text.replace("\x00", " "), newline=None).readlines()
+
+
 def _statement(lines, lineno):
     parts = []
     for raw in lines[lineno - 1:]:
-        before, close, _ = raw.split("#", 1)[0].partition(")")
+        before, close, _ = raw.rstrip("\n").split("#", 1)[0].partition(")")
         parts.append(before + close)
         if close:
             break
@@ -296,13 +302,11 @@ def _scan_from(lines, offset, col, prefix, found):
     return len(lines), 0, ""
 
 
-def _from_lines(text, candidates):
-    lines = io.StringIO(text.replace("\x00", " ")).readlines()
+def _from_lines(lines):
     found, offset, col, prefix = set(), 0, 0, ""
-    limit = max(candidates, default=0)
-    while offset < limit and offset < len(lines):
+    while offset < len(lines):
         offset, col, prefix = _scan_from(lines, offset, col, prefix, found)
-    return found.intersection(candidates)
+    return found
 
 
 def _record_imports(found, modules, names, source):
@@ -311,10 +315,25 @@ def _record_imports(found, modules, names, source):
             found[modules[module]].add(source)
 
 
+def _scan_grep_record(record, modules, targets, found, pending):
+    name, _, rest = record.partition(b"\0")
+    lineno, _, raw = rest.partition(b"\0")
+    source = os.fsdecode(name.partition(b":")[2])
+    if lineno == b"1":
+        raw = raw.removeprefix(b"\xef\xbb\xbf")
+    for line in raw.decode("utf-8", "replace").split("\r"):
+        if lineno.isdigit() and (module := _open_from_module(line)):
+            if (not ASCII_MODULE_RE.fullmatch(module)
+                    or _absolute(module, source) in targets):
+                pending[source] = None
+        else:
+            _record_imports(found, modules, imported(line, source), source)
+
+
 def importers(root, sha, modules):
     run = subprocess.run(
         ["git", "grep", "-z", "-n", "-I", "-E", "-e", IMPORT_LINE, sha, "--", "*.py"],
-        cwd=root, capture_output=True, text=True, errors="replace")
+        cwd=root, capture_output=True)
     if run.returncode not in (0, 1):
         raise subprocess.CalledProcessError(run.returncode, run.args,
                                             run.stdout, run.stderr)
@@ -322,20 +341,15 @@ def importers(root, sha, modules):
     targets = modules.keys() | {name.rpartition(".")[0]
                                 for name in modules if "." in name}
     pending = {}
-    for record in run.stdout.split("\n"):
-        name, _, rest = record.partition("\0")
-        lineno, _, line = rest.partition("\0")
-        source = name.partition(":")[2]
-        if lineno.isdigit() and (package := _open_from_package(line, source)):
-            if package in targets:
-                pending.setdefault(source, []).append(int(lineno))
-        else:
-            _record_imports(found, modules, imported(line, source), source)
+    for record in run.stdout.split(b"\n"):
+        _scan_grep_record(record, modules, targets, found, pending)
     for source, text in _read_blobs(root, sha, pending):
-        lines = text.split("\n")
-        for lineno in _from_lines(text, pending[source]):
-            _record_imports(found, modules,
-                            imported(_statement(lines, lineno), source), source)
+        lines = _source_lines(text)
+        for lineno in _from_lines(lines):
+            if _open_from_module(lines[lineno - 1].rstrip("\n")):
+                _record_imports(found, modules,
+                                imported(_statement(lines, lineno), source),
+                                source)
     return found
 
 

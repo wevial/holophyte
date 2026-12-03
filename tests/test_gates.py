@@ -663,6 +663,115 @@ class ImportingTestsTests(unittest.TestCase):
         self.assertEqual(set(self.ran()), {"test_a", "test_unrelated"})
         self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
 
+    def test_a_unicode_escape_surrogate_before_a_multiline_importer_fails_the_gate(
+            self):
+        (self.wt / "tests/test_00_surrogate_quoted.py").write_bytes(
+            b'# coding: unicode_escape\n'
+            b'DOC = """\\ud800\n'
+            b'from pkg import (\n'
+            b'    a,\n'
+            b')\n'
+            b'"""\n'
+        )
+        (self.wt / "tests/test_a.py").write_bytes(
+            b'# coding: unicode_escape\n'
+            b'X = "\\ud800"\n'
+            b'from pkg import (\n'
+            b'    a,\n'
+            b')\n'
+        )
+        self.onto_main()
+        self.change_a("1  # touched")
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+        self.assertNotIn("test_00_surrogate_quoted", out)
+        self.assertIn("SyntaxError", out)
+
+    def test_a_utf8_bom_first_line_multiline_importer_fails_the_gate(self):
+        (self.wt / "tests/test_a.py").write_bytes(b"\xef\xbb\xbf" + (
+            "from pkg import (\n"
+            "    a,\n"
+            ")\n"
+            "import unittest\n\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_value(self):\n"
+            f"        with open({str(self.log)!r}, 'a') as log:\n"
+            "            log.write('test_a\\n')\n"
+            "        self.assertEqual(a.VALUE, 1)\n"
+        ).encode("utf-8"))
+        self.onto_main()
+        self.change_a(2)
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertEqual(set(self.ran()), {"test_a", "test_unrelated"})
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+
+    def test_a_latin1_multiline_importer_of_a_non_ascii_package_fails_the_gate(self):
+        self.write("café/__init__.py", "")
+        self.write("café/a.py", "VALUE = 1\n")
+        (self.wt / "tests/test_00_latin1_quoted.py").write_bytes((
+            "# -*- coding: latin-1 -*-\n"
+            "import unittest\n"
+            "import pkg.b\n"
+            'DOC = """\nfrom café import (\n    a,\n)\n"""\n\n\n'
+            "class T(unittest.TestCase):\n"
+            "    def test_value(self):\n"
+            f"        with open({str(self.log)!r}, 'a') as log:\n"
+            "            log.write('latin1_quoted\\n')\n"
+            "        self.assertEqual(pkg.b.VALUE, 1)\n"
+        ).encode("latin-1"))
+        (self.wt / "tests/test_a.py").write_bytes((
+            "# -*- coding: latin-1 -*-\n"
+            "import unittest\n"
+            "from café import (\n"
+            "    a,\n"
+            ")\n\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_value(self):\n"
+            f"        with open({str(self.log)!r}, 'a') as log:\n"
+            "            log.write('test_a\\n')\n"
+            "        self.assertEqual(a.VALUE, 1)\n"
+        ).encode("latin-1"))
+        self.onto_main()
+        self.write("café/a.py", "VALUE = 2\n")
+        self.git("commit", "-q", "-am", "change café.a")
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertEqual(set(self.ran()), {"test_a", "test_unrelated"})
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+
+    def test_a_multiline_importer_after_a_cr_terminated_comment_fails_the_gate(self):
+        body = (
+            "class T(unittest.TestCase):\n"
+            "    def test_value(self):\n"
+            f"        with open({str(self.log)!r}, 'a') as log:\n"
+            "            log.write('test_a\\n')\n"
+            "        self.assertEqual(a.VALUE, 1)\n"
+        )
+        cases = (
+            ("cr_after_comment",
+             "import unittest\nfrom pkg import (\n"
+             "    b,  # noqa: E402\r    a,\n)\n\n\n" + body),
+            ("cr_before_from_and_after_comment",
+             "import unittest\rX = 1\nfrom pkg import (\n"
+             "    b,  # noqa: E402\r    a,\n)\n\n\n" + body),
+            ("cr_only_file",
+             ("# header\rimport unittest\rfrom pkg import (\r"
+              "    b,  # noqa: E402\r    a,\r)\r\r\r"
+              + body.replace("\n", "\r"))),
+        )
+        for index, (label, source) in enumerate(cases, 2):
+            with self.subTest(case=label):
+                self.log.write_text("")
+                (self.wt / "tests/test_a.py").write_bytes(source.encode("utf-8"))
+                self.onto_main()
+                self.change_a(index)
+                ok, out = self.gate()
+                self.assertFalse(ok, out)
+                self.assertEqual(set(self.ran()), {"test_a", "test_unrelated"})
+                self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+
 
 class MergeLockTests(unittest.TestCase):
     def setUp(self):
