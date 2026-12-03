@@ -499,11 +499,8 @@ class ImportingTestsTests(unittest.TestCase):
                       if call.args[0][:2] in (["git", "cat-file"], ["git", "show"])]
         self.assertEqual(blob_reads, [["git", "cat-file", "--batch"]])
 
-    def test_a_quoted_multiline_import_does_not_displace_an_importer_at_the_cap(self):
-        self.add_test("test_00_quoted", "pkg.b", label="quoted", preamble=(
-            'EXAMPLE = """\nfrom pkg import (\n    a,\n)\n"""\n'
-            "INLINE = '''\nfrom pkg import (a,\n    b,\n)\n'''\n"))
-        for index in range(1, 10):
+    def add_passing_importers(self, count=9):
+        for index in range(1, count + 1):
             self.write(f"tests/test_{index:02}.py", (
                 "import unittest\nimport pkg.a\n\n\n"
                 "class T(unittest.TestCase):\n"
@@ -511,6 +508,12 @@ class ImportingTestsTests(unittest.TestCase):
                 f"        with open({str(self.log)!r}, 'a') as log:\n"
                 f"            log.write('imp{index:02}\\n')\n"
                 "        self.assertTrue(hasattr(pkg.a, 'VALUE'))\n"))
+
+    def test_a_quoted_multiline_import_does_not_displace_an_importer_at_the_cap(self):
+        self.add_test("test_00_quoted", "pkg.b", label="quoted", preamble=(
+            'EXAMPLE = """\nfrom pkg import (\n    a,\n)\n"""\n'
+            "INLINE = '''\nfrom pkg import (a,\n    b,\n)\n'''\n"))
+        self.add_passing_importers()
         self.onto_main()
         self.change_a(2)
         ok, out = self.gate()
@@ -558,6 +561,54 @@ class ImportingTestsTests(unittest.TestCase):
         self.assertFalse(ok, out)
         self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
         self.assertIn("IndentationError", out)
+
+    def test_quoted_multiline_imports_after_lexer_errors_do_not_displace_an_importer(
+            self):
+        self.write("tests/test_00_dedent_then_quoted.py", (
+            'def helper():\n    if True:\n        return 1\n  return 2\n\n'
+            'DOC = """\nfrom pkg import (\n    a,\n)\n"""\n'))
+        self.write("tests/test_00_dedent_on_quote.py", (
+            'def helper():\n    if True:\n        return 1\n'
+            '  DOC = """\nfrom pkg import (\n    a,\n)\n"""\n'))
+        self.write("tests/test_00_unterminated_then_quoted.py", (
+            'BROKEN = "unterminated\n'
+            'DOC = """\nfrom pkg import (\n    a,\n)\n"""\n'))
+        self.write("tests/test_00_unterminated_triple.py", (
+            'DOC = """\nfrom pkg import (\n    a,\n)\n'))
+        self.write("tests/test_00_broken_fstring_quoted.py", (
+            'DOC = f"""\n}\nfrom pkg import (\n    a,\n)\n"""\n'))
+        self.add_passing_importers()
+        self.onto_main()
+        self.change_a(2)
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("test_a", self.ran())
+        self.assertNotIn("test_00_", out)
+        self.assertIn("FAIL: test_value (test_a.T.test_value)", out)
+
+    def test_a_multiline_importer_recovers_after_midfile_lexer_errors(self):
+        cases = (
+            ("dedent_on_from",
+             'def helper():\n    if True:\n        return 1\n'
+             '  from pkg.a import (\n    VALUE,\n)\n',
+             "IndentationError"),
+            ("unterminated_string",
+             'BROKEN = "unterminated\nfrom pkg.a import (\n    VALUE,\n)\n',
+             "SyntaxError"),
+            ("broken_triple_fstring",
+             'BROKEN = f"""\n}\n"""\nfrom pkg.a import (\n    VALUE,\n)\n',
+             "SyntaxError"),
+        )
+        for index, (label, source, error_kind) in enumerate(cases, 1):
+            with self.subTest(case=label):
+                self.write("tests/test_a.py", source)
+                self.onto_main()
+                self.change_a(f"1  # touch {index}")
+                ok, out = self.gate()
+                self.assertFalse(ok, out)
+                self.assertIn(
+                    "FAILED: tests/test_a.py imports a changed module", out)
+                self.assertIn(error_kind, out)
 
     def test_a_shift_jis_multiline_importer_fails_the_gate(self):
         (self.wt / "tests/test_00_sjis_quoted.py").write_bytes((

@@ -35,6 +35,10 @@ IMPORT_RE = re.compile(r"^\s*import\s+(.+)$")
 FROM_RE = re.compile(r"^\s*from\s+([\w.]+)\s+import\s+(.+)$")
 OPEN_FROM_RE = re.compile(r"^\s*from\s+([\w.]+)\s+import\s*(\(.*)$")
 IMPORT_LINE = r"^[[:space:]]*(import|from)[[:space:]]"
+_INTERP_START = {tok for name in ("FSTRING_START", "TSTRING_START")
+                 if (tok := getattr(tokenize, name, None)) is not None}
+_INTERP_END = {tok for name in ("FSTRING_END", "TSTRING_END")
+               if (tok := getattr(tokenize, name, None)) is not None}
 BRIEF = ("\n\nInclude in your reply, before any closing line asked for "
          "below, one line naming the riskiest thing the change touches:\n"
          "BLAST RADIUS: high|medium|low — reason")
@@ -152,17 +156,89 @@ def _statement(lines, lineno):
     return " ".join(parts).replace("(", " (", 1)
 
 
-def _from_lines(text, candidates):
-    lines, scanned = set(), 0
+def _fstring_quote(text):
+    return text[-3:] if text[-3:] in ('"""', "'''") else text[-1]
+
+
+def _close_fstrings(lines, index, col, quotes):
+    for quote in reversed(quotes):
+        if len(quote) != 3:
+            continue
+        while index < len(lines):
+            line = lines[index]
+            hit = line.find(quote, col)
+            if hit < 0:
+                index, col = index + 1, 0
+            elif (hit - len(line[:hit].rstrip("\\"))) % 2 == 0:
+                col = hit + 3
+                break
+            else:
+                col = hit + 1
+        else:
+            return len(lines), 0
+    if index < len(lines) and not lines[index][col:].strip():
+        return index + 1, 0
+    return index, col
+
+
+def _error_pos(err, offset, col, cursor):
+    if isinstance(err, tokenize.TokenError) and len(err.args) > 1:
+        rel_line, rel_col = err.args[1]
+        if rel_line and rel_line > 0:
+            err_index = offset + rel_line - 1
+            base_col = col if err_index == offset else 0
+            return err_index, base_col + max(rel_col or 0, 0)
+    return max(cursor - 1, offset), col if cursor - 1 == offset else 0
+
+
+def _recover_scan(lines, offset, col, cursor, err, fstrings):
+    if isinstance(err, IndentationError):
+        target = offset + (err.lineno or 1) - 1
+        return (target, 0) if target > offset else (max(cursor, offset + 1), 0)
+    if cursor >= len(lines):
+        return len(lines), 0
+    if any(len(quote) == 3 for quote in fstrings):
+        err_index, err_col = _error_pos(err, offset, col, cursor)
+        next_pos = _close_fstrings(lines, err_index, err_col, fstrings)
+        if next_pos > (offset, col):
+            return next_pos
+    return max(cursor, offset + 1), 0
+
+
+def _scan_from(lines, offset, col, found):
+    cursor, fstrings = offset, []
+
+    def readline():
+        nonlocal cursor
+        if cursor >= len(lines):
+            return ""
+        line = lines[cursor][col:] if cursor == offset and col else lines[cursor]
+        cursor += 1
+        return line
+
     try:
-        for token in tokenize.generate_tokens(io.StringIO(text).readline):
-            scanned = max(scanned, token.end[0])
-            if (token.type == tokenize.NAME and token.string == "from"
-                    and not token.line[:token.start[1]].strip()):
-                lines.add(token.start[0])
-    except (tokenize.TokenError, SyntaxError):
-        lines.update(lineno for lineno in candidates if lineno > scanned)
-    return lines.intersection(candidates)
+        for token in tokenize.generate_tokens(readline):
+            if token.type in _INTERP_START:
+                fstrings.append(_fstring_quote(token.string))
+            elif token.type in _INTERP_END and fstrings:
+                fstrings.pop()
+            elif (token.type == tokenize.NAME and token.string == "from"
+                  and not fstrings
+                  and not (col and token.start[0] == 1)
+                  and not token.line[:token.start[1]].strip()):
+                found.add(offset + token.start[0])
+    except (tokenize.TokenError, SyntaxError) as err:
+        return _recover_scan(lines, offset, col, cursor, err, fstrings)
+    return len(lines), 0
+
+
+def _from_lines(text, candidates):
+    lines = io.StringIO(text).readlines()
+    found, offset, col = set(), 0, 0
+    limit = max(candidates, default=0)
+    while offset < limit and offset < len(lines):
+        offset, col = _scan_from(lines, offset, col, found)
+    return found.intersection(candidates)
 
 
 def _record_imports(found, modules, names, source):
