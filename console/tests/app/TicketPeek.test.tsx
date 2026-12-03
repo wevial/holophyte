@@ -160,6 +160,60 @@ test("a ticket the daemon has not mirrored says so in one sans line and shows no
   expect(marks()).toHaveLength(0);
 });
 
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+const factLabels = () => [...peek()!.querySelectorAll("dl > dt")].map((term) => term.textContent);
+const withRevisions = (...revisions: [number, number][]): TicketDetail => ({
+  ...demo3,
+  revisions: revisions.map(([revision, at]) => ({ revision, at, author: "maintainer" })),
+});
+async function openRevisions(...revisions: [number, number][]) {
+  await mount("#/tickets", boardFetch(withRevisions(...revisions)));
+  await press(cardLink("DEMO-3"));
+}
+
+test("a ticket with one revision shows Filed after Project with short date and age in number style, and no Updated fact", async () => {
+  await openRevisions([1, NOW - 21 * DAY]);
+
+  expect(factLabels()).toEqual(["Project", "Filed", "Time box", "Run"]);
+  const filed = fact("Filed");
+  expect(filed.textContent).toBe("Sep 24 · 21d ago");
+  expect(filed.querySelector(".font-mono.tabular-nums")?.textContent).toBe("Sep 24 · 21d ago");
+});
+
+test("a ticket with three revisions shows Filed from the first and Updated from the third", async () => {
+  await openRevisions([3, NOW - 3 * HOUR], [2, NOW - 5 * DAY], [1, NOW - 21 * DAY]);
+
+  expect(factLabels()).toEqual(["Project", "Filed", "Updated", "Time box", "Run"]);
+  expect(fact("Filed").textContent).toBe("Sep 24 · 21d ago");
+  expect(fact("Updated").textContent).toBe("Oct 15 · 3h ago");
+  expect(fact("Updated").querySelector(".font-mono.tabular-nums")?.textContent).toBe("Oct 15 · 3h ago");
+});
+
+test("a revision from a previous year includes the year in its short date", async () => {
+  await openRevisions([2, NOW - 5 * DAY], [1, new Date(2025, 10, 12, 10, 0).getTime()]);
+
+  expect(fact("Filed").textContent).toBe("Nov 12, 2025 · 337d ago");
+  expect(fact("Updated").textContent).toBe("Oct 10 · 5d ago");
+});
+
+test("neither Filed nor Updated shows while the ticket detail is still loading, and both appear once it lands", async () => {
+  const pending = Promise.withResolvers<Response>();
+  const baseFetch = boardFetch(demo3);
+
+  await mount("#/tickets", (url, init) => (url === `${DEMO}/tickets/DEMO-3` ? pending.promise : baseFetch(url, init)));
+  await press(cardLink("DEMO-3"));
+
+  expect(factLabels()).toEqual(["Project", "Time box", "Run"]);
+
+  pending.resolve(Response.json(withRevisions([2, NOW - 2 * DAY], [1, NOW - 10 * DAY])));
+  for (let round = 0; round < 3; round += 1) await act(settle);
+
+  expect(factLabels()).toEqual(["Project", "Filed", "Updated", "Time box", "Run"]);
+  expect(fact("Filed").textContent).toBe("Oct 5 · 10d ago");
+  expect(fact("Updated").textContent).toBe("Oct 13 · 2d ago");
+});
+
 test("Esc or Close preview shuts the peek and puts focus back on the card that opened it", async () => {
   await mount("#/tickets");
   await act(async () => void fireEvent.click(cardLink("DEMO-2")));
