@@ -458,6 +458,45 @@ class TrimLoopTests(TrimFixture):
         self.assert_witness_reverted(
             "pair.test.js", pair, 'test("a", () => expect(3));\n')
 
+    def test_deleting_a_ts_it_each_dividing_a_generic_as_cast_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each([[value as NonNullable<number> / (a / b)]])'
+                '("scales %i", (n) => expect(n, {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.ts", pair, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_tsx_it_each_with_non_ascii_jsx_tag_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each([[<Étiquette>)</Étiquette>]])("renders %s", '
+                '(el) => expect(el, {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.tsx", pair, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_tsx_template_title_with_jsx_apostrophe_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                "test(`renders ${{(<code>isn't</code>).props.children}}`, "
+                "() => {{ expect('x', {b}); }});\n")
+        self.assert_witness_reverted(
+            "pair.test.tsx", pair, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_js_test_after_a_trailing_dot_number_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\nconst threshold = 1.\n'
+                'test("boundary", () => expect({b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.js", pair, 'test("a", () => expect(3));\n')
+
+    def test_dropping_an_it_each_example_from_tests_readme_is_kept(self):
+        fake = self.trimmed(
+            Commits(WORK, CommitInDir("work js", "tests/a.test.js",
+                                      EACH_PAIR.format(a="1", b="2")),
+                    CommitInDir("work doc", "tests/README.md",
+                                'Run:\n\n    it.each([[1]])("ex %i", fn);\n')),
+            Commits(CommitInDir("trim: comments", "tests/README.md", "Run.\n")),
+            APPROVE, task=dict(a_task(), criteria=[
+                "Given a spec, then it holds. (`tests/a.test.js` witnesses it.)"]))
+        self.assert_merged()
+        self.assertEqual(self.review_candidates(fake), [self.shas()["trim: comments"]])
+
     def test_deleting_a_test_from_a_named_file_with_glob_characters_is_reverted(self):
         path = "app/[id]/route.test.ts"
         self.on_main(path, JS_PAIR.format(a="1", b="2"))
@@ -1437,6 +1476,24 @@ class EachTitleTests(unittest.TestCase):
         self.assertEqual(test_names(source, ".tsx", include_each=True),
                          ["postinc %i", "spread %s", "generic %s"])
         self.assertEqual(test_names(source, ".tsx"), [])
+
+    def test_js_each_type_assertions_numbers_and_suffix_boundaries(self):
+        ts_src = (
+            'it.each([[v as Array<Map<string, number>> / (a / b)]])("nest %i", fn);\n'
+            'it.each([[v satisfies Box<number> / (a / b)]])("sat %i", fn);\n'
+            'it.each([[a > /[)]/.source.length, a < b && c > /[)]/.source.length,'
+            ' a < b ? c : d > /[)]/.source.length,'
+            ' a < (b + c) > /[)]/.source.length, a < b - 1 > /[)]/.source.length]])'
+            '("cmp %s", fn);\n'
+            'it.each([[<RegExp>/[)]/]])("cast %s", fn);\n'
+        )
+        self.assertEqual(test_names(ts_src, ".ts", include_each=True),
+                         ["nest %i", "sat %i", "cmp %s", "cast %s"])
+        num_src = ('1..test("a", fn); 0x10.\ntest("b", fn); 1e5.\ntest("c", fn);\n'
+                   '1n.\ntest("d", fn); 1.5.\ntest("e", fn); 0.\ntest("ok", fn);\n')
+        self.assertEqual(test_names(num_src, ".js", include_each=True), ["ok"])
+        self.assertEqual(test_names('    it.each([[1]])("ex", fn);\n', ".md",
+                                    include_each=True), [])
 
 
 if __name__ == "__main__":
