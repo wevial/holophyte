@@ -52,7 +52,7 @@ const strip = () => screen.queryByLabelText("Notices");
 const banners = (kind: string) => Array.from(document.querySelectorAll(`[data-notice="${kind}"]`));
 const footer = () => document.querySelector("[data-connection]")!;
 const section = (name: string) => screen.getByRole("region", { name });
-const SECTIONS = ["Running", "Waiting", "Merged today"];
+const SECTIONS = ["Running", "Waiting", "Merged"];
 
 interface Project {
   name: string;
