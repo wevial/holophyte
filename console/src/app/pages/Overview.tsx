@@ -93,7 +93,7 @@ export function Overview() {
   const waiting = waitingRows(view.hosts, view.pullRequests, view.now);
   const shown = (count: number) => (loaded ? count : undefined);
   const merged = since == null ? view.mergedToday : ranged.rows;
-  const mergedCount = since == null ? shown(merged.length) : loaded && ranged.settled ? merged.length : undefined;
+  const mergedCount = since == null || ranged.settled ? shown(merged.length) : undefined;
   const more = merged.length - SHOWN_MERGES;
   const weekBars = useRef<HTMLDivElement>(null);
   const page = useRef<HTMLDivElement>(null);

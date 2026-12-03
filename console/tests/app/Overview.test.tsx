@@ -423,9 +423,7 @@ const mergedTickets = () => [...mergedRegion().querySelectorAll("li[data-merge]"
 const mergedTimes = () => [...mergedRegion().querySelectorAll("li[data-merge]")].map((row) => [row.getAttribute("data-merge"), row.querySelector("time")?.textContent]);
 
 async function pickMergedRange(label: "Today" | "2d" | "7d") {
-  await act(async () => {
-    fireEvent.click(within(mergedRangeGroup()).getByRole("button", { name: label }));
-  });
+  await act(async () => void fireEvent.click(within(mergedRangeGroup()).getByRole("button", { name: label })));
   for (let round = 0; round < 6; round += 1) await act(settle);
 }
 
@@ -516,9 +514,7 @@ test("with more than three merges in a range, Merged lists the three newest and 
     expect(mergedTickets()).toEqual(["HOLO-41", "HOLO-42", "HOLO-43"]);
     const link = within(mergedRegion()).getByRole("link", { name: more });
     expect(link.getAttribute("href")).toBe(`/${hash}`);
-    await act(async () => {
-      fireEvent.click(link);
-    });
+    await act(async () => void fireEvent.click(link));
     for (let round = 0; round < 4; round += 1) await act(settle);
     expect(screen.getByRole("heading", { level: 1, name: "Runs" })).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Merged\b/ }).getAttribute("aria-pressed")).toBe("true");
