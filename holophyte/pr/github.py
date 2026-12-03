@@ -4,7 +4,9 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -765,29 +767,82 @@ class _DeadlineSocket:
         return getattr(self._sock, name)
 
 
+def _resolve(host, port, end):
+    wait = _remaining(end)
+    result = []
+    error = []
+
+    def lookup():
+        try:
+            result.append(
+                socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
+        except BaseException as exc:
+            error.append(exc)
+
+    thread = threading.Thread(target=lookup, daemon=True)
+    thread.start()
+    thread.join(wait)
+    if thread.is_alive():
+        raise TimeoutError("timed out")
+    if error:
+        raise error[0]
+    return result[0]
+
+
+def _connect_deadline(address, end, source_address=None):
+    host, port = address
+    infos = _resolve(host, port, end)
+    if not infos:
+        raise OSError("getaddrinfo returns an empty list")
+    last_err = None
+    for af, socktype, proto, _canon, sa in infos:
+        left = _remaining(end)
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            sock.settimeout(left)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sa)
+            return _DeadlineSocket(sock, end)
+        except OSError as exc:
+            last_err = exc
+            if sock is not None:
+                sock.close()
+        except BaseException:
+            if sock is not None:
+                sock.close()
+            raise
+    raise last_err
+
+
+def _deadline_connector(end):
+    def create(address, _timeout=None, source_address=None):
+        return _connect_deadline(address, end, source_address)
+    return create
+
+
 class _DeadlineHTTPConnection(http.client.HTTPConnection):
     def __init__(self, *args, end, **kwargs):
         self._end = end
         super().__init__(*args, **kwargs)
-
-    def connect(self):
-        self.timeout = _remaining(self._end)
-        super().connect()
-        self.sock = _DeadlineSocket(self.sock, self._end)
+        self._create_connection = _deadline_connector(end)
 
 
 class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
     def __init__(self, *args, end, **kwargs):
         self._end = end
         super().__init__(*args, **kwargs)
+        self._create_connection = _deadline_connector(end)
 
     def connect(self):
-        self.timeout = _remaining(self._end)
         http.client.HTTPConnection.connect(self)
-        self.sock.settimeout(_remaining(self._end))
-        self.sock = self._context.wrap_socket(
-            self.sock, server_hostname=self._tunnel_host or self.host)
-        self.sock = _DeadlineSocket(self.sock, self._end)
+        raw = self.sock._sock
+        raw.settimeout(_remaining(self._end))
+        self.sock = _DeadlineSocket(
+            self._context.wrap_socket(
+                raw, server_hostname=self._tunnel_host or self.host),
+            self._end)
 
 
 class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
@@ -826,6 +881,15 @@ def _api_output(host, method, path, payload, token, accept=JSON,
                       timeout=timeout).decode("utf-8", "replace")
 
 
+def _api_opener(timeout):
+    if timeout is None:
+        return urllib.request.build_opener(_TokenStaysHome)
+    end = time.monotonic() + timeout
+    return urllib.request.build_opener(
+        _DeadlineHTTPHandler(end), _DeadlineHTTPSHandler(end),
+        _TokenStaysHome)
+
+
 def _api_bytes(host, method, path, payload, token, accept, timeout=None):
     deadline.admit(f"GitHub's {method} {path} request")
     base = API if host == "github.com" else f"https://{host}/api/v3"
@@ -845,10 +909,7 @@ def _api_bytes(host, method, path, payload, token, accept, timeout=None):
     if limit <= 0:
         raise InfraFailure(f"GitHub did not answer {method} {path}:"
                            f" timed out in {limit:g}s")
-    end = time.monotonic() + limit
-    opener = urllib.request.build_opener(
-        _DeadlineHTTPHandler(end), _DeadlineHTTPSHandler(end),
-        _TokenStaysHome)
+    opener = _api_opener(timeout)
     try:
         with opener.open(request, timeout=limit) as response:
             return response.read()

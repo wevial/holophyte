@@ -8,6 +8,7 @@ import contextlib
 import json
 import os
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -500,13 +501,18 @@ class RerunTimeoutTests(ActFixture):
         self.assertEqual(len(self.rerun_posts("alpha")), 2)
         self.assertLess(elapsed, 2.4)
 
-    def token_post(self, serve, timeout, pattern):
+    def loopback_server(self, serve):
         release = threading.Event()
+        served = threading.Event()
 
         class Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
+            def handle_request(self):
+                served.set()
                 with contextlib.suppress(OSError):
                     serve(self, release)
+
+            do_GET = handle_request
+            do_POST = handle_request
 
             def log_message(self, *_args):
                 pass
@@ -517,16 +523,27 @@ class RerunTimeoutTests(ActFixture):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         self.addCleanup(release.set)
+        return server, served
 
+    def token_env(self, **extra):
+        return {"GH_TOKEN": "ghp-timeout-test",
+                "no_proxy": "127.0.0.1,localhost",
+                "NO_PROXY": "127.0.0.1,localhost",
+                **extra}
+
+    def token_post(self, serve, timeout, pattern):
+        server, served = self.loopback_server(serve)
         started = time.monotonic()
         with patch.object(github.shutil, "which", return_value=None), \
                 patch.object(github, "API",
                              f"http://127.0.0.1:{server.server_address[1]}"), \
-                patch.dict(os.environ, {"GH_TOKEN": "ghp-timeout-test"}), \
+                patch.dict(os.environ, self.token_env()), \
                 self.assertRaisesRegex(InfraFailure, pattern):
             github.rest(SimpleNamespace(), self.PULL, "POST", RERUN_PATH,
                         timeout=timeout)
-        return time.monotonic() - started
+        elapsed = time.monotonic() - started
+        self.assertTrue(served.is_set())
+        return elapsed
 
     def test_rest_timeout_bounds_the_token_path(self):
         elapsed = self.token_post(
@@ -562,6 +579,129 @@ class RerunTimeoutTests(ActFixture):
         elapsed = self.token_post(stall_error, 0.25,
                                   r"\(503\): timed out in 0\.25s")
         self.assertLess(elapsed, 1.0)
+
+    def test_rest_timeout_bounds_a_slow_https_proxy_connect(self):
+        release = threading.Event()
+        received = []
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+
+        def proxy():
+            with contextlib.suppress(OSError):
+                conn, _ = listener.accept()
+                with conn:
+                    conn.settimeout(2)
+                    received.append(conn.recv(4096))
+                    reply = b"HTTP/1.1 200 Connection Established\r\n\r\n"
+                    for index in range(len(reply)):
+                        conn.sendall(reply[index:index + 1])
+                        if release.wait(timeout=0.05):
+                            return
+
+        thread = threading.Thread(target=proxy, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 1.0)
+        self.addCleanup(listener.close)
+        self.addCleanup(release.set)
+        proxy_url = f"http://127.0.0.1:{port}"
+        started = time.monotonic()
+        with patch.object(github.shutil, "which", return_value=None), \
+                patch.dict(os.environ, self.token_env(
+                    https_proxy=proxy_url, HTTPS_PROXY=proxy_url,
+                    no_proxy="", NO_PROXY="")), \
+                self.assertRaisesRegex(InfraFailure, r"timed out in 0\.25s"):
+            github.rest(SimpleNamespace(), self.PULL, "POST", RERUN_PATH,
+                        timeout=0.25)
+        elapsed = time.monotonic() - started
+        self.assertTrue(received and received[0].startswith(
+            b"CONNECT api.github.com:443"))
+        self.assertLess(elapsed, 0.8)
+
+    def test_rest_timeout_bounds_slow_dns_resolution(self):
+        release = threading.Event()
+        called = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_lookup(*_args, **_kwargs):
+            called.set()
+            release.wait(timeout=5)
+            return []
+
+        started = time.monotonic()
+        with patch.object(github.shutil, "which", return_value=None), \
+                patch.object(github, "API", "http://slow-dns.invalid"), \
+                patch.object(socket, "getaddrinfo", side_effect=slow_lookup), \
+                patch.dict(os.environ, self.token_env(
+                    no_proxy="*", NO_PROXY="*")), \
+                self.assertRaisesRegex(InfraFailure, r"timed out in 0\.2s"):
+            github.rest(SimpleNamespace(), self.PULL, "POST", RERUN_PATH,
+                        timeout=0.2)
+        elapsed = time.monotonic() - started
+        self.assertTrue(called.is_set())
+        self.assertLess(elapsed, 0.8)
+
+    def test_rest_timeout_shares_budget_across_multiple_addresses(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        attempts = []
+        addresses = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port))
+            for port in (1, 2, 3)
+        ]
+
+        class SlowConnectSocket(socket.socket):
+            def connect(self, address):
+                attempts.append((address[1], self.gettimeout()))
+                if address[1] == 1:
+                    release.wait(timeout=0.08)
+                    raise ConnectionRefusedError("refused")
+                release.wait(timeout=self.gettimeout() or 5)
+                raise TimeoutError("timed out")
+
+        started = time.monotonic()
+        with patch.object(github.shutil, "which", return_value=None), \
+                patch.object(github, "API", "http://multi-addr.invalid"), \
+                patch.object(socket, "getaddrinfo", return_value=addresses), \
+                patch.object(socket, "socket", SlowConnectSocket), \
+                patch.dict(os.environ, self.token_env(
+                    no_proxy="*", NO_PROXY="*")), \
+                self.assertRaisesRegex(InfraFailure, r"timed out in 0\.2s"):
+            github.rest(SimpleNamespace(), self.PULL, "POST", RERUN_PATH,
+                        timeout=0.2)
+        elapsed = time.monotonic() - started
+        self.assertGreaterEqual(len(attempts), 2)
+        self.assertEqual([port for port, _ in attempts[:2]], [1, 2])
+        self.assertLess(attempts[1][1], 0.16)
+        self.assertLess(elapsed, 0.35)
+
+    def test_omitted_timeout_preserves_inactivity_timeout_for_streaming_reads(
+            self):
+        chunks = [f"\x1b[32mchunk-{i}\x1b[0m\n".encode() for i in range(9)]
+
+        def stream(handler, release):
+            body = b"".join(chunks)
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            for chunk in chunks:
+                handler.wfile.write(chunk)
+                handler.wfile.flush()
+                if release.wait(timeout=0.05):
+                    return
+
+        server, served = self.loopback_server(stream)
+        with patch.object(github.shutil, "which", return_value=None), \
+                patch.object(github, "PR_TIMEOUT", 0.25), \
+                patch.object(github, "API",
+                             f"http://127.0.0.1:{server.server_address[1]}"), \
+                patch.dict(os.environ, self.token_env()):
+            raw = github.artifact_zip(SimpleNamespace(), self.PULL, 9)
+            text = github.job_log(SimpleNamespace(), self.PULL, 41)
+        self.assertTrue(served.is_set())
+        self.assertEqual(raw, b"".join(chunks))
+        self.assertEqual(text, "".join(f"chunk-{i}\n" for i in range(9)))
 
 
 class PolicyTests(ActFixture):
