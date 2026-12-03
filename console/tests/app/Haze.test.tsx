@@ -20,7 +20,6 @@ const status = await Bun.file(new URL("../../../tests/fixtures/serve/status.json
 let canvasDraws: [number, number][] = [];
 /** Every drawArrays call, offscreen passes included. */
 let drawCalls = 0;
-/** Latest uReveal uniform passed to a shader. */
 let lastReveal: number | undefined;
 
 /** A WebGL2 context that grants float targets, compiles every shader, links every program and records draws and uReveal. */
