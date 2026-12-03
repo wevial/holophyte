@@ -1,6 +1,7 @@
 """A DROP ruling on a repeated finding keeps it out of the consolidated fix list."""
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -55,6 +56,40 @@ class DroppedFindingTests(ConsolidationFixture):
         self.assertIn("load() still breaks the criterion", goal)
         self.assertIn("an empty argv crashes", goal)
         self.assertNotIn("the cache is never warmed", goal)
+
+    def test_a_json_dropped_finding_is_kept_from_the_consolidated_fix_turn(self):
+        self.configure(ON)
+        reply = Reply(json.dumps({
+            "verdict": "REQUEST_CHANGES",
+            "criteria": [
+                {"id": "C1", "status": "met", "reason": "covered",
+                 "witness": "tests/test_thing.py::test_it_works"},
+            ],
+            "findings": [
+                {"path": "src/app.py", "line": 3, "severity": "p1",
+                 "category": "correctness", "target": "code",
+                 "message": "load() returns None"},
+                {"path": "src/db.py", "line": 7, "severity": "p1",
+                 "category": "performance", "target": "code",
+                 "message": "the cache is never warmed"},
+            ],
+            "follow_ups": [],
+            "scope": [{"path": "poetry.lock", "status": "needed",
+                       "reason": "the scripted change"}],
+            "refuted": [],
+        }))
+        fake, _ = self.loop(
+            Change("poetry.lock"), reply, attack(),
+            Consolidate(), Change("poetry.lock", "relocked\n"),
+            reply, attack(FRESH), RULED, Consolidate(),
+            Change("src/app.py"), PASS)
+        goal = [turn for turn in fake.turns if turn.role == IMPLEMENT][2].goal
+        for sent in ("load() returns None",
+                     "load() still breaks the criterion",
+                     "an empty argv crashes"):
+            self.assertIn(sent, goal)
+        self.assertNotIn("the cache is never warmed", goal)
+
 
 if __name__ == "__main__":
     unittest.main()

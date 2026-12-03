@@ -107,6 +107,26 @@ class CodeFindingOverlapTests(StuckCriteriaTestCase):
 
         self.assertEqual(self.sweep(run_id).trips, [])
 
+    def test_a_json_code_finding_on_a_criteria_file_is_not_a_restatement(self):
+        earlier = [{"path": "criteria", "line": 12, "severity": "p1",
+                    "category": "correctness", "target": "code",
+                    "message": "drops the trailing newline"}]
+        later = [{"path": "criteria", "line": 12, "severity": "p1",
+                  "category": "correctness", "target": "code",
+                  "message": "writes tabs instead of spaces"}]
+        self.assertEqual(store.findings_overlap(earlier, later), 0.0)
+        self.assertEqual(store.findings_overlap(earlier, earlier), 1.0)
+        run_id = self.a_run(phase="addressing")
+        self.rounds(
+            run_id,
+            earlier,
+            later,
+            [{"path": "criteria", "line": 12, "severity": "p1",
+              "category": "correctness", "target": "code",
+              "message": "writes tabs instead of spaces in footer"}],
+        )
+        self.assertEqual(self.sweep(run_id).trips, [])
+
 
 class PersistentCriterionTests(StuckCriteriaTestCase):
     def test_a_criterion_unmet_three_rounds_running_trips_naming_it(self):

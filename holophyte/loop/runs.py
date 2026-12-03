@@ -207,7 +207,8 @@ def _ending_of(conn, run_id):
     return None, None
 
 
-def _review_findings(reply, replied):
+def review_findings(reply, replied=None):
+    replied = json_reply(reply) if replied is None else replied
     if replied is not None:
         return stored_findings(replied["findings"]) or [raw_finding(reply)]
     return parse_findings(reply)
@@ -227,7 +228,7 @@ def record_round(target, conn, run_id, rnd, role, reply, verify_cmd, ok, out,
     if verdict == "error":
         findings = [raw_finding(reply)]
     elif verdict == "changes_requested" and role == "review":
-        findings = _review_findings(reply, replied)
+        findings = review_findings(reply, replied)
     else:
         findings = []
     if structured_findings is not None:

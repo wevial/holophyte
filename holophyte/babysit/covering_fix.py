@@ -162,9 +162,17 @@ def fix_note_of(findings):
                               " the ticket's verify commands passing."])
 
 
+def _fixed(path, line, text):
+    if not path or path.startswith(UNPARSED_PATH):
+        return f"Fix \u2014 {text}"
+    return f"Fix {path}{f':{line}' if line else ''} \u2014 {text}"
+
+
 def _change(finding):
     message = " ".join(str(finding.get("message", "")).split())
     path, line = finding.get("path", ""), finding.get("line")
+    if finding.get("target") is not None:
+        return _fixed(path, line, message)
     if path == store.CRITERIA_PATH:
         criterion = str(finding.get("message", "")).partition("\n")[2]
         return (f"Meet acceptance criterion C{line} and name the test that"
@@ -177,7 +185,7 @@ def _change(finding):
         return f"Fix \u2014 {rest}"
     rest = re.sub(rf"^[`*\"']*{re.escape(path)}(?::\d+)?[`*\"']*\s*[:,\u2014-]?\s*",
                   "", rest, count=1)
-    return f"Fix {path}{f':{line}' if line else ''} \u2014 {rest}"
+    return _fixed(path, line, rest)
 
 
 def _allowance_spent(conn, run_id):
@@ -194,4 +202,5 @@ def _covering_findings(conn, run_id, rnd):
 
 def _unmet(findings):
     return {finding.get("line") for finding in findings
-            if finding.get("path") == store.CRITERIA_PATH}
+            if finding.get("target") is None
+            and finding.get("path") == store.CRITERIA_PATH}

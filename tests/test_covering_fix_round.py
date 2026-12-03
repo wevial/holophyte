@@ -24,7 +24,7 @@ def changes(finding):
                  "VERDICT: REQUEST_CHANGES")
 
 
-def json_changes(*findings):
+def json_changes(*findings, scope=("scripted-5.txt",)):
     return Reply(json.dumps({
         "verdict": "REQUEST_CHANGES",
         "criteria": [
@@ -33,8 +33,8 @@ def json_changes(*findings):
         ],
         "findings": list(findings),
         "follow_ups": [],
-        "scope": [{"path": "scripted-5.txt", "status": "needed",
-                   "reason": "the scripted fix"}],
+        "scope": [{"path": path, "status": "needed",
+                   "reason": "the scripted fix"} for path in scope],
         "refuted": [],
     }))
 
@@ -162,6 +162,63 @@ class CoveringFixRoundTests(cases.BabysitHelpers, MergeModeFixture):
         self.assertIn(
             f"Fix app/(client)/contracts/[id]/page.tsx:12 \u2014 {code_message}",
             fix_note)
+
+    def test_json_code_message_starting_with_related_filename_stays_intact(self):
+        code_message = (
+            "app/(client)/contracts/[id]/page.tsx.bak overwrites the route."
+        )
+        review = json_changes(
+            {"path": "app/(client)/contracts/[id]/page.tsx", "line": 12,
+             "severity": "p1", "category": "correctness", "target": "code",
+             "message": code_message},
+            {"path": None, "line": None, "severity": "p2", "category": "docs",
+             "target": "description",
+             "message": "The pull request summary omits the backup file."},
+        )
+        fake = self.rejected_fix('approve = "auto"\n',
+                                 Commit("fix: remove backup route"),
+                                 APPROVE, Idle("Updated summary."),
+                                 review=review)
+
+        fix_note = fake.turns[6].goal.partition(
+            "Fix note from the review of the fix at")[2]
+        self.assertIn(
+            f"Fix app/(client)/contracts/[id]/page.tsx:12 \u2014 {code_message}",
+            fix_note)
+        self.assertNotIn("The pull request summary omits the backup file.",
+                         fake.turns[6].goal)
+
+    def test_json_code_finding_on_criteria_file_formats_as_code_and_advances(self):
+        first = json_changes(
+            {"path": "criteria", "line": 12, "severity": "p1",
+             "category": "correctness", "target": "code",
+             "message": "drops the trailing newline."},
+        )
+        second = json_changes(
+            {"path": "criteria", "line": 12, "severity": "p1",
+             "category": "correctness", "target": "code",
+             "message": "writes tabs instead of spaces."},
+            scope=("scripted-1.txt", "scripted-5.txt"),
+        )
+        fake = self.rejected_fix('approve = "auto"\n',
+                                 Commit("fix: keep trailing newline",
+                                        path="scripted-5.txt"),
+                                 second,
+                                 Commit("fix: indent with spaces",
+                                        path="scripted-5.txt"),
+                                 APPROVE, Idle(""), review=first)
+
+        first_note = fake.turns[6].goal.partition(
+            "Fix note from the review of the fix at")[2]
+        self.assertIn("Fix criteria:12 \u2014 drops the trailing newline.",
+                      first_note)
+        self.assertNotIn("Meet acceptance criterion C12", first_note)
+        second_note = fake.turns[8].goal.partition(
+            "Fix note from the review of the fix at")[2]
+        self.assertIn("Fix criteria:12 \u2014 writes tabs instead of spaces.",
+                      second_note)
+        self.assertEqual(self.automatic_rounds(), 2)
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
 
 
 if __name__ == "__main__":

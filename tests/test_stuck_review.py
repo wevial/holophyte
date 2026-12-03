@@ -6,6 +6,7 @@ committing its ADDRESS and DECLINE lines as a real implementer would.
 
 Run: python3 -m unittest discover -s tests -p 'test_stuck_review*.py'
 """
+import json
 import subprocess
 import tempfile
 import unittest
@@ -53,6 +54,17 @@ FIX_DROP = ("THREAD 1: FIX -- alpha blocks the criterion\n"
 
 def review(*findings):
     return "\n".join(findings) + "\nVERDICT: REQUEST_CHANGES"
+
+
+def json_review(*findings):
+    return json.dumps({
+        "verdict": "REQUEST_CHANGES",
+        "criteria": [],
+        "findings": list(findings),
+        "follow_ups": [],
+        "scope": [],
+        "refuted": [],
+    })
 
 
 class StuckReviewTests(unittest.TestCase):
@@ -429,6 +441,53 @@ class StuckReviewTests(unittest.TestCase):
         self.assertIn("FIX -- alpha blocks the criterion", reason)
         self.assertIn("FIX -- beta blocks it too", reason)
         self.assertEqual(self.roles().count("adjudicate"), 1)
+
+    def test_json_drop_ruling_omits_dropped_finding_when_another_stays(self):
+        alpha = {"path": "orders/export.py", "line": 1, "severity": "p1",
+                 "category": "correctness", "target": "code",
+                 "message": "alpha drops the last order"}
+        beta = {"path": "orders/legacy.py", "line": 2, "severity": "p1",
+                "category": "correctness", "target": "code",
+                "message": "beta breaks the legacy path"}
+        gamma = {"path": "app/(client)/contracts/[id]/page.tsx", "line": 12,
+                 "severity": "p1", "category": "correctness", "target": "code",
+                 "message": "gamma skips the contract guard"}
+        delta = {"path": "orders/export.py", "line": 4, "severity": "p1",
+                 "category": "correctness", "target": "code",
+                 "message": "delta misnames a column"}
+
+        self.drive([json_review(alpha, beta),
+                    json_review(alpha, beta, gamma),
+                    json_review(delta)],
+                   FIX_DROP, cap=3, criteria=[])
+
+        handed = self.fixes[1]
+        self.assertIn("orders/export.py:1 [p1] alpha drops the last order",
+                      handed)
+        self.assertIn("- orders/export.py:1: FIX -- alpha blocks the criterion",
+                      handed)
+        self.assertIn(
+            "app/(client)/contracts/[id]/page.tsx:12 [p1] gamma skips the"
+            " contract guard", handed)
+        self.assertNotIn("orders/legacy.py:2", handed)
+        self.assertNotIn("beta breaks the legacy path", handed)
+
+    def test_json_repeated_finding_on_criteria_file_is_adjudicated(self):
+        criteria_file = {"path": "criteria", "line": 12, "severity": "p1",
+                         "category": "correctness", "target": "code",
+                         "message": "drops the trailing newline"}
+        delta = {"path": "orders/export.py", "line": 4, "severity": "p1",
+                 "category": "correctness", "target": "code",
+                 "message": "delta misnames a column"}
+
+        self.drive([json_review(criteria_file), json_review(criteria_file),
+                    json_review(delta)],
+                   "THREAD 1: DROP -- trailing newline is out of scope",
+                   cap=3, criteria=[])
+
+        self.assertEqual(self.roles(), ["review", "fix", "review", "adjudicate",
+                                        "review", "fix"])
+        self.assertEqual(self.trips, [None] * 6)
 
 
 if __name__ == "__main__":

@@ -55,7 +55,8 @@ def _factory_gate(finding):
 
 def _code(finding):
     return (isinstance(finding, dict) and finding.get("evidence_only") is not True
-            and _key(finding)[0] != store.CRITERIA_PATH
+            and not (finding.get("target") is None
+                     and _key(finding)[0] == store.CRITERIA_PATH)
             and not _factory_gate(finding))
 
 
