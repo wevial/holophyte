@@ -33,6 +33,7 @@ LINEAR_LABELLED = ('[board]\nproject_id = "p-1"\nteam = "T"\nlabel = "factory"\n
 SUBMODULE = "db/migrations/catalog"
 GITLINKS = {SUBMODULE}
 VERIFY = "python3 -m unittest discover -s tests -p 'test_thing.py'"
+NEW_TEST = "python3 -m unittest discover -s tests -p 'test_new.py'"
 
 
 def no_linear(*args, **kwargs):
@@ -47,10 +48,10 @@ class RevertCliTests(ConfigTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def git(self, *args):
+    def git(self, *args, cwd=None):
         return subprocess.run(
             ["git", "-c", "user.name=Tester", "-c", "user.email=t@example.org",
-             *args], cwd=self.target, capture_output=True, text=True,
+             *args], cwd=cwd or self.target, capture_output=True, text=True,
             check=True).stdout.strip()
 
     def commit(self, files, message):
@@ -420,7 +421,9 @@ class RevertCliTests(ConfigTestCase):
                 self.assertIn("[revert] refuse_paths must be a list",
                               str(raised.exception.code))
 
-    def filed_revert(self):
+    def filed_revert(self, reason="broke the header"):
+        code, out, err = self.holo("revert", "NAT-1", reason)
+        self.assertEqual(code, 0, out + err)
         ((text,),) = self.read(
             "SELECT body FROM tickets WHERE linearIdentifier = 'NAT-3'")
         filed = self.root / "NAT-3.md"
@@ -431,30 +434,32 @@ class RevertCliTests(ConfigTestCase):
                 checked.getvalue())
         return ticket_template.parse(text)
 
-    def test_a_verify_command_for_a_file_added_by_the_merge_is_dropped_and_noted(self):
-        new_test = "python3 -m unittest discover -s tests -p 'test_new.py'"
+    def assert_note(self, parsed, *parts):
+        self.assertTrue(
+            any(all(part in note for part in parts) for note in parsed.notes),
+            parsed.notes)
+
+    def project_adding_test(self, verify, merge_commit=False):
         ticket = (body("Header")
                   .replace("- Doing the thing.",
                            "- New test module `tests/test_new.py`.")
-                  .replace(VERIFY, f"ruff check .\n{new_test}"))
+                  .replace(VERIFY, verify))
+        self.project_with(
+            ENABLED,
+            {"src/header.py": "broken\n",
+             "tests/test_new.py": "import unittest\n"},
+            key_merge_commit=merge_commit, key_body=ticket)
+
+    def test_a_verify_command_for_a_file_added_by_the_merge_is_dropped_and_noted(self):
         for merge_commit in (False, True):
             with self.subTest(merge_commit=merge_commit):
-                self.project_with(
-                    ENABLED,
-                    {"src/header.py": "broken\n",
-                     "tests/test_new.py": "import unittest\n"},
-                    key_merge_commit=merge_commit, key_body=ticket)
+                self.project_adding_test(f"ruff check .\n{NEW_TEST}",
+                                         merge_commit=merge_commit)
 
-                code, out, err = self.holo("revert", "NAT-1", "broke the header")
-
-                self.assertEqual(code, 0, out + err)
                 parsed = self.filed_revert()
+
                 self.assertEqual(parsed.verify_commands, ["ruff check ."])
-                self.assertTrue(
-                    any(new_test in note
-                        and "removes tests/test_new.py" in note
-                        for note in parsed.notes),
-                    parsed.notes)
+                self.assert_note(parsed, NEW_TEST, "removes tests/test_new.py")
                 self.assertNotIn("the verify commands are NAT-1's", parsed.how)
 
     def test_a_verify_command_whose_path_origin_main_no_longer_has_is_dropped(self):
@@ -465,52 +470,30 @@ class RevertCliTests(ConfigTestCase):
         self.git("commit", "-q", "-m", "NAT-3: rename test")
         self.git("push", "-q", "origin", "main")
 
-        code, out, err = self.holo("revert", "NAT-1", "broke the header")
-
-        self.assertEqual(code, 0, out + err)
         parsed = self.filed_revert()
+
         self.assertEqual(parsed.verify_commands, ["ruff check ."])
-        self.assertTrue(
-            any(VERIFY in note
-                and "origin/main no longer has tests/test_thing.py" in note
-                for note in parsed.notes),
-            parsed.notes)
+        self.assert_note(parsed, VERIFY,
+                         "origin/main no longer has tests/test_thing.py")
 
     def test_dropping_every_verify_command_falls_back_to_checking_the_revert_commit(
             self):
-        new_test = "python3 -m unittest discover -s tests -p 'test_new.py'"
-        ticket = (body("Header")
-                  .replace("- Doing the thing.",
-                           "- New test module `tests/test_new.py`.")
-                  .replace(VERIFY, new_test))
-        self.project_with(
-            ENABLED,
-            {"src/header.py": "broken\n",
-             "tests/test_new.py": "import unittest\n"},
-            key_body=ticket)
+        self.project_adding_test(NEW_TEST)
 
-        code, out, err = self.holo("revert", "NAT-1", "broke the header")
-
-        self.assertEqual(code, 0, out + err)
         parsed = self.filed_revert()
+
         expected = (f"git log -1 --format=%B | grep -qF"
                     f" 'This reverts commit {self.key_sha}'")
         self.assertEqual(parsed.verify_commands, [expected])
-        self.assertTrue(
-            any(new_test in note and "removes tests/test_new.py" in note
-                for note in parsed.notes),
-            parsed.notes)
+        self.assert_note(parsed, NEW_TEST, "removes tests/test_new.py")
         command = parsed.verify_commands[0]
         clone = self.root / "clone"
-        subprocess.run(["git", "clone", "-q", "-b", "main",
-                        str(self.root / "origin.git"), str(clone)], check=True)
+        self.git("clone", "-q", "-b", "main",
+                 str(self.root / "origin.git"), str(clone))
         before = subprocess.run(command, shell=True, cwd=clone,
                                 capture_output=True, text=True)
         self.assertNotEqual(before.returncode, 0)
-        subprocess.run(
-            ["git", "-c", "user.name=Tester", "-c", "user.email=t@example.org",
-             "revert", "--no-edit", self.key_sha],
-            cwd=clone, capture_output=True, text=True, check=True)
+        self.git("revert", "--no-edit", self.key_sha, cwd=clone)
         after = subprocess.run(command, shell=True, cwd=clone,
                                capture_output=True, text=True)
         self.assertEqual(after.returncode, 0, after.stderr)
@@ -523,17 +506,11 @@ class RevertCliTests(ConfigTestCase):
                          (root_sha, self.runs["NAT-1"]))
             conn.commit()
 
-        code, out, err = self.holo("revert", "NAT-1", "undo initial commit")
+        parsed = self.filed_revert("undo initial commit")
 
-        self.assertEqual(code, 0, out + err)
-        parsed = self.filed_revert()
         self.assertEqual(parsed.verify_commands, [
             f"git log -1 --format=%B | grep -qF 'This reverts commit {root_sha}'"])
-        self.assertTrue(
-            any(VERIFY in note and "removes" in note
-                and "tests/test_thing.py" in note
-                for note in parsed.notes),
-            parsed.notes)
+        self.assert_note(parsed, VERIFY, "removes", "tests/test_thing.py")
 
     def test_a_missing_single_path_verify_command_is_quoted_without_failing_filing(
             self):
@@ -545,12 +522,7 @@ class RevertCliTests(ConfigTestCase):
                 ('["ruff check .", "./scripts/removed.sh"]',))
             conn.commit()
 
-        code, out, err = self.holo("revert", "NAT-1", "broke the header")
-
-        self.assertEqual(code, 0, out + err)
         parsed = self.filed_revert()
+
         self.assertEqual(parsed.verify_commands, ["ruff check ."])
-        self.assertTrue(
-            any("./scripts/removed.sh" in note and "origin/main" in note
-                for note in parsed.notes),
-            parsed.notes)
+        self.assert_note(parsed, "./scripts/removed.sh", "origin/main")

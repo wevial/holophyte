@@ -27,10 +27,6 @@ def dropped_note(item):
     return f"- Dropped verify command {shown_command(item.command)}: {why}."
 
 
-def fallback_verify(sha):
-    return f"git log -1 --format=%B | grep -qF 'This reverts commit {sha}'"
-
-
 def revert_ticket(merge, reason, found):
     reason = plain(" ".join(reason.split()))
     mainline = " -m 1" if merge.parents > 1 else ""
@@ -38,7 +34,8 @@ def revert_ticket(merge, reason, found):
     files = ", ".join(quoted)
     scope = ([f"- {path}" for path in quoted] if len(quoted) <= MAX_IN_SCOPE
              else [f"- {files}"])
-    verify = merge.verify or (fallback_verify(merge.sha),)
+    reverts_line = f"This reverts commit {merge.sha}"
+    verify = merge.verify or (f"git log -1 --format=%B | grep -qF '{reverts_line}'",)
     how = (f"the verify commands are those of {merge.key}'s whose paths"
            " still hold after the revert"
            if merge.verify else
@@ -94,7 +91,7 @@ def revert_ticket(merge, reason, found):
         "## Acceptance criteria",
         "",
         "- [ ] The candidate is a single commit whose message carries"
-        f" `This reverts commit {merge.sha}` and whose diff touches only"
+        f" `{reverts_line}` and whose diff touches only"
         " the files listed under In scope.",
         "",
         "## Verify command(s)",
