@@ -199,21 +199,17 @@ test("a revision from a previous year includes the year in its short date", asyn
 });
 
 test("neither Filed nor Updated shows while the ticket detail is still loading, and both appear once it lands", async () => {
-  let resolveDetail!: (response: Response) => void;
-  const pending = new Promise<Response>((resolve) => {
-    resolveDetail = resolve;
-  });
+  const pending = Promise.withResolvers<Response>();
   const baseFetch = boardFetch(demo3);
-  const delayedFetch: Fetch = (url, init) => (url === `${DEMO}/tickets/DEMO-3` ? pending : baseFetch(url, init));
 
-  await mount("#/tickets", delayedFetch);
+  await mount("#/tickets", (url, init) => (url === `${DEMO}/tickets/DEMO-3` ? pending.promise : baseFetch(url, init)));
   await press(cardLink("DEMO-3"));
 
   expect(factLabels()).toEqual(["Project", "Time box", "Run"]);
   expect(within(peek()!).queryByText("Filed", { selector: "dt" })).toBeNull();
   expect(within(peek()!).queryByText("Updated", { selector: "dt" })).toBeNull();
 
-  resolveDetail(Response.json(withRevisions([2, NOW - 2 * DAY], [1, NOW - 10 * DAY])));
+  pending.resolve(Response.json(withRevisions([2, NOW - 2 * DAY], [1, NOW - 10 * DAY])));
   for (let round = 0; round < 3; round += 1) await act(settle);
 
   expect(factLabels()).toEqual(["Project", "Filed", "Updated", "Time box", "Run"]);
