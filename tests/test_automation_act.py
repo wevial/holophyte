@@ -30,6 +30,7 @@ from tests.test_automation_switches import SwitchFixture
 from tests.test_sweep_host import MINUTE, T0
 
 S = "5e1f0c2a9b7d4e3f8a6c1b0d2e4f6a8c0b1d3e5f"
+RERUN_PATH = "repos/o/alpha/actions/runs/7/rerun-failed-jobs"
 FACTORY = os.path.join(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))), "factory.py")
 
@@ -299,8 +300,7 @@ class ActTests(ActFixture):
         self.recorded_pass()
         firing_id = self.only("alpha").id
         self.act_github.answer(
-            self.paths["alpha"],
-            "EXEC BEFORE POST repos/o/alpha/actions/runs/7/rerun-failed-jobs",
+            self.paths["alpha"], f"EXEC BEFORE POST {RERUN_PATH}",
             "import time\ntime.sleep(90)\n")
         proc = subprocess.Popen(
             [sys.executable, FACTORY, "--automation-firing", str(firing_id),
@@ -463,50 +463,41 @@ class ActTests(ActFixture):
 
 
 class RerunTimeoutTests(ActFixture):
-    def test_rest_timeout_skips_retries_past_the_bound(self):
+    PULL = github.PullRequest("github.com", "o", "alpha", 0,
+                              "https://github.com/o/alpha/pull/0")
+
+    def timed_post(self, script, retries, timeout, pattern):
         self.act("alpha")
-        target = self.target("alpha")
-        pull = github.PullRequest("github.com", "o", "alpha", 0,
-                                  "https://github.com/o/alpha/pull/0")
-        path = "repos/o/alpha/actions/runs/7/rerun-failed-jobs"
-        self.act_github.answer(
-            self.paths["alpha"], f"EXEC BEFORE POST {path}",
+        self.act_github.answer(self.paths["alpha"],
+                               f"EXEC BEFORE POST {RERUN_PATH}", script)
+        started = time.monotonic()
+        with patch.object(github, "GH_RETRY_S", retries), \
+                self.assertRaisesRegex(InfraFailure, pattern):
+            github.rest(self.target("alpha"), self.PULL, "POST", RERUN_PATH,
+                        timeout=timeout)
+        return time.monotonic() - started
+
+    def test_rest_timeout_skips_retries_past_the_bound(self):
+        elapsed = self.timed_post(
             "sys.exit(print('Post https://api.github.com:"
             " dial tcp 127.0.0.1:443: connection refused',"
-            " file=sys.stderr) or 1)")
-
-        started = time.monotonic()
-        with patch.object(github, "GH_RETRY_S", (0.2, 5.0)), \
-                self.assertRaisesRegex(InfraFailure, "connection refused"):
-            github.rest(target, pull, "POST", path, timeout=1.5)
-        elapsed = time.monotonic() - started
+            " file=sys.stderr) or 1)",
+            (0.2, 5.0), 1.5, "connection refused")
 
         self.assertEqual(len(self.rerun_posts("alpha")), 2)
         self.assertLess(elapsed, 2.5)
 
     def test_rest_timeout_caps_a_retry_attempt_to_the_time_left(self):
-        self.act("alpha")
-        target = self.target("alpha")
-        pull = github.PullRequest("github.com", "o", "alpha", 0,
-                                  "https://github.com/o/alpha/pull/0")
-        path = "repos/o/alpha/actions/runs/7/rerun-failed-jobs"
         marker = self.root / "attempt-1"
-        self.act_github.answer(
-            self.paths["alpha"], f"EXEC BEFORE POST {path}",
+        elapsed = self.timed_post(
             f"marker = Path({str(marker)!r})\n"
             "if not marker.exists():\n"
             "    marker.write_text('1')\n"
             "    sys.exit(print('dial tcp 127.0.0.1:443: connection refused',"
             " file=sys.stderr) or 1)\n"
             "import time\n"
-            "time.sleep(5)\n")
-
-        started = time.monotonic()
-        with patch.object(github, "GH_RETRY_S", (0.8, 5.0)), \
-                self.assertRaisesRegex(InfraFailure,
-                                       r"did not answer in 1\.8s"):
-            github.rest(target, pull, "POST", path, timeout=1.8)
-        elapsed = time.monotonic() - started
+            "time.sleep(5)\n",
+            (0.8, 5.0), 1.8, r"did not answer in 1\.8s")
 
         self.assertEqual(len(self.rerun_posts("alpha")), 2)
         self.assertLess(elapsed, 2.4)
@@ -527,8 +518,6 @@ class RerunTimeoutTests(ActFixture):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         self.addCleanup(release.set)
-        pull = github.PullRequest("github.com", "o", "alpha", 0,
-                                  "https://github.com/o/alpha/pull/0")
 
         started = time.monotonic()
         with patch.object(github.shutil, "which", return_value=None), \
@@ -536,8 +525,7 @@ class RerunTimeoutTests(ActFixture):
                              f"http://127.0.0.1:{server.server_address[1]}"), \
                 patch.dict(os.environ, {"GH_TOKEN": "ghp-timeout-test"}), \
                 self.assertRaisesRegex(InfraFailure, "timed out"):
-            github.rest(SimpleNamespace(), pull, "POST",
-                        "repos/o/alpha/actions/runs/7/rerun-failed-jobs",
+            github.rest(SimpleNamespace(), self.PULL, "POST", RERUN_PATH,
                         timeout=0.3)
         self.assertLess(time.monotonic() - started, 2.0)
 
