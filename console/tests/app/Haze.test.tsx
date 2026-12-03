@@ -267,12 +267,16 @@ function withLava<T>(motion: boolean, run: (ctx: { handle: lava.LavaHandle; canv
 
 const lavaAdvanceDraws = (seconds: number) => withLava(false, ({ handle }) => countDraws(() => handle.advance(seconds)));
 
+const sum = (counts: number[]) => counts.reduce((total, count) => total + count, 0);
+
 function warmUp(held: ReturnType<typeof heldFrames>) {
-  let frames = 0;
-  const draws = countDraws(() => {
-    while (frames < 30 && lastReveal === 0) { held.runFrames(40); frames += 1; }
-  });
-  return { frames, draws };
+  const hiddenDraws: number[] = [];
+  for (let frame = 0; frame < 30; frame += 1) {
+    const draws = countDraws(() => held.runFrames(40));
+    if (lastReveal !== 0) return hiddenDraws;
+    hiddenDraws.push(draws);
+  }
+  return hiddenDraws;
 }
 
 test("a moving haze whose canvas changes size draws at the new size in the resize callback, before the next animation frame", () => {
@@ -321,11 +325,14 @@ test("a moving lava runs less than a second of simulation on mount, then finishe
   const threeSecondDraws = lavaAdvanceDraws(3);
   withLava(true, ({ handle, mountDraws, held }) => {
     expect(lastReveal).toBe(0);
-    const { frames, draws } = warmUp(held);
+    const hiddenDraws = warmUp(held);
     expect(lastReveal).toBeGreaterThan(0);
-    expect(frames).toBeGreaterThan(1);
-    expect(mountDraws).toBeLessThan(countDraws(() => handle.advance(1)));
-    expect(mountDraws + draws).toBeGreaterThanOrEqual(threeSecondDraws);
+
+    const oneSecondDraws = countDraws(() => handle.advance(1));
+    expect(mountDraws).toBeLessThan(oneSecondDraws);
+    expect(hiddenDraws.length).toBeGreaterThan(1);
+    expect(Math.max(...hiddenDraws)).toBeLessThan(oneSecondDraws);
+    expect(mountDraws + sum(hiddenDraws)).toBeGreaterThanOrEqual(threeSecondDraws);
   });
 });
 
@@ -359,5 +366,29 @@ test("a moving lava refill on resize resets reveal and spreads warm-up, while ad
 
     expect(resizeDraws + countDraws(() => handle.advance(1))).toBeGreaterThanOrEqual(threeSecondDraws + oneSecondDraws);
     expect(lastReveal).toBe(1);
+  });
+});
+
+test("a moving lava resize redraws within one warm-up slice before paint and finishes warming up over later frames", () => {
+  const threeSecondDraws = lavaAdvanceDraws(3);
+  const halfSecondDraws = lavaAdvanceDraws(0.5);
+  withLava(true, ({ canvas, held }) => {
+    warmUp(held);
+    expect(lastReveal).toBeGreaterThan(0);
+
+    sizeTo(canvas, 400, 188);
+    const rafDraws = countDraws(() => held.runFrames(40));
+    const beforeObserver = canvasDraws.length;
+    const observerDraws = countDraws(() => held.resizeAll());
+
+    expect(rafDraws + observerDraws).toBeLessThan(halfSecondDraws);
+    expect(canvasDraws.slice(beforeObserver)).toEqual([[400, 188]]);
+    expect(lastReveal).toBe(0);
+
+    const hiddenDraws = warmUp(held);
+    expect(lastReveal).toBeGreaterThan(0);
+    expect(hiddenDraws.length).toBeGreaterThan(1);
+    expect(Math.max(...hiddenDraws)).toBeLessThan(halfSecondDraws);
+    expect(rafDraws + observerDraws + sum(hiddenDraws)).toBeGreaterThanOrEqual(threeSecondDraws);
   });
 });

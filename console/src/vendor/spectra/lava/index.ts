@@ -123,7 +123,8 @@ export function mount(container: HTMLElement, { transparent = false, ...opts }: 
       drawn = key;
     } else if (warmupOwed > 0) {
       drawn = '';
-      warm(WARMUP_SLICE_S);
+      // A zero-length redraw (mount or resize) paints without spending a warm-up slice.
+      if (dt > 0) warm(WARMUP_SLICE_S);
       reveal = 0;
     } else {
       drawn = '';
