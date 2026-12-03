@@ -1205,30 +1205,21 @@ class TurnTests(TranscriptCase):
 
 
 class HostSecretsTests(HostServeCase):
-    def seed_attempt(self, name, detail):
-        now = int(time() * 1000)
-        with store.open(str(Project.locate(self.paths[name]).store_path)) as conn:
-            attempt = store.stages.open_stage(
-                conn, 1, 'implement', 'a' * 40, detail, now=now - MIN)
-            store.stages.close_stage(
-                conn, attempt, 'fail', 'end', 'b' * 40, (), now=now)
-            conn.commit()
-
     def test_one_projects_secret_is_not_redacted_in_another_projects_attempt(self):
         secret = 'alpha-only-secret-0123456789'
         self.config('alpha', f"\n[extra]\napi_key = '{secret}'\n")
-        self.seed_attempt('alpha', {'error': f'saw {secret}'})
-        self.seed_attempt('beta', {'error': f'ordinary {secret}'})
+        for name, error in (('alpha', f'saw {secret}'),
+                            ('beta', f'ordinary {secret}')):
+            with store.open(str(Project.locate(self.paths[name]).store_path)) as conn:
+                store.stages.open_stage(conn, 1, 'implement', detail={'error': error})
         self.start()
         code, body = self.request('GET', '/projects/alpha/runs/1/stages')
-        self.assertEqual(code, 200)
-        self.assertEqual(body['attempts'][0]['detail']['error'],
-                         'saw [redacted]')
+        self.assertEqual((code, body['attempts'][0]['detail']['error']),
+                         (200, 'saw [redacted]'))
         self.assertNotIn(secret, json.dumps(body))
         code, body = self.request('GET', '/projects/beta/runs/1/stages')
-        self.assertEqual(code, 200)
-        self.assertEqual(body['attempts'][0]['detail']['error'],
-                         f'ordinary {secret}')
+        self.assertEqual((code, body['attempts'][0]['detail']['error']),
+                         (200, f'ordinary {secret}'))
 
     def test_an_unreadable_project_config_adds_no_secrets_and_keeps_its_error(self):
         secret = 'healthy-alpha-secret-0123456789'
