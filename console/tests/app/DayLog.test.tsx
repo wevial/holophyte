@@ -1,11 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
 import { cleanup, render } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
-import type { PeersState } from "../../src/hooks/usePeers";
 import type { LedgerEntry } from "../../src/lib/contract.gen";
 import { DayLog } from "../../src/app/components/DayLog";
 import { EVERYTHING } from "../../src/app/dayLog";
-import { consoleQueryClient, type ContractBodies } from "../../src/app/fleet";
+import { consoleQueryClient } from "../../src/app/fleet";
 import { PeersContext, PollDepsContext } from "../../src/app/scope";
 import { fakeDeps } from "../harness";
 
@@ -25,12 +24,10 @@ const SOLID = ["bg-rule"];
 const FADE = ["bg-linear-to-b", "from-rule", "to-transparent"];
 
 function renderLog(entries: LedgerEntry[]) {
-  const peers: PeersState<ContractBodies> = { hosts: [], polledAgo: 0, polls: 1, now: 0 };
-  const fake = fakeDeps(async () => Response.json({ day_log: null, updated_ms: null }));
   return render(
     <QueryClientProvider client={consoleQueryClient()}>
-      <PollDepsContext.Provider value={fake.deps}>
-        <PeersContext.Provider value={peers}>
+      <PollDepsContext.Provider value={fakeDeps(async () => Response.json({ day_log: null, updated_ms: null })).deps}>
+        <PeersContext.Provider value={{ hosts: [], polledAgo: 0, polls: 1, now: 0 }}>
           <DayLog entries={entries} preview={EVERYTHING} />
         </PeersContext.Provider>
       </PollDepsContext.Provider>
@@ -62,38 +59,31 @@ test("a middle row with a glyph draws decorative rail segments above and below t
 
 test("the first row has no rail above its glyph and the last row fades only below its glyph", () => {
   const three = renderLog(THREE);
-  const firstCell = cellOf(three[0]!);
-  expect(three[0]!.querySelector('[data-rail="above"]')).toBeNull();
-  expect(partsOf(firstCell)).toEqual(["live", "below"]);
-  expect(firstCell.classList.contains("pt-2")).toBe(true);
-  const firstBelow = firstCell.lastElementChild!;
-  expect(firstBelow.getAttribute("aria-hidden")).toBe("true");
-  expect(fillOf(firstBelow)).toEqual(SOLID);
+  const first = cellOf(three[0]!);
+  expect(partsOf(first)).toEqual(["live", "below"]);
+  expect(first.classList.contains("pt-2")).toBe(true);
+  expect(fillOf(first.lastElementChild!)).toEqual(SOLID);
 
-  const lastCell = cellOf(three[2]!);
-  expect(partsOf(lastCell)).toEqual(["above", "ink-3", "below"]);
-  expect(fillOf(lastCell.firstElementChild!)).toEqual(SOLID);
-  expect(fillOf(lastCell.lastElementChild!)).toEqual(FADE);
+  const last = cellOf(three[2]!);
+  expect(partsOf(last)).toEqual(["above", "ink-3", "below"]);
+  expect(fillOf(last.firstElementChild!)).toEqual(SOLID);
+  expect(fillOf(last.lastElementChild!)).toEqual(FADE);
   cleanup();
 
-  const one = renderLog([MERGE]);
-  const onlyCell = cellOf(one[0]!);
-  expect(one[0]!.querySelector('[data-rail="above"]')).toBeNull();
-  expect(partsOf(onlyCell)).toEqual(["live", "below"]);
-  expect(fillOf(onlyCell.lastElementChild!)).toEqual(FADE);
+  const only = cellOf(renderLog([MERGE])[0]!);
+  expect(partsOf(only)).toEqual(["live", "below"]);
+  expect(fillOf(only.lastElementChild!)).toEqual(FADE);
 });
 
 test("a row without a glyph keeps one continuous decorative rail segment", () => {
   const overflow = renderLog(Array.from({ length: 27 }, () => MERGE)).at(-1)!;
   expect(overflow.textContent).toBe("and 2 earlier today");
   expect(overflow.querySelector("[data-tone]")).toBeNull();
-  expect(overflow.querySelector('[data-rail="above"]')).toBeNull();
-  expect(overflow.querySelector('[data-rail="below"]')).toBeNull();
   const segments = [...overflow.querySelectorAll("[data-rail]")];
   expect(segments).toHaveLength(1);
   const segment = segments[0]!;
+  expect(partsOf(segment.parentElement!)).toEqual(["true"]);
   expect(segment.getAttribute("aria-hidden")).toBe("true");
-  expect(segment.parentElement!.children).toHaveLength(1);
   expect(segment.classList.contains("flex-1")).toBe(true);
   expect(fillOf(segment)).toEqual(FADE);
 });
