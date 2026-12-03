@@ -104,20 +104,80 @@ def imported(line, source):
     return _names(found.group(1)) if found else set()
 
 
+def _open_from_package(line, source):
+    found = FROM_RE.match(line)
+    if not found:
+        return None
+    head = found.group(2).split("#", 1)[0]
+    if "(" in head and ")" not in head:
+        return _absolute(found.group(1), source)
+    return None
+
+
+def _read_blobs(root, sha, paths):
+    paths = list(paths)
+    if not paths:
+        return {}
+    specs = "".join(f"{sha}:{path}\n" for path in paths).encode()
+    raw = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        cwd=root, input=specs, capture_output=True, check=True).stdout
+    blobs, pos = {}, 0
+    for path in paths:
+        end = raw.find(b"\n", pos)
+        if end < 0:
+            break
+        parts = raw[pos:end].split(b" ")
+        pos = end + 1
+        if (len(parts) == 3 and parts[1] in (b"blob", b"tree", b"commit", b"tag")
+                and parts[2].isdigit()):
+            size = int(parts[2])
+            if parts[1] == b"blob":
+                blobs[path] = raw[pos:pos + size].decode("utf-8", "replace")
+            pos += size + 1
+    return blobs
+
+
+def _statement(lines, lineno):
+    parts = []
+    for raw in lines[lineno - 1:]:
+        part = raw.split("#", 1)[0]
+        if ")" in part:
+            parts.append(part.split(")", 1)[0] + ")")
+            break
+        parts.append(part)
+    return " ".join(parts)
+
+
+def _record_imports(found, modules, line, source):
+    for module in imported(line, source) & modules.keys():
+        if modules[module] != source:
+            found[modules[module]].add(source)
+
+
 def importers(root, sha, modules):
     run = subprocess.run(
-        ["git", "grep", "-z", "-I", "-E", "-e", IMPORT_LINE, sha, "--", "*.py"],
+        ["git", "grep", "-z", "-n", "-I", "-E", "-e", IMPORT_LINE, sha, "--", "*.py"],
         cwd=root, capture_output=True, text=True, errors="replace")
     if run.returncode not in (0, 1):
         raise subprocess.CalledProcessError(run.returncode, run.args,
                                             run.stdout, run.stderr)
     found = {path: set() for path in modules.values()}
+    parents = {name.rpartition(".")[0] for name in modules if "." in name}
+    pending = {}
     for record in run.stdout.split("\n"):
-        name, _, line = record.partition("\0")
+        if not record:
+            continue
+        name, _, rest = record.partition("\0")
+        lineno, _, line = rest.partition("\0")
         source = name.partition(":")[2]
-        for module in imported(line, source) & modules.keys():
-            if modules[module] != source:
-                found[modules[module]].add(source)
+        _record_imports(found, modules, line, source)
+        if lineno.isdigit() and _open_from_package(line, source) in parents:
+            pending.setdefault(source, []).append(int(lineno))
+    for source, text in _read_blobs(root, sha, pending).items():
+        lines = text.split("\n")
+        for lineno in pending[source]:
+            _record_imports(found, modules, _statement(lines, lineno), source)
     return found
 
 
