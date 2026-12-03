@@ -80,7 +80,7 @@ const GLYPH_TEXT: Record<LineTone, string> = { live: "text-live", bad: "text-bad
 function Glyph({ tone }: { tone: LineTone }) {
   const icon = GLYPHS[tone];
   return (
-    <span data-tone={tone} aria-hidden="true" className={`relative flex size-4 items-center justify-center bg-canvas ${GLYPH_TEXT[tone]}`}>
+    <span data-tone={tone} aria-hidden="true" className={`flex size-4 shrink-0 items-center justify-center ${GLYPH_TEXT[tone]}`}>
       {icon == null ? (
         <span className="block size-1 rounded-full bg-current" />
       ) : (
@@ -94,14 +94,22 @@ function Glyph({ tone }: { tone: LineTone }) {
 
 const ROW = "grid min-h-8 grid-cols-[40px_16px_minmax(0,1fr)] gap-x-2.5";
 
-/** A row's glyph over the log's connecting line: from the first row's glyph
- *  down, solid beside each row and fading beside the last. */
+/** A row's glyph on the log's connecting line: broken around the glyph so it
+ *  paints no background, starting below the first and fading below the last. */
 function RailCell({ tone, first, last }: { tone?: LineTone; first: boolean; last: boolean }) {
   const fill = last ? "bg-linear-to-b from-rule to-transparent" : "bg-rule";
+  if (tone == null) {
+    return (
+      <span className="flex flex-col items-center self-stretch">
+        <span data-rail aria-hidden="true" className={`w-px flex-1 ${fill}`} />
+      </span>
+    );
+  }
   return (
-    <span className="relative flex justify-center self-stretch pt-2">
-      <span data-rail aria-hidden="true" className={`absolute bottom-0 left-1/2 w-px -translate-x-1/2 ${first ? "top-4" : "top-0"} ${fill}`} />
-      {tone != null && <Glyph tone={tone} />}
+    <span className={`flex flex-col items-center gap-0.5 self-stretch${first ? " pt-2" : ""}`}>
+      {!first && <span data-rail="above" aria-hidden="true" className="h-1.5 w-px shrink-0 bg-rule" />}
+      <Glyph tone={tone} />
+      <span data-rail="below" aria-hidden="true" className={`w-px flex-1 ${fill}`} />
     </span>
   );
 }
