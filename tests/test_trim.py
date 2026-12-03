@@ -444,6 +444,20 @@ class TrimLoopTests(TrimFixture):
         self.assert_witness_reverted(
             "pair.test.tsx", pair, 'test("a", () => expect(3));\n')
 
+    def test_deleting_a_tsx_it_each_with_boolean_extends_prop_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each([[<Code extends>)</Code>]])("renders %s", '
+                '(el) => expect(el, {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.tsx", pair, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_js_it_each_with_a_regex_after_plus_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each([[prefix + /[)]/.source]])("matches %s", '
+                '(s) => expect(s, {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.js", pair, 'test("a", () => expect(3));\n')
+
     def test_deleting_a_test_from_a_named_file_with_glob_characters_is_reverted(self):
         path = "app/[id]/route.test.ts"
         self.on_main(path, JS_PAIR.format(a="1", b="2"))
@@ -822,6 +836,47 @@ class RetireLoopTests(TrimFixture):
         self.assertEqual((result["outcome"], result["retired"]), ("kept", [
             {"test": "tests/labels.test.js::parse: old label",
              "reason": "pins a one-off label"}]))
+
+    def test_retiring_a_js_test_with_a_nested_template_title_is_kept(self):
+        kept = 'test("kept", () => {});\n'
+        nested = 'test(`outer ${`inner`}`, () => {\n  expect(1);\n});\n'
+        self.retired(
+            Files(f"{SUBJECT}\n\nRETIRED tests/labels.test.js::outer ${{:"
+                  " pins nothing",
+                  {"tests/labels.test.js": kept}),
+            work=(Files("work", {"thing.txt": "the thing\n",
+                                 "tests/test_new.py": NEW,
+                                 "tests/labels.test.js": kept + nested}),))
+        [result] = self.retire_results()
+        self.assertEqual((result["outcome"], result["retired"]), ("kept", [
+            {"test": "tests/labels.test.js::outer ${",
+             "reason": "pins nothing"}]))
+
+    def test_retiring_past_a_commented_computed_title_stays_linear(self):
+        computed = (
+            "test(\n"
+            "        // first\n"
+            "        // second\n"
+            "        // third\n"
+            "        computedTitle,\n"
+            "        () => {},\n"
+            ");\n"
+            'test(/* a */ computed /* b */ "fake", () => {});\n'
+        )
+        dropped = 'test("dropped", () => {});\n'
+        started = time.monotonic()
+        self.retired(
+            Files(f"{SUBJECT}\n\nRETIRED tests/labels.test.js::dropped:"
+                  " pins nothing",
+                  {"tests/labels.test.js": computed}),
+            work=(Files("work", {"thing.txt": "the thing\n",
+                                 "tests/test_new.py": NEW,
+                                 "tests/labels.test.js": computed + dropped}),))
+        self.assertLess(time.monotonic() - started, 5.0)
+        [result] = self.retire_results()
+        self.assertEqual((result["outcome"], result["retired"]), ("kept", [
+            {"test": "tests/labels.test.js::dropped",
+             "reason": "pins nothing"}]))
 
     def test_a_not_reproduced_run_records_the_skip(self):
         self.configure(TRIMMED)
@@ -1370,6 +1425,18 @@ class EachTitleTests(unittest.TestCase):
                 TYPED_EACH_PAIR.format(a="1", b="2"))
             self.assertIn('- typed.test.ts::"doubles %i"\n',
                           test_name_listing(tmp, ["typed.test.ts"]))
+
+    def test_js_each_operators_and_tsx_generic_arrows(self):
+        source = (
+            'it.each([[x++ / 2]])("postinc %i", () => y / 2);\n'
+            'it.each([[.../[)]/.source]])("spread %s", () => {});\n'
+            'it.each([[<T extends object>(v: T) => <Code extends>)</Code>]])'
+            '("generic %s", () => {});\n'
+            'test(/* a */ computed /* b */ "not a title", () => {});\n'
+        )
+        self.assertEqual(test_names(source, ".tsx", include_each=True),
+                         ["postinc %i", "spread %s", "generic %s"])
+        self.assertEqual(test_names(source, ".tsx"), [])
 
 
 if __name__ == "__main__":

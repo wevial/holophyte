@@ -421,17 +421,19 @@ def _quoted_spellings(name):
 
 
 _JS_QUOTED = re.compile(r"""(['"])(?:(?!\1)[^\\\n]|\\[\s\S])*\1""")
-_TRIVIA = re.compile(r"(?:\s+|//[^\n]*|/\*[\s\S]*?\*/)*")
-_JS_SKIPPED = re.compile(_JS_QUOTED.pattern + r"|//[^\n]*|/\*.*?\*/", re.S)
+_TRIVIA = re.compile(r"\s*+(?:(?://[^\n]*+|/\*(?:[^*]|\*(?!/))*+\*/)\s*+)*+")
+_JS_SKIPPED = re.compile(
+    _JS_QUOTED.pattern + r"|//[^\n]*+|/\*(?:[^*]|\*(?!/))*+\*/")
 _JS_REGEX = re.compile(r"/(?![/*])(?:[^/\\\n\[]|\\.|\[(?:[^\]\\\n]|\\.)*\])+/")
-_EXPR_AFTER = frozenset([*"(,=:[!&|?{};", "=>", "return", "typeof", "case",
-                         "do", "else", "in", "of", "new", "delete", "void",
-                         "throw", "instanceof", "yield", "await", "default"])
+_EXPR_AFTER = frozenset([*"(,=:[!&|?{};+-*%^~<>/", "=>", "...", "<<",
+                         "return", "typeof", "case", "do", "else", "in", "of",
+                         "new", "delete", "void", "throw", "instanceof",
+                         "yield", "await", "default"])
+_MULTI_OPS = ("...", "=>", "++", "--", "<<")
 _CONDITIONS = frozenset(["if", "while", "for", "with"])
 _IDENT = re.compile(r"[\w$]+")
-_SPACE_OPEN = re.compile(r"\s*\(")
 _JS_TITLE = re.compile(
-    r"(?<![.\w$])(?:it|test)\s*\(" + _TRIVIA.pattern
+    r"(?<![.\w$])(?:it|test)\s*+\(" + _TRIVIA.pattern
     + r"(?:(['\"])((?:(?!\1)[^\\\n]|\\.)*)\1|`((?:[^`\\]|\\.)*)`)")
 _MODIFIER = re.compile(
     r"\." + _TRIVIA.pattern + r"(?:only|skip|concurrent|todo|failing|serial)\b")
@@ -543,8 +545,6 @@ def _jsx_attrs_end(text, j, tag, failed_jsx):
             if (j := _jsx_attr_value_end(text, _skip_trivia(text, j + 1),
                                          failed_jsx)) is None:
                 return None
-        elif attr.group(0) in ("extends", "const"):
-            return None
     return None
 
 
@@ -606,10 +606,11 @@ def _step_js_token(text, i, prev, condition, jsx, failed_jsx, patterns=None):
     if (end := _skip_literal(text, i, prev, condition, jsx, failed_jsx,
                              patterns)) is not None:
         return end, "value", False
-    if text.startswith("=>", i):
-        return i + 2, "=>", False
     if match := _IDENT.match(text, i):
         return match.end(), "prop" if prev == "." else match.group(0), False
+    for op in _MULTI_OPS:
+        if text.startswith(op, i):
+            return i + len(op), op, False
     return None
 
 
@@ -623,19 +624,25 @@ def _match_each_open(text, end):
 
 
 def _match_declared(text, i, mode):
+    if mode == "direct":
+        match = _JS_TITLE.match(text, i)
+        if match is None:
+            return None
+        title = match[2] if match[2] is not None else match[3]
+        return match.end(), False, title, "value"
     head = _IDENT.match(text, i)
     if head is None or head.group(0) not in ("it", "test"):
         return None
-    if mode == "direct":
-        open_ = _SPACE_OPEN.match(text, head.end())
-        return (open_.end(), False) if open_ else None
     end = _skip_trivia(text, head.end())
     if mode == "all":
         while mod := _MODIFIER.match(text, end):
             end = _skip_trivia(text, mod.end())
     if each := _DOT_EACH.match(text, end):
-        return _match_each_open(text, each.end())
-    return (end + 1, False) if text.startswith("(", end) else None
+        opened = _match_each_open(text, each.end())
+        return (*opened, None, "(") if opened else None
+    if not text.startswith("(", end):
+        return None
+    return end + 1, False, _match_title(text, end + 1), "("
 
 
 def _match_title(text, i):
@@ -663,13 +670,13 @@ def _declared_titles(text, mode="all", *, suffix=".tsx"):
     prev, condition, i = "(", False, 0
     while i < len(text):
         if prev != "." and (match := _match_declared(text, i, mode)):
-            end, is_each = match
+            end, is_each, title, prev = match
             if is_each:
                 closes.append(len(parens))
-            elif (title := _match_title(text, end)) is not None:
+            elif title is not None:
                 titles.append(title)
             parens.append(False)
-            prev, condition, i = "(", False, end
+            condition, i = False, end
             continue
         if stepped := _step_js_token(text, i, prev, condition, jsx, failed_jsx):
             i, prev, condition = stepped
