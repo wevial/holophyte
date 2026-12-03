@@ -1,9 +1,4 @@
-from holophyte.revert.checks import (
-    MAIN,
-    VERIFY_ADDED,
-    dependent_lines,
-    title_prefix,
-)
+from holophyte.revert.checks import MAIN, dependent_lines, title_prefix
 from holophyte.tickets.ticket_template import (
     MAX_IN_SCOPE,
     PLACEHOLDER_RE,
@@ -27,8 +22,7 @@ def shown_command(command):
 
 
 def dropped_note(item):
-    why = (f"this revert removes {plain(item.path)}"
-           if item.reason == VERIFY_ADDED else
+    why = (f"this revert removes {plain(item.path)}" if item.added else
            f"{MAIN} no longer has {plain(item.path)}")
     return f"- Dropped verify command {shown_command(item.command)}: {why}."
 

@@ -12,8 +12,6 @@ LOCAL_MAIN = "main"
 FILED_NOTE = re.compile(r"^filed (\S+): ")
 OPEN_STATUSES = ("needs_spec", "ready", "in_flight", "blocked_on_deps",
                  "blocked_on_operator")
-VERIFY_MISSING = "missing"
-VERIFY_ADDED = "added"
 
 
 class Refused(Exception):
@@ -25,7 +23,7 @@ class Refused(Exception):
 class DroppedVerify(NamedTuple):
     command: str
     path: str
-    reason: str
+    added: bool
 
 
 class Merge(NamedTuple):
@@ -36,7 +34,7 @@ class Merge(NamedTuple):
     parents: int
     files: tuple
     verify: tuple
-    dropped_verify: tuple = ()
+    dropped_verify: tuple
 
 
 class Dependent(NamedTuple):
@@ -79,7 +77,8 @@ def parent_shas(repo, sha):
     return listed(repo, "rev-list", "--parents", "-n", "1", sha).split()[1:]
 
 
-def diff_files(repo, sha, parents, *extra):
+def changed_files(repo, sha, *extra, parents=None):
+    parents = parent_shas(repo, sha) if parents is None else parents
     if parents:
         names = listed(repo, "diff", "--no-renames", "--name-only", "-z",
                        "--ignore-submodules=none", *extra, parents[0], sha)
@@ -88,10 +87,6 @@ def diff_files(repo, sha, parents, *extra):
                        "--no-commit-id", "--name-only", "-z",
                        "--ignore-submodules=none", sha)
     return tuple(name for name in names.split("\0") if name)
-
-
-def changed_files(repo, sha):
-    return diff_files(repo, sha, parent_shas(repo, sha))
 
 
 def verify_lines(raw):
@@ -103,9 +98,9 @@ def drop_verify(repo, command, added):
     for path in _verify_paths(command):
         normalized = str(Path(path))
         if git(repo, "cat-file", "-e", f"{MAIN}:{normalized}")[0] != 0:
-            return DroppedVerify(command, normalized, VERIFY_MISSING)
+            return DroppedVerify(command, normalized, added=False)
         if normalized in added:
-            return DroppedVerify(command, normalized, VERIFY_ADDED)
+            return DroppedVerify(command, normalized, added=True)
     return None
 
 
@@ -141,9 +136,9 @@ def merged_run(conn, repo, key):
         raise Refused(f"{key}: its merge {sha} is not on {MAIN}; nothing to"
                       " revert")
     parents = parent_shas(repo, sha)
-    files = diff_files(repo, sha, parents)
-    added = set(files if not parents else diff_files(
-        repo, sha, parents, "--diff-filter=A"))
+    files = changed_files(repo, sha, parents=parents)
+    added = set(files if not parents else changed_files(
+        repo, sha, "--diff-filter=A", parents=parents))
     verify, dropped = filter_verify(repo, verify_lines(ticket[2]), added)
     return Merge(key, ticket[1], run_id, sha, len(parents), files, verify,
                  dropped)

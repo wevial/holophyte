@@ -420,10 +420,10 @@ class RevertCliTests(ConfigTestCase):
                 self.assertIn("[revert] refuse_paths must be a list",
                               str(raised.exception.code))
 
-    def filed_revert(self, key="NAT-3"):
+    def filed_revert(self):
         ((text,),) = self.read(
-            "SELECT body FROM tickets WHERE linearIdentifier = ?", key)
-        filed = self.root / f"{key}.md"
+            "SELECT body FROM tickets WHERE linearIdentifier = 'NAT-3'")
+        filed = self.root / "NAT-3.md"
         filed.write_text(text)
         with contextlib.redirect_stdout(io.StringIO()) as checked:
             self.assertEqual(ticket_template.main(
