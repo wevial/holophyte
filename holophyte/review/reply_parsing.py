@@ -536,28 +536,16 @@ def _skipped(text, i, condition, *, backticks=True):
 
 
 def _angle_end(text, i):
-    depth = 0
-    while i < len(text):
+    depth, i = 1, i + 1
+    while i < len(text) and depth:
         if skipped := _JS_SKIPPED.match(text, i) or _BACKTICKED.match(text, i):
             i = skipped.end()
-            continue
-        if text.startswith("=>", i):
+        elif text.startswith("=>", i):
             i += 2
-            continue
-        depth += {"<": 1, ">": -1}.get(text[i], 0)
-        i += 1
-        if depth == 0:
-            return i
-    return None
-
-
-def _each_open(text, i):
-    if text.startswith("<", i):
-        i = _angle_end(text, i)
-        if i is None:
-            return None
-    paren = _OPEN.match(text, i)
-    return paren.end() if paren else None
+        else:
+            depth += {"<": 1, ">": -1}.get(text[i], 0)
+            i += 1
+    return i
 
 
 def _match_declared(text, i, pattern):
@@ -566,8 +554,11 @@ def _match_declared(text, i, pattern):
         return None
     if not match[1]:
         return match.end(), False
-    end = _each_open(text, match.end())
-    return (end, True) if end is not None else None
+    end = match.end()
+    if text.startswith("<", end):
+        end = _angle_end(text, end)
+    paren = _OPEN.match(text, end)
+    return (paren.end(), True) if paren else None
 
 
 def _declared_titles(text, pattern=_DECLARED):
