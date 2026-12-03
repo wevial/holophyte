@@ -155,18 +155,12 @@ export function pollFailure(failure: unknown): PollFailure {
  *  why they could not be had. */
 export type ProjectAnswer<B extends PollBodies> = { name: string; path: string } & (({ ok: true } & PollAnswer<B>) | PollFailure);
 
-/** A failed root poll answer that preserves any validated `/status` identity
- *  or a project path confirmed by `/attention` when `/status` failed. */
-export type FailedDaemonAnswer<B extends PollBodies> =
-  { kind: "failed"; project?: string; attention_project?: string; host?: B["host"] } & PollFailure;
-
 /** What one daemon answered: a project daemon's two bodies at its root,
- *  a host daemon's root `/status` and `/attention` with each project's
- *  own answers, or a failure that preserves valid `/status` identity. */
+ *  or a host daemon's root `/status` and `/attention` with each project's
+ *  own answers. */
 export type DaemonAnswer<B extends PollBodies> =
   | ({ kind: "project" } & PollAnswer<B>)
-  | { kind: "host"; host: B["host"]; attention: B["hostAttention"]; projects: ProjectAnswer<B>[] }
-  | FailedDaemonAnswer<B>;
+  | { kind: "host"; host: B["host"]; attention: B["hostAttention"]; projects: ProjectAnswer<B>[] };
 
 /** Whether a root `/status` body is a host daemon's: a `projects` list
  *  where a project daemon names its one `project`. */
@@ -204,140 +198,25 @@ async function pollProject<B extends PollBodies>(
   }
 }
 
-type Settled = { ok: true; value: unknown } | { ok: false; reason: unknown };
-
-type ParsedStatus<B extends PollBodies> =
-  | { kind: "project"; status: B["status"] }
-  | { kind: "host"; host: B["host"] };
-
-type RootOutcome =
-  | { kind: "failed"; reason: unknown; statusPending: boolean; attention?: Settled }
-  | { kind: "both"; status: unknown; attention: Settled };
-
-function parseStatusBody<B extends PollBodies>(body: unknown, url: string, schemas: PollSchemas<B>): ParsedStatus<B> {
-  if (!isHostBody(body)) return { kind: "project", status: parseAt(schemas.status, body, url) };
-  return { kind: "host", host: parseAt(schemas.host, body, url) };
-}
-
-function parseAttentionProject<B extends PollBodies>(body: unknown, url: string, schemas: PollSchemas<B>): string | null {
-  const parsed = parseAt(schemas.attention, body, url) as { project?: unknown };
-  return typeof parsed.project === "string" && parsed.project.length > 0 ? parsed.project : null;
-}
-
-function failedWithIdentity<B extends PollBodies>(parsed: ParsedStatus<B>, failure: unknown): FailedDaemonAnswer<B> {
-  return parsed.kind === "project"
-    ? { kind: "failed", project: parsed.status.project, ...pollFailure(failure) }
-    : { kind: "failed", host: parsed.host, ...pollFailure(failure) };
-}
-
-function settleRoot(statusPromise: Promise<Settled>, attentionPromise: Promise<Settled>): Promise<RootOutcome> {
-  return new Promise<RootOutcome>((resolve) => {
-    let status: Settled | undefined;
-    let attention: Settled | undefined;
-    let done = false;
-    const finish = (outcome: RootOutcome) => {
-      if (done) return;
-      done = true;
-      resolve(outcome);
-    };
-    void statusPromise.then((result) => {
-      status = result;
-      if (!result.ok) finish({ kind: "failed", reason: result.reason, statusPending: false, attention });
-      else if (attention != null) finish({ kind: "both", status: result.value, attention });
-    });
-    void attentionPromise.then((result) => {
-      attention = result;
-      if (status != null && status.ok) finish({ kind: "both", status: status.value, attention: result });
-      else if (!result.ok) finish({ kind: "failed", reason: result.reason, statusPending: true });
-    });
-  });
-}
-
 /** One round trip to the daemon at `base`: its root `/status` and
  *  `/attention`; when the status is a host's, each registered project's
  *  own two under its prefix, side by side. A project the registry cannot
  *  name (its config does not load) is listed by the root and not asked.
  *  Every request is bounded by `signal` when given, and every body parsed
- *  with `schemas`. When `/attention` fails before `/status` arrives,
- *  `onIdentity` receives the validated failure identity if `/status` settles
- *  within `signal`; when `/status` fails before `/attention` arrives,
- *  `onIdentity` receives any validated `/attention` project path. */
-export async function pollDaemon<B extends PollBodies>(
-  base: string,
-  fetchImpl: Fetch,
-  signal: AbortSignal | undefined,
-  schemas: PollSchemas<B>,
-  onIdentity?: (answer: FailedDaemonAnswer<B>) => void,
-): Promise<DaemonAnswer<B>> {
+ *  with `schemas`. */
+export async function pollDaemon<B extends PollBodies>(base: string, fetchImpl: Fetch, signal: AbortSignal | undefined, schemas: PollSchemas<B>): Promise<DaemonAnswer<B>> {
   const url = `${base}/status`;
   const attentionUrl = `${base}/attention`;
-  const statusPromise: Promise<Settled> = fetchJson<unknown>(fetchImpl, url, undefined, signal).then(
-    (value) => ({ ok: true as const, value }),
-    (reason: unknown) => ({ ok: false as const, reason }),
-  );
-  const attentionPromise: Promise<Settled> = fetchJson<unknown>(fetchImpl, attentionUrl, undefined, signal).then(
-    (value) => ({ ok: true as const, value }),
-    (reason: unknown) => ({ ok: false as const, reason }),
-  );
-  const root = await settleRoot(statusPromise, attentionPromise);
-  if (root.kind === "failed") {
-    if (root.statusPending && onIdentity) {
-      void statusPromise.then((result) => {
-        if (!result.ok) return;
-        try {
-          onIdentity(failedWithIdentity(parseStatusBody(result.value, url, schemas), root.reason));
-        } catch {
-          // Ignore schema-invalid late /status; the attention failure was already reported.
-        }
-      });
-    } else if (!root.statusPending) {
-      if (root.attention?.ok) {
-        try {
-          const attentionProject = parseAttentionProject(root.attention.value, attentionUrl, schemas);
-          if (attentionProject != null) {
-            return { kind: "failed", attention_project: attentionProject, ...pollFailure(root.reason) };
-          }
-        } catch {
-          // Ignore schema-invalid or host /attention; report the status failure.
-        }
-      } else if (root.attention == null && onIdentity) {
-        void attentionPromise.then((result) => {
-          if (!result.ok) return;
-          try {
-            const attentionProject = parseAttentionProject(result.value, attentionUrl, schemas);
-            if (attentionProject != null) {
-              onIdentity({ kind: "failed", attention_project: attentionProject, ...pollFailure(root.reason) });
-            }
-          } catch {
-            // Ignore schema-invalid or host /attention; the status failure was already reported.
-          }
-        });
-      }
-    }
-    throw root.reason;
+  const [body, attentionBody] = await Promise.all([
+    fetchJson<unknown>(fetchImpl, url, undefined, signal),
+    fetchJson<unknown>(fetchImpl, attentionUrl, undefined, signal),
+  ]);
+  if (!isHostBody(body)) {
+    return { kind: "project", status: parseAt(schemas.status, body, url), attention: parseAt(schemas.attention, attentionBody, attentionUrl) };
   }
-  let parsed: ParsedStatus<B>;
-  try {
-    parsed = parseStatusBody(root.status, url, schemas);
-  } catch (statusParseError) {
-    if (!root.attention.ok) throw root.attention.reason;
-    throw statusParseError;
-  }
-  if (!root.attention.ok) return failedWithIdentity(parsed, root.attention.reason);
-  if (parsed.kind === "project") {
-    try {
-      return { kind: "project", status: parsed.status, attention: parseAt(schemas.attention, root.attention.value, attentionUrl) };
-    } catch (failure) {
-      return failedWithIdentity(parsed, failure);
-    }
-  }
-  let attention: B["hostAttention"];
-  try {
-    attention = parseAt(schemas.hostAttention, root.attention.value, attentionUrl);
-  } catch (failure) {
-    return failedWithIdentity(parsed, failure);
-  }
-  const named = parsed.host.projects.filter((project): project is HostProject & { name: string } => project.name != null);
+  const host = parseAt(schemas.host, body, url);
+  const attention = parseAt(schemas.hostAttention, attentionBody, attentionUrl);
+  const named = host.projects.filter((project): project is HostProject & { name: string } => project.name != null);
   const projects = await Promise.all(named.map((project) => pollProject(base, project, fetchImpl, signal, schemas)));
-  return { kind: "host", host: parsed.host, attention, projects };
+  return { kind: "host", host, attention, projects };
 }
