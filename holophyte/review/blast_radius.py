@@ -115,7 +115,6 @@ def _open_from_package(line, source):
 
 
 def _read_blobs(root, sha, paths):
-    paths = list(paths)
     if not paths:
         return {}
     specs = "".join(f"{sha}:{path}\n" for path in paths).encode()
@@ -129,8 +128,7 @@ def _read_blobs(root, sha, paths):
             break
         parts = raw[pos:end].split(b" ")
         pos = end + 1
-        if (len(parts) == 3 and parts[1] in (b"blob", b"tree", b"commit", b"tag")
-                and parts[2].isdigit()):
+        if len(parts) == 3 and parts[2].isdigit():
             size = int(parts[2])
             if parts[1] == b"blob":
                 blobs[path] = raw[pos:pos + size].decode("utf-8", "replace")
@@ -166,8 +164,6 @@ def importers(root, sha, modules):
     parents = {name.rpartition(".")[0] for name in modules if "." in name}
     pending = {}
     for record in run.stdout.split("\n"):
-        if not record:
-            continue
         name, _, rest = record.partition("\0")
         lineno, _, line = rest.partition("\0")
         source = name.partition(":")[2]

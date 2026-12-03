@@ -495,8 +495,7 @@ class ImportingTestsTests(unittest.TestCase):
         self.assertTrue(ok, out)
         self.assertEqual(self.ran(), ["test_a", "test_more", "test_unrelated"])
         blob_reads = [call.args[0] for call in run.call_args_list
-                      if isinstance(call.args[0], list)
-                      and call.args[0][:2] in (["git", "cat-file"], ["git", "show"])]
+                      if call.args[0][:2] in (["git", "cat-file"], ["git", "show"])]
         self.assertEqual(blob_reads, [["git", "cat-file", "--batch"]])
 
 
