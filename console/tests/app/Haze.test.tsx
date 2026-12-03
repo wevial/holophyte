@@ -40,10 +40,7 @@ function grantingGl(canvas: HTMLCanvasElement) {
       if (name === "getExtension") return (extension: string) => (extension === "EXT_color_buffer_float" ? {} : null);
       if (name === "bindFramebuffer") return (_target: unknown, bound: unknown) => { framebuffer = bound; };
       if (name === "viewport") return (_x: number, _y: number, width: number, height: number) => { viewport = [width, height]; };
-      if (name === "drawArrays") return () => {
-        drawCalls += 1;
-        if (framebuffer === null) canvasDraws.push(viewport);
-      };
+      if (name === "drawArrays") return () => { drawCalls += 1; if (framebuffer === null) canvasDraws.push(viewport); };
       return () => ({});
     },
   });
@@ -274,10 +271,7 @@ const lavaAdvanceDraws = (seconds: number) => withLava(false, ({ handle }) => co
 function warmUp(held: ReturnType<typeof heldFrames>) {
   let frames = 0;
   const draws = countDraws(() => {
-    while (frames < 30 && lastReveal === 0) {
-      held.runFrames(40);
-      frames += 1;
-    }
+    while (frames < 30 && lastReveal === 0) { held.runFrames(40); frames += 1; }
   });
   return { frames, draws };
 }
@@ -329,13 +323,10 @@ test("a moving lava runs less than a second of simulation on mount, then finishe
   withLava(true, ({ handle, mountDraws, held }) => {
     expect(lastReveal).toBe(0);
     const { frames, draws } = warmUp(held);
-    const revealedAfterWarmup = lastReveal;
-    const oneSecondDraws = countDraws(() => handle.advance(1));
-
-    expect(mountDraws).toBeLessThan(oneSecondDraws);
-    expect(revealedAfterWarmup).toBeGreaterThan(0);
+    expect(lastReveal).toBeGreaterThan(0);
     expect(frames).toBeGreaterThan(1);
     expect(frames).toBeLessThanOrEqual(30);
+    expect(mountDraws).toBeLessThan(countDraws(() => handle.advance(1)));
     expect(mountDraws + draws).toBeGreaterThanOrEqual(threeSecondDraws);
   });
 });
@@ -373,8 +364,7 @@ test("a moving lava refill on resize resets reveal and spreads warm-up, while ad
     expect(resizeDraws).toBeLessThan(oneSecondDraws);
     expect(lastReveal).toBe(0);
 
-    const flushAndAdvanceDraws = countDraws(() => handle.advance(1));
-    expect(resizeDraws + flushAndAdvanceDraws).toBeGreaterThanOrEqual(threeSecondDraws + oneSecondDraws);
+    expect(resizeDraws + countDraws(() => handle.advance(1))).toBeGreaterThanOrEqual(threeSecondDraws + oneSecondDraws);
     expect(lastReveal).toBe(1);
   });
 });
