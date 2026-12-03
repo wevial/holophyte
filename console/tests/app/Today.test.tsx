@@ -449,8 +449,11 @@ const merges = (count: number) => ledgerOf(...Array.from({ length: count }, (_, 
 const SOLID = ["bg-rule"];
 const FADE = ["bg-linear-to-b", "from-rule", "to-transparent"];
 const railsOf = () => within(log()).getAllByRole("listitem").map((row) => {
-  const rail = row.querySelector("[data-rail]")!.getAttribute("class")!.split(/\s+/);
-  return { fill: rail.filter((name) => /^(bg|from|to)-/.test(name)), fromGlyph: rail.includes("top-4") };
+  const rail = [...row.querySelectorAll("[data-rail]")].at(-1)!.getAttribute("class")!.split(/\s+/);
+  return {
+    fill: rail.filter((name) => /^(bg|from|to)-/.test(name)),
+    fromGlyph: row.querySelector('[data-rail="above"]') == null && row.querySelector("[data-tone]") != null,
+  };
 });
 
 test("with three Today entries the rail starts at the first glyph, is solid beside the first two and fades beside the last", async () => {
