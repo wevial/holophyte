@@ -932,6 +932,133 @@ class RerunTimeoutTests(ActFixture):
                 self.assertTrue(served.is_set())
                 self.assertEqual(err.exception.partial, body)
 
+    def test_rest_timeout_refuses_redirect_to_non_http_protocol(self):
+        release = threading.Event()
+        accepted = threading.Event()
+        ftp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ftp.bind(("127.0.0.1", 0))
+        ftp.listen(1)
+        ftp.settimeout(0.05)
+        ftp_port = ftp.getsockname()[1]
+
+        def trickle_ftp():
+            while not release.is_set():
+                try:
+                    conn, _ = ftp.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    return
+                accepted.set()
+                with conn, contextlib.suppress(OSError):
+                    for byte in b"220 slow ftp greeting\r\n":
+                        conn.sendall(bytes([byte]))
+                        if release.wait(timeout=0.08):
+                            return
+                return
+
+        thread = threading.Thread(target=trickle_ftp, daemon=True)
+        thread.start()
+        self.addCleanup(ftp.close)
+        self.addCleanup(thread.join, 1.0)
+        self.addCleanup(release.set)
+
+        def redirect(handler, _release):
+            handler.send_response(302)
+            handler.send_header(
+                "Location", f"ftp://127.0.0.1:{ftp_port}/greeting")
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+
+        elapsed = self.token_post(redirect, 0.25, r"\(302\):.*not allowed")
+        self.assertFalse(accepted.is_set())
+        self.assertLess(elapsed, 0.8)
+
+    def test_rest_timeout_follows_http_redirect_within_shared_budget(self):
+        received = []
+
+        def destination(handler, release):
+            received.append((handler.command, handler.path,
+                             handler.headers.get("Authorization")))
+            if handler.path == "/slow":
+                release.wait(timeout=5)
+                return
+            body = b'{"ok": true}'
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+
+        dest, dest_served = self.loopback_server(destination)
+        dest_port = dest.server_address[1]
+
+        def redirect(handler, release):
+            target = "/slow" if handler.path.endswith("/slow") else "/fast"
+            if target == "/slow":
+                release.wait(timeout=0.1)
+            handler.send_response(302)
+            handler.send_header(
+                "Location", f"http://127.0.0.1:{dest_port}{target}")
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+
+        hop1, hop1_served = self.loopback_server(redirect)
+        with patch.object(github.shutil, "which", return_value=None), \
+                patch.object(github, "API",
+                             f"http://127.0.0.1:{hop1.server_address[1]}"), \
+                patch.dict(os.environ, self.token_env()):
+            answer = github.rest(SimpleNamespace(), self.PULL, "POST",
+                                 RERUN_PATH, timeout=5.0)
+            started = time.monotonic()
+            with self.assertRaisesRegex(InfraFailure, r"timed out in 0\.25s"):
+                github.rest(SimpleNamespace(), self.PULL, "POST",
+                            f"{RERUN_PATH}/slow", timeout=0.25)
+            elapsed = time.monotonic() - started
+        self.assertTrue(hop1_served.is_set())
+        self.assertTrue(dest_served.is_set())
+        self.assertEqual(answer, {"ok": True})
+        self.assertEqual(received, [("GET", "/fast", None),
+                                    ("GET", "/slow", None)])
+        self.assertLess(elapsed, 0.8)
+
+    def test_rest_timeout_bounds_blocking_tls_context_initialization(self):
+        fifo = self.root / "keylog.fifo"
+        os.mkfifo(fifo)
+        release = threading.Event()
+
+        def unblock_fifo():
+            release.wait(timeout=1.0)
+            with contextlib.suppress(OSError):
+                os.close(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK))
+
+        unblock = threading.Thread(target=unblock_fifo, daemon=True)
+        unblock.start()
+        self.addCleanup(unblock.join, 2.0)
+        self.addCleanup(release.set)
+
+        def ok(handler, _release):
+            handler.send_response(200)
+            handler.send_header("Content-Length", "2")
+            handler.end_headers()
+            handler.wfile.write(b"{}")
+
+        tls_context, cert = self.loopback_tls()
+        server, served = self.loopback_server(ok, tls_context=tls_context)
+        started = time.monotonic()
+        with patch.object(github.shutil, "which", return_value=None), \
+                patch.object(
+                    github, "API",
+                    f"https://127.0.0.1:{server.server_address[1]}"), \
+                patch.dict(os.environ, self.token_env(
+                    SSL_CERT_FILE=str(cert), SSLKEYLOGFILE=str(fifo))), \
+                self.assertRaisesRegex(InfraFailure, r"timed out in 0\.25s"):
+            github.rest(SimpleNamespace(), self.PULL, "POST", RERUN_PATH,
+                        timeout=0.25)
+        elapsed = time.monotonic() - started
+        self.assertFalse(served.is_set())
+        self.assertLess(elapsed, 0.8)
+
 
 class PolicyTests(ActFixture):
     def test_an_action_outside_the_policy_is_refused_before_github(self):

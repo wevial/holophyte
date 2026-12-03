@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -704,6 +705,17 @@ class _TokenStaysHome(urllib.request.HTTPRedirectHandler):
         return new
 
 
+class _BoundedRedirectHandler(_TokenStaysHome):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme.lower() not in (
+                "http", "https"):
+            raise urllib.error.HTTPError(
+                newurl, code,
+                f"{msg} - Redirection to url '{newurl}' is not allowed",
+                headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _remaining(end):
     left = end - time.monotonic()
     if left <= 0:
@@ -767,19 +779,18 @@ class _DeadlineSocket:
         return getattr(self._sock, name)
 
 
-def _resolve(host, port, end):
+def _call_deadline(fn, end):
     wait = _remaining(end)
     result = []
     error = []
 
-    def lookup():
+    def run():
         try:
-            result.append(
-                socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
+            result.append(fn())
         except BaseException as exc:
             error.append(exc)
 
-    thread = threading.Thread(target=lookup, daemon=True)
+    thread = threading.Thread(target=run, daemon=True)
     thread.start()
     thread.join(wait)
     if thread.is_alive():
@@ -789,9 +800,18 @@ def _resolve(host, port, end):
     return result[0]
 
 
+def _https_context(end):
+    def build():
+        context = urllib.request.HTTPSHandler()._context
+        return (ssl._create_default_https_context()
+                if context is None else context)
+    return _call_deadline(build, end)
+
+
 def _connect_deadline(address, end, source_address=None):
     host, port = address
-    infos = _resolve(host, port, end)
+    infos = _call_deadline(
+        lambda: socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM), end)
     if not infos:
         raise OSError("getaddrinfo returns an empty list")
     last_err = None
@@ -830,9 +850,11 @@ class _DeadlineHTTPConnection(http.client.HTTPConnection):
 
 
 class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self, *args, end, **kwargs):
+    def __init__(self, *args, end, context=None, **kwargs):
         self._end = end
-        super().__init__(*args, **kwargs)
+        if context is None:
+            context = _https_context(end)
+        super().__init__(*args, context=context, **kwargs)
         self._create_connection = _deadline_connector(end)
 
     def connect(self):
@@ -858,13 +880,32 @@ class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
 
 class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
     def __init__(self, end):
-        super().__init__()
+        urllib.request.AbstractHTTPHandler.__init__(
+            self, http.client.HTTPSConnection.debuglevel)
         self._end = end
+        self._context = None
 
     def https_open(self, req):
+        if self._context is None:
+            self._context = _https_context(self._end)
         return self.do_open(
             lambda host, **kw: _DeadlineHTTPSConnection(
                 host, end=self._end, **kw), req, context=self._context)
+
+
+def _bounded_opener(end):
+    proxies = {scheme: url
+               for scheme, url in urllib.request.getproxies().items()
+               if scheme.lower() in ("http", "https")}
+    opener = urllib.request.OpenerDirector()
+    for handler in (urllib.request.ProxyHandler(proxies),
+                    urllib.request.UnknownHandler(),
+                    _DeadlineHTTPHandler(end), _DeadlineHTTPSHandler(end),
+                    urllib.request.HTTPDefaultErrorHandler(),
+                    _BoundedRedirectHandler(),
+                    urllib.request.HTTPErrorProcessor()):
+        opener.add_handler(handler)
+    return opener
 
 
 def _timeout_detail(err, limit):
@@ -905,15 +946,14 @@ def _api_read_bounded(request, method, path, timeout):
                            f" timed out in {timeout:g}s")
     end = time.monotonic() + timeout
     try:
-        opener = urllib.request.build_opener(
-            _DeadlineHTTPHandler(end), _DeadlineHTTPSHandler(end),
-            _TokenStaysHome)
+        opener = _bounded_opener(end)
         with opener.open(request, timeout=timeout) as response:
             return response.read()
     except urllib.error.HTTPError as e:
         try:
-            detail = " ".join(
+            detail = (" ".join(
                 e.read().decode("utf-8", "replace").split())[-500:]
+                      or e.reason)
         except (OSError, http.client.HTTPException) as err:
             detail = _timeout_detail(err, timeout)
         finally:
