@@ -1190,12 +1190,11 @@ class TurnTests(TranscriptCase):
         path = self.turns()
         self.start("[extra]\napi_key = 'initial-secret'\n")
         config = self.db.parent / 'config.toml'
-        cases = (
+        for name, break_config in (
             ('malformed', lambda: config.write_bytes(b"[extra]\napi_key = 'x'\n[[")),
             ('latin-1', lambda: config.write_bytes("# caf\xe9\n".encode('latin-1'))),
             ('unreadable', lambda: (config.unlink(), config.mkdir())),
-        )
-        for name, break_config in cases:
+        ):
             with self.subTest(config=name):
                 break_config()
                 code, _, body = self.request('GET', path)
