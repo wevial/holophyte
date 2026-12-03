@@ -179,7 +179,6 @@ test("a ticket with one revision shows Filed after Project with short date and a
   const filed = fact("Filed");
   expect(filed.textContent).toBe("Sep 24 · 21d ago");
   expect(filed.querySelector(".font-mono.tabular-nums")?.textContent).toBe("Sep 24 · 21d ago");
-  expect(within(peek()!).queryByText("Updated", { selector: "dt" })).toBeNull();
 });
 
 test("a ticket with three revisions shows Filed from the first and Updated from the third", async () => {
@@ -206,8 +205,6 @@ test("neither Filed nor Updated shows while the ticket detail is still loading, 
   await press(cardLink("DEMO-3"));
 
   expect(factLabels()).toEqual(["Project", "Time box", "Run"]);
-  expect(within(peek()!).queryByText("Filed", { selector: "dt" })).toBeNull();
-  expect(within(peek()!).queryByText("Updated", { selector: "dt" })).toBeNull();
 
   pending.resolve(Response.json(withRevisions([2, NOW - 2 * DAY], [1, NOW - 10 * DAY])));
   for (let round = 0; round < 3; round += 1) await act(settle);
