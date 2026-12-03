@@ -2054,7 +2054,7 @@ test("in a project-scoped Overview with the same project served while /status re
   expect(within(mergedRegion()).queryByRole("link", { name: /more$/ })).toBeNull();
 });
 
-test("when a daemon or host-project route is reused for another project while /status returns 503, neither ranged 7d nor its Today fallback surfaces the other project's merge", async () => {
+test("when a daemon or host-project route is reused for another project while identity endpoints return 503, neither succeeding shipped reads nor cached fallback surfaces the other project's merge", async () => {
   const holoRow = merged(941, "HOLO-941", on(13, 14, 5));
   const crotonToday = merged(912, "CROTON-912", on(14, 14, 0));
   let project = "/srv/dev/holophyte";
@@ -2087,6 +2087,24 @@ test("when a daemon or host-project route is reused for another project while /s
   shipped = [crotonToday];
   failStatus = true;
   failAttention = true;
+  failRanged = false;
+  await act(async () => {
+    await queries.refetchQueries();
+    await settle();
+  });
+  for (let round = 0; round < 4; round += 1) await act(settle);
+  expect(mergedEntries()).toEqual([["HOLO-941", "Tue 14:05"]]);
+  expect(screen.queryByText("CROTON-912")).toBeNull();
+  expect(within(mergedRegion()).getByText("Could not load full merge history.")).toBeTruthy();
+  expect(screen.getByRole("img", { name: "0 merged today" })).toBeTruthy();
+
+  await pickMergedRange("Today");
+  expect(mergedEntries()).toEqual([]);
+  expect(screen.queryByText("CROTON-912")).toBeNull();
+  expect(within(mergedRegion()).queryByText("Nothing merged yet today.")).toBeNull();
+  expect(within(mergedRegion()).getByRole("alert").textContent).toBe("Could not load merge history.");
+
+  await pickMergedRange("7d");
   failRanged = true;
   await act(async () => {
     await queries.refetchQueries();
@@ -2146,6 +2164,22 @@ test("when a daemon or host-project route is reused for another project while /s
   failRootStatus = true;
   failProjectStatus = true;
   failProjectAttention = true;
+  failHostRanged = false;
+  await act(async () => {
+    await hostQueries.refetchQueries();
+    await settle();
+  });
+  for (let round = 0; round < 4; round += 1) await act(settle);
+  expect(mergedEntries()).toEqual([["HOLO-942", "Tue 14:05"]]);
+  expect(screen.queryByText("CROTON-943")).toBeNull();
+  expect(within(mergedRegion()).getByText("Could not load full merge history.")).toBeTruthy();
+
+  await pickMergedRange("Today");
+  expect(mergedEntries()).toEqual([]);
+  expect(screen.queryByText("CROTON-943")).toBeNull();
+  expect(within(mergedRegion()).getByRole("alert").textContent).toBe("Could not load merge history.");
+
+  await pickMergedRange("7d");
   failHostRanged = true;
   await act(async () => {
     await hostQueries.refetchQueries();
@@ -2165,4 +2199,50 @@ test("when a daemon or host-project route is reused for another project while /s
   for (let round = 0; round < 4; round += 1) await act(settle);
   expect(mergedEntries()).toEqual([]);
   expect(screen.queryByText("CROTON-943")).toBeNull();
+});
+
+test("on a fresh All projects load where status, attention and Today's shipped read return 503, the Merged range control stays available to open 2d and 7d", async () => {
+  const todayMerge = merged(951, "HOLO-951", on(14, 11, 15));
+  const yesterdayMerge = merged(950, "HOLO-950", on(13, 14, 5));
+  const fiveDaysAgo = merged(949, "HOLO-949", on(9, 9, 30));
+  const freshDown = (wider: () => Response): Fetch => async (url) => {
+    if (url === `${DEMO}/peers`) return Response.json({ self: "writer-host:7710", peers: [] });
+    if (url === `${DEMO}/status`) return new Response("unavailable", { status: 503 });
+    if (url === `${DEMO}/attention`) return new Response("unavailable", { status: 503 });
+    if (url === `${DEMO}/shipped?limit=50`) return new Response("unavailable", { status: 503 });
+    if (url.startsWith(`${DEMO}/shipped?limit=200`)) return wider();
+    return new Response("not found", { status: 404 });
+  };
+
+  await mountWeek(
+    "#/",
+    freshDown(() => Response.json({ rows: [todayMerge, yesterdayMerge, fiveDaysAgo], next_before: null, limit: 200 })),
+  );
+  expect(within(mergedRange()).getAllByRole("button").map((button) => [button.textContent, button.getAttribute("aria-pressed")])).toEqual([
+    ["Today", "true"],
+    ["2d", "false"],
+    ["7d", "false"],
+  ]);
+  expect(mergedRegion().querySelector("[data-count]")).toBeNull();
+  expect(mergedRegion().querySelector("p")).toBeNull();
+
+  await pickMergedRange("2d");
+  expect(within(mergedRange()).getByRole("button", { name: "2d" }).getAttribute("aria-pressed")).toBe("true");
+  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("2");
+  expect(mergedEntries()).toEqual([["HOLO-951", "11:15"], ["HOLO-950", "Tue 14:05"]]);
+  expect(within(mergedRegion()).queryByRole("alert")).toBeNull();
+
+  await pickMergedRange("7d");
+  expect(within(mergedRange()).getByRole("button", { name: "7d" }).getAttribute("aria-pressed")).toBe("true");
+  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("3");
+  expect(mergedEntries()).toEqual([["HOLO-951", "11:15"], ["HOLO-950", "Tue 14:05"], ["HOLO-949", "Fri 09:30"]]);
+  expect(within(mergedRegion()).queryByRole("alert")).toBeNull();
+  cleanup();
+
+  await mountWeek("#/", freshDown(() => new Response("unavailable", { status: 503 })));
+  expect(within(mergedRange()).getByRole("button", { name: "Today" }).getAttribute("aria-pressed")).toBe("true");
+  await pickMergedRange("7d");
+  expect(mergedRegion().querySelector("[data-count]")).toBeNull();
+  expect(within(mergedRegion()).queryByText("Nothing merged in the last 7 days.")).toBeNull();
+  expect(within(mergedRegion()).getByRole("alert").textContent).toBe("Could not load merge history.");
 });

@@ -570,33 +570,26 @@ function confirmProjectIdentity(
   return check;
 }
 
-interface TodayShippedPage {
-  rows: ShippedWireRow[];
-  next_before: number | null;
-  limit: number;
-  confirmedRows: ShippedWireRow[];
-}
-
 async function todayShipped(
   fetch: Fetch,
   host: HostRecord<PollBodies>,
   path: string,
   verifyProject?: string,
-): Promise<TodayShippedPage> {
+): Promise<z.infer<typeof shippedSchema>> {
   const page = await fetchRoute(fetch, `${host.base}${path}`, shippedSchema);
-  if (verifyProject == null) return { ...page, confirmedRows: page.rows };
+  if (verifyProject == null) return page;
   const identity = await confirmProjectIdentity(fetch, host, verifyProject);
-  if (identity === "mismatch") return { ...page, rows: [], confirmedRows: [] };
-  return { ...page, confirmedRows: identity === "match" ? page.rows : [] };
+  if (identity === "mismatch") return { ...page, rows: [] };
+  if (identity === "unknown") throw new Error(`${host.base} project identity could not be confirmed`);
+  return page;
 }
 
 /** Each host's `/shipped` page: `rows` from answering queries only, `known`
- *  including last good pages retained across a refresh failure,
- *  `confirmedKnown` retaining only rows whose project identity was confirmed
- *  (all known rows when unscoped), `failedBases` naming asked hosts whose
- *  latest read failed, whether any host has answered, whether every asked
- *  host completed its first read, whether host roots and unnamed registry
- *  entries in scope are complete, and whether Today's read is complete. */
+ *  including last good pages retained across a refresh failure, `failedBases`
+ *  naming asked hosts whose latest read failed, whether any host has answered,
+ *  whether every asked host completed its first read, whether host roots and
+ *  unnamed registry entries in scope are complete, and whether Today's read is
+ *  complete. Scoped reads require live project identity confirmation. */
 export function useTodayShipped(
   hosts: HostRecord<PollBodies>[],
   fetch: Fetch,
@@ -605,7 +598,6 @@ export function useTodayShipped(
 ): {
   rows: ShippedRow[];
   known: ShippedRow[];
-  confirmedKnown: ShippedRow[];
   failedBases: Set<string>;
   answered: boolean;
   settled: boolean;
@@ -635,10 +627,6 @@ export function useTodayShipped(
     const data = results[index]?.data;
     return data ? tagRows(host, data.rows) : [];
   });
-  const confirmedKnown = asked.flatMap((host, index) => {
-    const data = results[index]?.data;
-    return data ? tagRows(host, data.confirmedRows) : [];
-  });
   const failedBases = new Set(
     asked
       .filter((_, index) => results[index]?.status === "error")
@@ -649,7 +637,6 @@ export function useTodayShipped(
   return {
     rows,
     known,
-    confirmedKnown,
     failedBases,
     answered: results.some((result) => result.data !== undefined),
     settled: hosts.length > 0 && results.every((result) => result.isFetched),
@@ -670,7 +657,6 @@ interface ShippedRange {
   rows: ShippedWireRow[];
   complete: boolean;
   completeRows: ShippedWireRow[] | null;
-  confirmedRows: ShippedWireRow[];
 }
 
 function mergeWireRows(fresh: ShippedWireRow[], prior: ShippedWireRow[] | undefined): ShippedWireRow[] {
@@ -684,10 +670,9 @@ function mergeWireRows(fresh: ShippedWireRow[], prior: ShippedWireRow[] | undefi
  *  reaches past `since` or the ledger ends. Keeps received and prior rows
  *  marked incomplete on a continuation failure or 404 while keeping only
  *  complete snapshots in `completeRows`; throws on a first-page error so
- *  cached pages stay intact. When `verifyProject` is set, rejects rows if
- *  live identity confirms another project while preserving complete shipped
- *  results when identity endpoints are unavailable, marking only confirmed
- *  reads in `confirmedRows`. */
+ *  cached pages stay intact. When `verifyProject` is set, requires live
+ *  identity confirmation before publishing rows, dropping confirmed mismatches
+ *  and throwing when identity endpoints cannot confirm the project. */
 async function shippedSince(
   fetch: Fetch,
   host: HostRecord<PollBodies>,
@@ -697,7 +682,7 @@ async function shippedSince(
 ): Promise<ShippedRange> {
   const rows: ShippedWireRow[] = [];
   let before: number | undefined;
-  let result: Omit<ShippedRange, "confirmedRows">;
+  let result: ShippedRange;
   for (;;) {
     let page: z.infer<typeof shippedSchema> | null;
     try {
@@ -729,27 +714,26 @@ async function shippedSince(
   }
   if (verifyProject != null) {
     const identity = await confirmProjectIdentity(fetch, host, verifyProject);
-    if (identity === "mismatch") return { rows: [], complete: true, completeRows: [], confirmedRows: [] };
-    return { ...result, confirmedRows: identity === "match" ? result.rows : [] };
+    if (identity === "mismatch") return { rows: [], complete: true, completeRows: [] };
+    if (identity === "unknown") throw new Error(`${host.base} project identity could not be confirmed`);
   }
-  return { ...result, confirmedRows: result.rows };
+  return result;
 }
 
 /** Every host's merges at or after `since`, newest first; idle when `since`
  *  is null. `completeRows` holds each host's last complete snapshot alone;
- *  `confirmedRows` holds only rows whose project identity was confirmed
- *  (all rows when unscoped); `incompleteBases` names asked hosts whose latest
- *  ranged read is missing, failed or incomplete; `settled` is whether every
- *  asked host completed its first attempt, and `complete` is whether every
- *  host answered completely (or is a confirmed projectless host daemon) with
- *  no unqueried unnamed project in scope across `fleet`. */
+ *  `incompleteBases` names asked hosts whose latest ranged read is missing,
+ *  failed or incomplete; `settled` is whether every asked host completed its
+ *  first attempt, and `complete` is whether every host answered completely (or
+ *  is a confirmed projectless host daemon) with no unqueried unnamed project
+ *  in scope across `fleet`. */
 export function useMergedSince(
   hosts: HostRecord<PollBodies>[],
   since: number | null,
   fetch: Fetch,
   project?: string,
   fleet: HostRecord<PollBodies>[] = hosts,
-): { rows: ShippedRow[]; completeRows: ShippedRow[]; confirmedRows: ShippedRow[]; incompleteBases: Set<string>; settled: boolean; complete: boolean } {
+): { rows: ShippedRow[]; completeRows: ShippedRow[]; incompleteBases: Set<string>; settled: boolean; complete: boolean } {
   const asked = since == null
     ? []
     : hosts.filter((host) => !isHostRoot(host) && (project == null || (host.project != null && projectName(host.project) === project)));
@@ -765,17 +749,13 @@ export function useMergedSince(
       };
     }),
   });
-  if (since == null) return { rows: [], completeRows: [], confirmedRows: [], incompleteBases: new Set(), settled: false, complete: false };
+  if (since == null) return { rows: [], completeRows: [], incompleteBases: new Set(), settled: false, complete: false };
   const rows = asked.flatMap((host, index) => {
     const data = results[index]?.data;
     return data ? tagRows(host, data.rows) : [];
   });
   const completeRows = asked.flatMap((host, index) => {
     const data = results[index]?.data?.completeRows;
-    return data ? tagRows(host, data) : [];
-  });
-  const confirmedRows = asked.flatMap((host, index) => {
-    const data = results[index]?.data?.confirmedRows;
     return data ? tagRows(host, data) : [];
   });
   const incompleteBases = new Set(
@@ -795,7 +775,6 @@ export function useMergedSince(
   return {
     rows: inRange(rows),
     completeRows: inRange(completeRows),
-    confirmedRows: inRange(confirmedRows),
     incompleteBases,
     settled: hosts.length > 0 && results.every((result) => result.isFetched),
     complete: hosts.length > 0 && rootsComplete && incompleteBases.size === 0,

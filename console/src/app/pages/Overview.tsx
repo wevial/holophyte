@@ -128,15 +128,13 @@ export function Overview() {
   const anyProjectless = view.hosts.some(isConfirmedProjectless);
   const anyIdentified = view.hosts.some((host) => host.project != null);
   const mergedLoaded = loaded || today.answered || anyProjectless || anyIdentified;
-  const fallbackRows = view.project == null
-    ? [...today.known, ...week.rows]
-    : [...today.confirmedKnown, ...week.confirmedRows];
+  const fallbackRows = [...today.known, ...week.rows];
   const merged = since == null
     ? combineMerges(view.mergedToday, fallbackRows, localMidnight(view.now), today.failedBases, view.project)
     : combineMerges(ranged.rows, fallbackRows, since, ranged.incompleteBases, view.project);
   const mergedSettled = since == null
     ? merged.length > 0 || (mergedLoaded && today.settled)
-    : mergedLoaded && ranged.settled;
+    : ranged.settled;
   const mergedIncomplete = since == null
     ? !today.complete && (today.settled || today.failedBases.size > 0 || !today.rootsComplete)
     : !ranged.complete;
@@ -213,7 +211,7 @@ export function Overview() {
               empty={picked.empty}
               fallback={mergedUnavailable ? <p role="alert" className="px-2.5 py-2.5 font-sans text-[13px] text-ink-2">Could not load merge history.</p> : undefined}
               footer={mergedPartial ? <p className="px-2.5 pt-2.5 font-mono text-[12px] text-ink-3">Could not load full merge history.</p> : undefined}
-              aside={mergedLoaded ? (
+              aside={(
                 <span className="inline-flex items-center gap-3 py-1">
                   {mergedReady && more > 0 && (
                     <Link to="/runs" search={(previous: ScopeSearch) => ({ ...keepScope(previous), state: "merged", range })} className="inline-flex items-center gap-1.5 font-sans text-[13px] text-ink-2 hover:text-ink">
@@ -222,7 +220,7 @@ export function Overview() {
                   )}
                   <Segmented label="Merged range" options={MERGED_RANGES} value={range} onPick={setRange} />
                 </span>
-              ) : undefined}
+              )}
             >
               <MergedRows rows={merged.slice(0, SHOWN_MERGES)} colours={colours} now={view.now} />
             </Section>
