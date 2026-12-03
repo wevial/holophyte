@@ -1,8 +1,8 @@
 """What a revert may undo: the merged run, its files, its dependents."""
 import json
+import posixpath
 import re
 import subprocess
-from pathlib import Path
 from typing import NamedTuple
 
 from holophyte.tickets.ticket_template import _verify_paths
@@ -12,6 +12,7 @@ LOCAL_MAIN = "main"
 FILED_NOTE = re.compile(r"^filed (\S+): ")
 OPEN_STATUSES = ("needs_spec", "ready", "in_flight", "blocked_on_deps",
                  "blocked_on_operator")
+WORD_END = " \t\n;&|<>()"
 
 
 class Refused(Exception):
@@ -89,24 +90,147 @@ def changed_files(repo, sha, *extra, parents=None):
     return tuple(name for name in names.split("\0") if name)
 
 
-def drop_verify(repo, command, added):
-    for path in _verify_paths(command):
-        normalized = str(Path(path))
-        if git(repo, "cat-file", "-e", f"{MAIN}:{normalized}")[0] != 0:
+def shell_word(line, at):
+    word, quote = "", ""
+    while at < len(line) and (quote or line[at] not in WORD_END):
+        char = line[at]
+        if char == quote or (not quote and char in "'\""):
+            quote = "" if quote else char
+        elif char == "\\" and quote != "'" and at + 1 < len(line):
+            at += 1
+            word += line[at]
+        else:
+            word += char
+        at += 1
+    return word, at
+
+
+def read_heredoc(line, at):
+    strip = line.startswith("<<-", at)
+    at += 3 if strip else 2
+    while at < len(line) and line[at] in " \t":
+        at += 1
+    word, at = shell_word(line, at)
+    return ([(strip, word)] if word else []), at
+
+
+def skip_quoted(line, at, quote):
+    while at < len(line):
+        char = line[at]
+        if char == quote:
+            return at + 1, "", False
+        if char == "\\" and quote == '"':
+            at += 1
+            if at == len(line):
+                return at, quote, True
+        at += 1
+    return at, quote, False
+
+
+def scan_shell_line(line, quote):
+    ends, at = [], 0
+    while at < len(line):
+        if quote:
+            at, quote, continued = skip_quoted(line, at, quote)
+            if continued:
+                return ends, quote, True
+            continue
+        char = line[at]
+        if char in "'\"":
+            quote = char
+        elif char == "\\":
+            at += 1
+            if at == len(line):
+                return ends, quote, True
+        elif char == "#" and (at == 0 or line[at - 1] in WORD_END):
+            break
+        elif line.startswith("<<<", at):
+            at += 2
+        elif line.startswith("<<", at):
+            found, at = read_heredoc(line, at)
+            ends.extend(found)
+            continue
+        at += 1
+    return ends, quote, False
+
+
+def shell_complete(text):
+    return subprocess.run(
+        ["bash", "-n"], input=text, text=True, capture_output=True
+    ).returncode == 0
+
+
+def format_command(lines):
+    joined = "\n".join(lines)
+    return joined if len(lines) > 1 else joined.strip()
+
+
+def match_heredoc_end(ends, line):
+    strip, word = ends[0]
+    if (line.lstrip("\t") if strip else line) == word:
+        ends.pop(0)
+
+
+def shell_commands(script):
+    commands, pending, parts, part = [], [], [], ""
+    ends, quote, continued = [], "", False
+    for text in (script or "").splitlines():
+        if ends and not continued:
+            match_heredoc_end(ends, text)
+            part += text
+        elif not pending and (not text.strip()
+                              or text.lstrip().startswith("#")):
+            continue
+        else:
+            found, quote, continued = scan_shell_line(text, quote)
+            ends.extend(found)
+            part += text[:-1] if continued else text
+        pending.append(text)
+        if not (ends or quote or continued):
+            parts.append(part)
+            part = ""
+            if shell_complete("\n".join(pending)):
+                commands.append((format_command(pending), tuple(parts)))
+                pending, parts = [], []
+        elif not continued:
+            part += "\n"
+    if pending:
+        commands.append((format_command(pending),
+                         tuple(parts + ([part] if part else []))))
+    return commands
+
+
+def path_entries(repo, normalized):
+    code, out = git(repo, "--literal-pathspecs", "ls-tree", "-r", "-z",
+                    "--name-only", MAIN, "--", normalized)
+    return [name for name in out.split("\0") if name] if code == 0 else []
+
+
+def drop_verify(repo, command, parts, added):
+    paths = dict.fromkeys(
+        path for part in parts for path in _verify_paths(part))
+    for path in paths:
+        normalized = posixpath.normpath(path)
+        if normalized == ".":
+            if git(repo, "cat-file", "-e", f"{MAIN}:")[0] != 0:
+                return DroppedVerify(command, normalized, added=False)
+            continue
+        entries = path_entries(repo, normalized)
+        if not entries:
             return DroppedVerify(command, normalized, added=False)
-        if normalized in added:
+        if all(entry in added for entry in entries):
             return DroppedVerify(command, normalized, added=True)
     return None
 
 
 def filter_verify(repo, raw, added):
     kept, dropped = [], []
-    for command in (line.strip() for item in json.loads(raw or "[]")
-                    for line in item.splitlines() if line.strip()):
-        if found := drop_verify(repo, command, added):
-            dropped.append(found)
-        else:
-            kept.append(command)
+    for item in json.loads(raw or "[]"):
+        for command, parts in shell_commands(item):
+            if found := drop_verify(repo, command, parts, added):
+                dropped.append(found)
+            else:
+                kept.append(command)
     return tuple(kept), tuple(dropped)
 
 

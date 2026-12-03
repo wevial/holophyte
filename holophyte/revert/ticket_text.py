@@ -13,8 +13,13 @@ def shown(path):
 
 
 def dropped_note(item):
-    text = plain(item.command).replace("`", "&#96;")
-    cmd = f'"{text}"' if any(_prose_paths(f"`{text}`")) else f"`{text}`"
+    raw = " ".join(line.strip() for line in item.command.splitlines()
+                   if line.strip())
+    if ("`" in raw or PLACEHOLDER_RE.search(raw)
+            or any(_prose_paths(f"`{raw}`"))):
+        cmd = f'"{plain(raw).replace("`", "&#96;")}"'
+    else:
+        cmd = f"`{raw}`"
     why = (f"this revert removes {plain(item.path)}" if item.added else
            f"{MAIN} no longer has {plain(item.path)}")
     return f"- Dropped verify command {cmd}: {why}."
