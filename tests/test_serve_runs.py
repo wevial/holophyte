@@ -1161,3 +1161,53 @@ class TurnTests(TranscriptCase):
         code, _, body = self.request('GET', f"{path}/{turn['id']}/transcript")
         self.assertEqual(code, 200)
         self.assertIn('Exit code: 0', body['entries'][3]['text'])
+
+    def test_turns_redact_secret_with_quote_and_backslash_before_encoding(self):
+        self.seed()
+        secret = r'turn-secret-"a\b"-0123456789'
+        with store.open(str(self.db)) as conn:
+            store.record_agent_session(
+                conn, self.run, f'sess-{secret}', 'implement', 'primary')
+            store.record_event(
+                conn, self.run, 'agent_turn', 'implement ended',
+                level='detail',
+                payload=json.dumps(dict(
+                    role='implement', route='primary',
+                    label=f'claude {secret}', seconds=10)))
+        self.start(f"[extra]\napi_key = '{secret}'\n")
+        code, _, body = self.request('GET', f'/runs/{self.run}/turns')
+        self.assertEqual(code, 200)
+        (turn,) = body['turns']
+        self.assertEqual(turn['label'], 'claude [redacted]')
+        self.assertEqual(turn['session_id'], 'sess-[redacted]')
+        for value in turn.values():
+            if isinstance(value, str):
+                self.assertNotIn(secret, value)
+        self.assertNotIn(secret, self.raw_body)
+        self.assertNotIn(json.dumps(secret)[1:-1], self.raw_body)
+
+    def test_turns_withhold_answer_when_config_cannot_be_read(self):
+        self.seed()
+        with store.open(str(self.db)) as conn:
+            store.record_event(
+                conn, self.run, 'agent_turn', 'implement ended',
+                level='detail',
+                payload=json.dumps(dict(
+                    role='implement', route='primary',
+                    label='claude secret-turn-label', seconds=10)))
+        self.start("[extra]\napi_key = 'initial-secret'\n")
+        config = self.db.parent / 'config.toml'
+        cases = (
+            ('malformed', lambda: config.write_bytes(b"[extra]\napi_key = 'x'\n[[")),
+            ('latin-1', lambda: config.write_bytes("# caf\xe9\n".encode('latin-1'))),
+            ('unreadable', lambda: (config.unlink(), config.mkdir())),
+        )
+        for name, break_config in cases:
+            with self.subTest(config=name):
+                break_config()
+                code, _, body = self.request('GET', f'/runs/{self.run}/turns')
+                self.assertEqual(code, 503)
+                self.assertIn('secrets cannot be redacted', body['error'])
+                self.assertEqual(body['run'], self.run)
+                self.assertNotIn('turns', body)
+                self.assertNotIn('secret-turn-label', self.raw_body)

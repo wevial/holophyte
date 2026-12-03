@@ -647,16 +647,20 @@ RUN_TRANSCRIPT_PATH = re.compile(r"^/runs/([^/]+/turns/[^/]+)/transcript$")
 
 def run_turns(project, text):
     from holophyte.agents.transcripts import turns
-    from holophyte.redact import known_secrets, outbound
+    from holophyte.stages.standard import scrubbed
     failed, run = locate_run(project, text)
     if failed is not None:
         return failed
     conn = store.read.open_readonly(project.store_path)
     try:
-        body = json.dumps({"turns": turns(turn_events(conn, run.id))})
-        return 200, json.loads(outbound(body, known_secrets(project.config())))
+        body = {"turns": turns(turn_events(conn, run.id))}
     finally:
         conn.close()
+    secrets = current_secrets(project)
+    if secrets is None:
+        return 503, {"error": "the project config cannot be read, so its"
+                              " secrets cannot be redacted", "run": run.id}
+    return 200, scrubbed(body, secrets)
 
 
 def run_transcript(project, segment):
