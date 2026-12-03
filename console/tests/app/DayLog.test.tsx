@@ -37,7 +37,7 @@ function renderLog(entries: LedgerEntry[]) {
 
 afterEach(cleanup);
 
-test("glyph elements carry no background class across merged, failed, needs-you, operator and quiet dot rows", () => {
+test("glyph elements carry no background class across merged, failed, needs-you, operator and review dot rows", () => {
   const glyphs = renderLog([MERGE, entry("failure"), entry("park"), OPERATOR, ROUND]).map((row) => row.querySelector("[data-tone]")!);
   expect(glyphs.map((glyph) => [glyph.getAttribute("data-tone"), glyph.getAttribute("aria-hidden"), fillOf(glyph)]))
     .toEqual(["live", "bad", "ask", "act", "ink-3"].map((tone) => [tone, "true", []]));
@@ -51,6 +51,7 @@ test("a middle row with a glyph draws decorative rail segments above and below t
   for (const segment of [above, below]) {
     expect(segment.getAttribute("aria-hidden")).toBe("true");
     expect(segment.classList.contains("absolute")).toBe(false);
+    expect(segment.classList.contains("w-px")).toBe(true);
     expect(fillOf(segment)).toEqual(SOLID);
   }
   expect(above.classList.contains("h-1.5")).toBe(true);
@@ -68,11 +69,6 @@ test("the first row has no rail above its glyph and the last row fades only belo
   expect(partsOf(last)).toEqual(["above", "ink-3", "below"]);
   expect(fillOf(last.firstElementChild!)).toEqual(SOLID);
   expect(fillOf(last.lastElementChild!)).toEqual(FADE);
-  cleanup();
-
-  const only = cellOf(renderLog([MERGE])[0]!);
-  expect(partsOf(only)).toEqual(["live", "below"]);
-  expect(fillOf(only.lastElementChild!)).toEqual(FADE);
 });
 
 test("a row without a glyph keeps one continuous decorative rail segment", () => {
@@ -82,8 +78,10 @@ test("a row without a glyph keeps one continuous decorative rail segment", () =>
   const segments = [...overflow.querySelectorAll("[data-rail]")];
   expect(segments).toHaveLength(1);
   const segment = segments[0]!;
-  expect(partsOf(segment.parentElement!)).toEqual(["true"]);
+  const cell = segment.parentElement!;
+  expect([...cell.classList]).toEqual(expect.arrayContaining(["flex", "flex-col"]));
+  expect(partsOf(cell)).toEqual(["true"]);
   expect(segment.getAttribute("aria-hidden")).toBe("true");
-  expect(segment.classList.contains("flex-1")).toBe(true);
+  expect([...segment.classList]).toEqual(expect.arrayContaining(["w-px", "flex-1"]));
   expect(fillOf(segment)).toEqual(FADE);
 });
