@@ -1,3 +1,4 @@
+import contextlib
 import http.client
 import io
 import json
@@ -599,10 +600,9 @@ def artifact_zip(target, pull, artifact_id):
 
 def _call(target, host, method, path, payload, accept=JSON, timeout=None):
     if shutil.which(GH) is not None:
-        return _call_with_gh(target, host, method, path, payload, accept,
-                             timeout=timeout)
+        return _call_with_gh(target, host, method, path, payload, accept, timeout)
     return _call_with_api(host, method, path, payload, _route_token(), accept,
-                          timeout=timeout)
+                          timeout)
 
 
 def _route_token():
@@ -614,8 +614,7 @@ def _route_token():
 
 
 def _call_with_gh(target, host, method, path, payload, accept, timeout=None):
-    stdout = _gh_output(target, host, method, path, payload, accept,
-                        timeout=timeout)
+    stdout = _gh_output(target, host, method, path, payload, accept, timeout=timeout)
     try:
         return json.loads(stdout) if stdout.strip() else {}
     except ValueError:
@@ -682,8 +681,7 @@ def _never_connected(stderr):
 
 
 def _call_with_api(host, method, path, payload, token, accept, timeout=None):
-    text = _api_output(host, method, path, payload, token, accept,
-                       timeout=timeout)
+    text = _api_output(host, method, path, payload, token, accept, timeout)
     try:
         return json.loads(text) if text.strip() else {}
     except ValueError:
@@ -707,8 +705,7 @@ class _TokenStaysHome(urllib.request.HTTPRedirectHandler):
 
 class _BoundedRedirectHandler(_TokenStaysHome):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if urllib.parse.urlsplit(newurl).scheme.lower() not in (
-                "http", "https"):
+        if urllib.parse.urlsplit(newurl).scheme.lower() not in ("http", "https"):
             raise urllib.error.HTTPError(
                 newurl, code,
                 f"{msg} - Redirection to url '{newurl}' is not allowed",
@@ -725,9 +722,7 @@ def _remaining(end):
 
 class _DeadlineStream(io.RawIOBase):
     def __init__(self, sock, raw, end):
-        self._sock = sock
-        self._raw = raw
-        self._end = end
+        self._sock, self._raw, self._end = sock, raw, end
 
     def readable(self):
         return True
@@ -749,8 +744,7 @@ class _DeadlineStream(io.RawIOBase):
 
 class _DeadlineSocket:
     def __init__(self, sock, end):
-        self._sock = sock
-        self._end = end
+        self._sock, self._end = sock, end
 
     def sendall(self, data):
         with memoryview(data) as view, view.cast("B") as raw:
@@ -779,21 +773,49 @@ class _DeadlineSocket:
         return getattr(self._sock, name)
 
 
-def _call_deadline(fn, end):
-    wait = _remaining(end)
-    result = []
-    error = []
+def _quiet(fn, *args):
+    with contextlib.suppress(OSError):
+        fn(*args)
+
+
+def _call_deadline(fn, end, *, on_timeout=lambda: None,
+                   on_discard=lambda: None):
+    lock = threading.Lock()
+    done = timed_out = False
+    result, error = [], []
 
     def run():
+        nonlocal done
         try:
-            result.append(fn())
+            value = fn()
         except BaseException as exc:
-            error.append(exc)
+            with lock:
+                on_discard()
+                error.append(exc)
+                done = True
+        else:
+            with lock:
+                if timed_out:
+                    on_discard()
+                else:
+                    result.append(value)
+                done = True
 
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    thread.join(wait)
-    if thread.is_alive():
+    try:
+        wait = _remaining(end)
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+    except BaseException:
+        on_discard()
+        raise
+    try:
+        thread.join(wait)
+    finally:
+        with lock:
+            if not done:
+                timed_out = True
+                on_timeout()
+    if timed_out:
         raise TimeoutError("timed out")
     if error:
         raise error[0]
@@ -801,14 +823,12 @@ def _call_deadline(fn, end):
 
 
 def _https_context(end):
-    def build():
-        context = urllib.request.HTTPSHandler()._context
-        return (ssl._create_default_https_context()
-                if context is None else context)
-    return _call_deadline(build, end)
+    return _call_deadline(
+        lambda: urllib.request.HTTPSHandler()._context
+        or ssl._create_default_https_context(), end)
 
 
-def _connect_deadline(address, end, source_address=None):
+def _connect_deadline(address, _timeout=None, source_address=None, *, end):
     host, port = address
     infos = _call_deadline(
         lambda: socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM), end)
@@ -825,46 +845,45 @@ def _connect_deadline(address, end, source_address=None):
                 sock.bind(source_address)
             sock.connect(sa)
             return _DeadlineSocket(sock, end)
-        except OSError as exc:
+        except BaseException as exc:
+            if sock is not None:
+                sock.close()
+            if not isinstance(exc, OSError):
+                raise
             last_err = exc
-            if sock is not None:
-                sock.close()
-        except BaseException:
-            if sock is not None:
-                sock.close()
-            raise
     raise last_err
-
-
-def _deadline_connector(end):
-    def create(address, _timeout=None, source_address=None):
-        return _connect_deadline(address, end, source_address)
-    return create
 
 
 class _DeadlineHTTPConnection(http.client.HTTPConnection):
     def __init__(self, *args, end, **kwargs):
         self._end = end
         super().__init__(*args, **kwargs)
-        self._create_connection = _deadline_connector(end)
+        self._create_connection = (
+            lambda *a, **kw: _connect_deadline(*a, end=end, **kw))
 
 
 class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
     def __init__(self, *args, end, context=None, **kwargs):
         self._end = end
-        if context is None:
-            context = _https_context(end)
-        super().__init__(*args, context=context, **kwargs)
-        self._create_connection = _deadline_connector(end)
+        super().__init__(*args, context=context or _https_context(end),
+                         **kwargs)
+        self._create_connection = (
+            lambda *a, **kw: _connect_deadline(*a, end=end, **kw))
 
     def connect(self):
         http.client.HTTPConnection.connect(self)
         raw = self.sock._sock
         raw.settimeout(_remaining(self._end))
-        self.sock = _DeadlineSocket(
-            self._context.wrap_socket(
-                raw, server_hostname=self._tunnel_host or self.host),
-            self._end)
+        wrapped = self._context.wrap_socket(
+            raw, server_hostname=self._tunnel_host or self.host,
+            do_handshake_on_connect=False)
+        self.sock = None
+        _call_deadline(
+            wrapped.do_handshake, self._end,
+            on_timeout=lambda: _quiet(socket.socket.shutdown, wrapped,
+                                      socket.SHUT_RDWR),
+            on_discard=lambda: _quiet(wrapped.close))
+        self.sock = _DeadlineSocket(wrapped, self._end)
 
 
 class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
@@ -873,51 +892,43 @@ class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
         self._end = end
 
     def http_open(self, req):
-        return self.do_open(
-            lambda host, **kw: _DeadlineHTTPConnection(
-                host, end=self._end, **kw), req)
+        return self.do_open(_DeadlineHTTPConnection, req, end=self._end)
 
 
 class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
     def __init__(self, end):
         urllib.request.AbstractHTTPHandler.__init__(
             self, http.client.HTTPSConnection.debuglevel)
-        self._end = end
-        self._context = None
+        self._end, self._context = end, None
 
     def https_open(self, req):
-        if self._context is None:
-            self._context = _https_context(self._end)
-        return self.do_open(
-            lambda host, **kw: _DeadlineHTTPSConnection(
-                host, end=self._end, **kw), req, context=self._context)
+        self._context = self._context or _https_context(self._end)
+        return self.do_open(_DeadlineHTTPSConnection, req, end=self._end,
+                            context=self._context)
 
 
 def _bounded_opener(end):
-    proxies = {scheme: url
-               for scheme, url in urllib.request.getproxies().items()
-               if scheme.lower() in ("http", "https")}
+    proxies = {k: v for k, v in urllib.request.getproxies().items()
+               if k.lower() in ("http", "https")}
     opener = urllib.request.OpenerDirector()
-    for handler in (urllib.request.ProxyHandler(proxies),
-                    urllib.request.UnknownHandler(),
-                    _DeadlineHTTPHandler(end), _DeadlineHTTPSHandler(end),
-                    urllib.request.HTTPDefaultErrorHandler(),
-                    _BoundedRedirectHandler(),
-                    urllib.request.HTTPErrorProcessor()):
+    for handler in (
+            urllib.request.ProxyHandler(proxies),
+            urllib.request.UnknownHandler(),
+            _DeadlineHTTPHandler(end), _DeadlineHTTPSHandler(end),
+            urllib.request.HTTPDefaultErrorHandler(),
+            _BoundedRedirectHandler(), urllib.request.HTTPErrorProcessor()):
         opener.add_handler(handler)
     return opener
 
 
 def _timeout_detail(err, limit):
-    if isinstance(err, TimeoutError) or (
-            isinstance(err, urllib.error.URLError)
-            and isinstance(err.reason, TimeoutError)):
+    reason = err.reason if isinstance(err, urllib.error.URLError) else err
+    if isinstance(reason, TimeoutError):
         return f"timed out in {limit:g}s"
     return str(err)
 
 
-def _api_output(host, method, path, payload, token, accept=JSON,
-                timeout=None):
+def _api_output(host, method, path, payload, token, accept=JSON, timeout=None):
     return _api_bytes(host, method, path, payload, token, accept,
                       timeout=timeout).decode("utf-8", "replace")
 
@@ -941,13 +952,11 @@ def _api_read_default(request, method, path):
 
 
 def _api_read_bounded(request, method, path, timeout):
-    if timeout <= 0:
-        raise InfraFailure(f"GitHub did not answer {method} {path}:"
-                           f" timed out in {timeout:g}s")
-    end = time.monotonic() + timeout
     try:
-        opener = _bounded_opener(end)
-        with opener.open(request, timeout=timeout) as response:
+        if timeout <= 0:
+            raise TimeoutError("timed out")
+        with _bounded_opener(time.monotonic() + timeout).open(
+                request, timeout=timeout) as response:
             return response.read()
     except urllib.error.HTTPError as e:
         try:

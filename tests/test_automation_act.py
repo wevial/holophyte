@@ -10,6 +10,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
 import signal
 import socket
@@ -678,6 +679,13 @@ class RerunTimeoutTests(ActFixture):
                 "NO_PROXY": "127.0.0.1,localhost",
                 **extra}
 
+    @staticmethod
+    def ok_json(handler, _release):
+        handler.send_response(200)
+        handler.send_header("Content-Length", "2")
+        handler.end_headers()
+        handler.wfile.write(b"{}")
+
     def token_post(self, serve, timeout, pattern):
         server, served = self.loopback_server(serve)
         started = time.monotonic()
@@ -888,20 +896,26 @@ class RerunTimeoutTests(ActFixture):
 
     def test_token_opener_oserror_raises_infra_failure(self):
         missing = str(self.root / "missing-dir" / "keylog")
+        tls_context, cert = self.loopback_tls()
+        server, served = self.loopback_server(self.ok_json,
+                                              tls_context=tls_context)
+        url = f"https://127.0.0.1:{server.server_address[1]}"
+        pattern = (rf"GitHub did not answer POST {re.escape(RERUN_PATH)}:"
+                   rf".*{re.escape(missing)}")
         for timeout in (None, 0.5):
             with self.subTest(timeout=timeout), \
                     patch.object(github.shutil, "which", return_value=None), \
+                    patch.object(github, "API", url), \
                     patch.dict(os.environ, self.token_env(
-                        SSLKEYLOGFILE=missing)), \
-                    self.assertRaisesRegex(
-                        InfraFailure,
-                        rf"GitHub did not answer POST {RERUN_PATH}:"):
+                        SSL_CERT_FILE=str(cert), SSLKEYLOGFILE=missing)), \
+                    self.assertRaisesRegex(InfraFailure, pattern):
                 if timeout is None:
                     github.rest(SimpleNamespace(), self.PULL, "POST",
                                 RERUN_PATH)
                 else:
                     github.rest(SimpleNamespace(), self.PULL, "POST",
                                 RERUN_PATH, timeout=timeout)
+        self.assertFalse(served.is_set())
 
     def test_omitted_timeout_propagates_incomplete_read(self):
         def truncated(status, body):
@@ -1036,14 +1050,9 @@ class RerunTimeoutTests(ActFixture):
         self.addCleanup(unblock.join, 2.0)
         self.addCleanup(release.set)
 
-        def ok(handler, _release):
-            handler.send_response(200)
-            handler.send_header("Content-Length", "2")
-            handler.end_headers()
-            handler.wfile.write(b"{}")
-
         tls_context, cert = self.loopback_tls()
-        server, served = self.loopback_server(ok, tls_context=tls_context)
+        server, served = self.loopback_server(self.ok_json,
+                                              tls_context=tls_context)
         started = time.monotonic()
         with patch.object(github.shutil, "which", return_value=None), \
                 patch.object(
@@ -1057,6 +1066,63 @@ class RerunTimeoutTests(ActFixture):
         elapsed = time.monotonic() - started
         self.assertFalse(served.is_set())
         self.assertLess(elapsed, 0.8)
+
+    def test_rest_timeout_bounds_blocking_tls_handshake_keylog(self):
+        fifo = self.root / "handshake-keylog.fifo"
+        os.mkfifo(fifo)
+        rfd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, rfd)
+        wfd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, wfd)
+        while True:
+            try:
+                os.write(wfd, b"x" * 4096)
+            except BlockingIOError:
+                break
+        release = threading.Event()
+        drained = threading.Event()
+
+        def drain_fifo():
+            release.wait(timeout=1.0)
+            drained.set()
+            while True:
+                try:
+                    if not os.read(rfd, 65536):
+                        break
+                except OSError:
+                    break
+
+        drain = threading.Thread(target=drain_fifo, daemon=True)
+        drain.start()
+        self.addCleanup(drain.join, 2.0)
+
+        tls_context, cert = self.loopback_tls()
+        server, served = self.loopback_server(self.ok_json,
+                                              tls_context=tls_context)
+        self.addCleanup(release.set)
+        accepted = threading.Event()
+        orig_get_request = server.get_request
+
+        def get_request():
+            accepted.set()
+            return orig_get_request()
+
+        server.get_request = get_request
+        started = time.monotonic()
+        with patch.object(github.shutil, "which", return_value=None), \
+                patch.object(
+                    github, "API",
+                    f"https://127.0.0.1:{server.server_address[1]}"), \
+                patch.dict(os.environ, self.token_env(
+                    SSL_CERT_FILE=str(cert), SSLKEYLOGFILE=str(fifo))), \
+                self.assertRaisesRegex(InfraFailure, r"timed out in 0\.25s"):
+            github.rest(SimpleNamespace(), self.PULL, "POST", RERUN_PATH,
+                        timeout=0.25)
+        elapsed = time.monotonic() - started
+        self.assertTrue(accepted.is_set())
+        self.assertFalse(drained.is_set())
+        self.assertFalse(served.is_set())
+        self.assertLess(elapsed, 0.7)
 
 
 class PolicyTests(ActFixture):
