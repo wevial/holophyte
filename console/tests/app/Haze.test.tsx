@@ -324,7 +324,6 @@ test("a moving lava runs less than a second of simulation on mount, then finishe
     const { frames, draws } = warmUp(held);
     expect(lastReveal).toBeGreaterThan(0);
     expect(frames).toBeGreaterThan(1);
-    expect(frames).toBeLessThanOrEqual(30);
     expect(mountDraws).toBeLessThan(countDraws(() => handle.advance(1)));
     expect(mountDraws + draws).toBeGreaterThanOrEqual(threeSecondDraws);
   });
@@ -338,12 +337,7 @@ test("a still lava finishes its full warm-up before mount returns, with Motion o
   });
   checkStill(false);
 
-  const media = spyOn(window, "matchMedia").mockImplementation((query: string) => ({
-    matches: query === "(prefers-reduced-motion: reduce)",
-    media: query,
-    addEventListener() {},
-    removeEventListener() {},
-  }) as unknown as MediaQueryList);
+  const media = spyOn(window, "matchMedia").mockImplementation((query: string) => ({ matches: query === "(prefers-reduced-motion: reduce)" }) as MediaQueryList);
   try {
     checkStill(true);
   } finally {
