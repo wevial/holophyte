@@ -1592,16 +1592,17 @@ test("in a project-scoped Overview, an immediate attention 503 followed 25 ms la
   cleanup();
 
   const crotonEntry = { ...hostFixture.projects[0]!, name: "croton", path: "/srv/dev/croton", host: "writer-1", runs: [] };
-  let hostStatusDone!: () => void;
-  const hostStatusSettled = new Promise<void>((resolve) => {
-    hostStatusDone = resolve;
+  let hostStatusAnswered = false;
+  let releaseHostStatus!: () => void;
+  const hostStatusGate = new Promise<void>((resolve) => {
+    releaseHostStatus = resolve;
   });
   const delayedHostStatus: Fetch = async (url) => {
     if (url === `${DEMO}/peers`) return Response.json({ self: "writer-host:7710", peers: [] });
     if (url === `${DEMO}/attention`) return new Response("unavailable", { status: 503 });
     if (url === `${DEMO}/status`) {
-      await new Promise((resolve) => setTimeout(resolve, 25));
-      hostStatusDone();
+      await hostStatusGate;
+      hostStatusAnswered = true;
       return Response.json({ ...hostFixture, now: WEDNESDAY, projects: [crotonEntry] });
     }
     if (url.startsWith(`${DEMO}/projects/croton/shipped?`)) {
@@ -1610,13 +1611,22 @@ test("in a project-scoped Overview, an immediate attention 503 followed 25 ms la
     return new Response("not found", { status: 404 });
   };
 
-  await mountWeek("#/?project=croton", delayedHostStatus);
-  await act(() => hostStatusSettled);
-  for (let round = 0; round < 6; round += 1) await act(settle);
+  try {
+    await mountWeek("#/?project=croton", delayedHostStatus);
+    expect(hostStatusAnswered).toBe(false);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      releaseHostStatus();
+    });
+    for (let round = 0; round < 6; round += 1) await act(settle);
+    expect(hostStatusAnswered).toBe(true);
 
-  expect(within(mergedRange()).getByRole("button", { name: "Today" }).getAttribute("aria-pressed")).toBe("true");
-  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("1");
-  expect(mergedEntries()).toEqual([["CROTON-702", "12:30"]]);
+    expect(within(mergedRange()).getByRole("button", { name: "Today" }).getAttribute("aria-pressed")).toBe("true");
+    expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("1");
+    expect(mergedEntries()).toEqual([["CROTON-702", "12:30"]]);
+  } finally {
+    releaseHostStatus();
+  }
 });
 
 test("when a daemon or host-project route switches to another project with valid status and attention 503, a shipped refresh does not show the new project's merges in the old scope", async () => {
@@ -1822,7 +1832,7 @@ test("while a host's updated status is held after a ranged shipped refresh retur
     expect(mergedEntries()).toEqual([["HOLO-911", "Tue 14:05"]]);
 
     project = "/srv/dev/croton";
-    shipped = [merged(912, "CROTON-912", on(13, 15, 0))];
+    shipped = [merged(913, "CROTON-913", on(14, 14, 0)), merged(912, "CROTON-912", on(13, 15, 0))];
     holdStatus = true;
     const shippedReturned = new Promise<void>((resolve) => {
       onSwitchedShipped = resolve;
@@ -1836,11 +1846,13 @@ test("while a host's updated status is held after a ranged shipped refresh retur
     expect(pendingStatus.length).toBeGreaterThan(0);
     expect(mergedEntries()).toEqual([["HOLO-911", "Tue 14:05"]]);
     expect(screen.queryByText("CROTON-912")).toBeNull();
+    expect(screen.queryByText("CROTON-913")).toBeNull();
 
     holdStatus = false;
     for (const resolve of pendingStatus.splice(0)) resolve();
     for (let round = 0; round < 6; round += 1) await act(settle);
     expect(screen.queryByText("CROTON-912")).toBeNull();
+    expect(screen.queryByText("CROTON-913")).toBeNull();
     expect(mergedEntries()).toEqual([]);
   } finally {
     holdStatus = false;
@@ -1912,4 +1924,245 @@ test("while a host's updated status is held after a ranged shipped refresh retur
     holdHostStatus = false;
     for (const resolve of pendingHostStatus.splice(0)) resolve();
   }
+});
+
+test("in a project-scoped Overview with the same project served while /status returns 503, complete 2d and 7d reads keep earlier-week merges, complete empty 7d clears cached rows and N more, and This week keeps updating", async () => {
+  const todayMerge = merged(931, "HOLO-931", on(14, 11, 15));
+  const yesterdayMerge = merged(930, "HOLO-930", on(13, 14, 5));
+  const fiveDaysAgo = merged(929, "HOLO-929", on(9, 9, 30));
+  const extraWeekMerge = merged(932, "HOLO-932", on(14, 13, 0));
+  const fiveMerges = [
+    extraWeekMerge,
+    todayMerge,
+    yesterdayMerge,
+    merged(928, "HOLO-928", on(12, 10, 0)),
+    fiveDaysAgo,
+  ];
+  let failStatus = false;
+  let failAttention = false;
+  let shipped = [todayMerge, yesterdayMerge, fiveDaysAgo];
+  const projectDaemon: Fetch = async (url) => {
+    if (url === `${DEMO}/peers`) return Response.json({ self: "writer-host:7710", peers: [] });
+    if (url === `${DEMO}/status`) {
+      if (failStatus) return new Response("unavailable", { status: 503 });
+      return Response.json({ ...working, project: "/srv/dev/holophyte", runs: [], queued: [] });
+    }
+    if (url === `${DEMO}/attention`) {
+      if (failAttention) return new Response("unavailable", { status: 503 });
+      return Response.json({ level: "none", now: WEDNESDAY, project: "/srv/dev/holophyte", items: [] });
+    }
+    if (url.startsWith(`${DEMO}/shipped?`)) {
+      return Response.json({ rows: shipped, next_before: null, limit: url.includes("limit=50") ? 50 : 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  for (const attentionDown of [false, true]) {
+    failStatus = false;
+    failAttention = false;
+    shipped = [todayMerge, yesterdayMerge, fiveDaysAgo];
+    const queries = await mountWeek("#/?project=holophyte", projectDaemon);
+    expect(weekTotal()).toBe("2 merged");
+
+    failStatus = true;
+    failAttention = attentionDown;
+    await act(async () => {
+      await queries.refetchQueries({ queryKey: ["fleet", DEMO], exact: true });
+      await settle();
+    });
+    for (let round = 0; round < 4; round += 1) await act(settle);
+
+    await pickMergedRange("2d");
+    expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("2");
+    expect(mergedEntries()).toEqual([["HOLO-931", "11:15"], ["HOLO-930", "Tue 14:05"]]);
+    expect(within(mergedRegion()).queryByText("Could not load full merge history.")).toBeNull();
+
+    await pickMergedRange("7d");
+    expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("3");
+    expect(mergedEntries()).toEqual([["HOLO-931", "11:15"], ["HOLO-930", "Tue 14:05"], ["HOLO-929", "Fri 09:30"]]);
+    expect(within(mergedRegion()).queryByText("Could not load full merge history.")).toBeNull();
+    expect(within(mergedRegion()).queryByRole("alert")).toBeNull();
+
+    shipped = fiveMerges;
+    await act(async () => {
+      await queries.refetchQueries();
+      await settle();
+    });
+    for (let round = 0; round < 4; round += 1) await act(settle);
+    expect(weekTotal()).toBe("4 merged");
+    expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("5");
+    expect(within(mergedRegion()).getByRole("link", { name: "2 more" })).toBeTruthy();
+
+    shipped = [];
+    await act(async () => {
+      await queries.refetchQueries();
+      await settle();
+    });
+    for (let round = 0; round < 4; round += 1) await act(settle);
+    expect(weekTotal()).toBe("0 merged");
+    expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("0");
+    expect(mergedEntries()).toEqual([]);
+    expect(within(mergedRegion()).getByText("Nothing merged in the last 7 days.")).toBeTruthy();
+    expect(within(mergedRegion()).queryByRole("link", { name: /more$/ })).toBeNull();
+    expect(within(mergedRegion()).queryByText("Could not load full merge history.")).toBeNull();
+    expect(within(mergedRegion()).queryByRole("alert")).toBeNull();
+    cleanup();
+  }
+
+  let failHostStatus = false;
+  let hostShipped = [todayMerge, yesterdayMerge, fiveDaysAgo];
+  const hostEntry = { ...hostFixture.projects[0]!, name: "app", path: "/srv/dev/holophyte", host: "writer-1", runs: [] };
+  const hostDaemon: Fetch = async (url) => {
+    if (url === `${DEMO}/peers`) return Response.json({ self: "writer-host:7710", peers: [] });
+    if (url === `${DEMO}/status`) {
+      if (failHostStatus) return new Response("unavailable", { status: 503 });
+      return Response.json({ ...hostFixture, now: WEDNESDAY, projects: [hostEntry] });
+    }
+    if (url === `${DEMO}/attention`) return Response.json({ level: "none", now: WEDNESDAY, items: [] });
+    if (url === `${DEMO}/projects/app/status`) {
+      if (failHostStatus) return new Response("unavailable", { status: 503 });
+      return Response.json({ ...working, project: "/srv/dev/holophyte", host: "writer-1", runs: [], queued: [] });
+    }
+    if (url === `${DEMO}/projects/app/attention`) {
+      if (failHostStatus) return new Response("unavailable", { status: 503 });
+      return Response.json({ level: "none", now: WEDNESDAY, project: "/srv/dev/holophyte", items: [] });
+    }
+    if (url.startsWith(`${DEMO}/projects/app/shipped?`)) {
+      return Response.json({ rows: hostShipped, next_before: null, limit: url.includes("limit=50") ? 50 : 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const hostQueries = await mountWeek("#/?project=holophyte", hostDaemon);
+  failHostStatus = true;
+  await act(async () => {
+    await hostQueries.refetchQueries({ queryKey: ["fleet", DEMO], exact: true });
+    await settle();
+  });
+  await pickMergedRange("7d");
+  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("3");
+  expect(mergedEntries()).toEqual([["HOLO-931", "11:15"], ["HOLO-930", "Tue 14:05"], ["HOLO-929", "Fri 09:30"]]);
+
+  hostShipped = [];
+  await act(async () => {
+    await hostQueries.refetchQueries();
+    await settle();
+  });
+  for (let round = 0; round < 4; round += 1) await act(settle);
+  expect(mergedRegion().querySelector("[data-count]")!.textContent).toBe("0");
+  expect(within(mergedRegion()).getByText("Nothing merged in the last 7 days.")).toBeTruthy();
+  expect(within(mergedRegion()).queryByRole("link", { name: /more$/ })).toBeNull();
+});
+
+test("when a daemon or host-project route is reused for another project while /status returns 503, neither ranged 7d nor its Today fallback surfaces the other project's merge", async () => {
+  const holoRow = merged(941, "HOLO-941", on(13, 14, 5));
+  const crotonToday = merged(912, "CROTON-912", on(14, 14, 0));
+  let project = "/srv/dev/holophyte";
+  let failStatus = false;
+  let failAttention = false;
+  let failRanged = false;
+  let shipped = [holoRow];
+  const projectDaemon: Fetch = async (url) => {
+    if (url === `${DEMO}/peers`) return Response.json({ self: "writer-host:7710", peers: [] });
+    if (url === `${DEMO}/status`) {
+      if (failStatus) return new Response("unavailable", { status: 503 });
+      return Response.json({ ...working, project, runs: [], queued: [] });
+    }
+    if (url === `${DEMO}/attention`) {
+      if (failAttention) return new Response("unavailable", { status: 503 });
+      return Response.json({ level: "none", now: WEDNESDAY, project, items: [] });
+    }
+    if (url.startsWith(`${DEMO}/shipped?`)) {
+      if (failRanged && url.includes("limit=200")) return new Response("unavailable", { status: 503 });
+      return Response.json({ rows: shipped, next_before: null, limit: url.includes("limit=50") ? 50 : 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const queries = await mountWeek("#/?project=holophyte", projectDaemon);
+  await pickMergedRange("7d");
+  expect(mergedEntries()).toEqual([["HOLO-941", "Tue 14:05"]]);
+
+  project = "/srv/dev/croton";
+  shipped = [crotonToday];
+  failStatus = true;
+  failAttention = true;
+  failRanged = true;
+  await act(async () => {
+    await queries.refetchQueries();
+    await settle();
+  });
+  for (let round = 0; round < 4; round += 1) await act(settle);
+  expect(mergedEntries()).toEqual([["HOLO-941", "Tue 14:05"]]);
+  expect(screen.queryByText("CROTON-912")).toBeNull();
+  expect(within(mergedRegion()).getByText("Could not load full merge history.")).toBeTruthy();
+
+  failAttention = false;
+  failRanged = false;
+  await act(async () => {
+    await queries.refetchQueries();
+    await settle();
+  });
+  for (let round = 0; round < 4; round += 1) await act(settle);
+  expect(mergedEntries()).toEqual([]);
+  expect(screen.queryByText("CROTON-912")).toBeNull();
+  cleanup();
+
+  let routePath = "/srv/dev/holophyte";
+  let routeShipped = [merged(942, "HOLO-942", on(13, 14, 5))];
+  let failRootStatus = false;
+  let failProjectStatus = false;
+  let failProjectAttention = false;
+  let failHostRanged = false;
+  const hostDaemon: Fetch = async (url) => {
+    if (url === `${DEMO}/peers`) return Response.json({ self: "writer-host:7710", peers: [] });
+    if (url === `${DEMO}/status`) {
+      if (failRootStatus) return new Response("unavailable", { status: 503 });
+      const entry = { ...hostFixture.projects[0]!, name: "app", path: routePath, host: "writer-1", runs: [] };
+      return Response.json({ ...hostFixture, now: WEDNESDAY, projects: [entry] });
+    }
+    if (url === `${DEMO}/attention`) return Response.json({ level: "none", now: WEDNESDAY, items: [] });
+    if (url === `${DEMO}/projects/app/status`) {
+      if (failProjectStatus) return new Response("unavailable", { status: 503 });
+      return Response.json({ ...working, project: routePath, host: "writer-1", runs: [], queued: [] });
+    }
+    if (url === `${DEMO}/projects/app/attention`) {
+      if (failProjectAttention) return new Response("unavailable", { status: 503 });
+      return Response.json({ level: "none", now: WEDNESDAY, project: routePath, items: [] });
+    }
+    if (url.startsWith(`${DEMO}/projects/app/shipped?`)) {
+      if (failHostRanged && url.includes("limit=200")) return new Response("unavailable", { status: 503 });
+      return Response.json({ rows: routeShipped, next_before: null, limit: url.includes("limit=50") ? 50 : 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const hostQueries = await mountWeek("#/?project=holophyte", hostDaemon);
+  await pickMergedRange("7d");
+  expect(mergedEntries()).toEqual([["HOLO-942", "Tue 14:05"]]);
+
+  routePath = "/srv/dev/croton";
+  routeShipped = [merged(943, "CROTON-943", on(14, 14, 0))];
+  failRootStatus = true;
+  failProjectStatus = true;
+  failProjectAttention = true;
+  failHostRanged = true;
+  await act(async () => {
+    await hostQueries.refetchQueries();
+    await settle();
+  });
+  for (let round = 0; round < 4; round += 1) await act(settle);
+  expect(mergedEntries()).toEqual([["HOLO-942", "Tue 14:05"]]);
+  expect(screen.queryByText("CROTON-943")).toBeNull();
+  expect(within(mergedRegion()).getByText("Could not load full merge history.")).toBeTruthy();
+
+  failProjectStatus = false;
+  failHostRanged = false;
+  await act(async () => {
+    await hostQueries.refetchQueries();
+    await settle();
+  });
+  for (let round = 0; round < 4; round += 1) await act(settle);
+  expect(mergedEntries()).toEqual([]);
+  expect(screen.queryByText("CROTON-943")).toBeNull();
 });

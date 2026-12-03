@@ -40,6 +40,7 @@ function combineMerges(
   known: ShippedRow[],
   since: number,
   fallbackBases: ReadonlySet<string>,
+  project?: string,
 ): ShippedRow[] {
   if (fallbackBases.size === 0) return primary;
   const keyOf = (row: ShippedRow) => `${row.daemon ?? ""}:${row.id}`;
@@ -48,6 +49,7 @@ function combineMerges(
   for (const row of mergedRows(known)) {
     if (row.ended_ms < since) continue;
     if (row.daemon == null || !fallbackBases.has(row.daemon)) continue;
+    if (project != null && row.project !== project) continue;
     const key = keyOf(row);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -126,9 +128,12 @@ export function Overview() {
   const anyProjectless = view.hosts.some(isConfirmedProjectless);
   const anyIdentified = view.hosts.some((host) => host.project != null);
   const mergedLoaded = loaded || today.answered || anyProjectless || anyIdentified;
+  const fallbackRows = view.project == null
+    ? [...today.known, ...week.rows]
+    : [...today.confirmedKnown, ...week.confirmedRows];
   const merged = since == null
-    ? combineMerges(view.mergedToday, [...today.known, ...week.rows], localMidnight(view.now), today.failedBases)
-    : combineMerges(ranged.rows, [...today.known, ...week.rows], since, ranged.incompleteBases);
+    ? combineMerges(view.mergedToday, fallbackRows, localMidnight(view.now), today.failedBases, view.project)
+    : combineMerges(ranged.rows, fallbackRows, since, ranged.incompleteBases, view.project);
   const mergedSettled = since == null
     ? merged.length > 0 || (mergedLoaded && today.settled)
     : mergedLoaded && ranged.settled;

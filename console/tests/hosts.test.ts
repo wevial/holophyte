@@ -197,5 +197,37 @@ test("when a daemon or host-project route switches projects on a failed poll wit
     seen_ms: null,
   });
   expect(hostSwitchedToProject[0]!.host_status).toBeUndefined();
+
+  const unseenAttentionOnly = mergeHosts<TestBodies>(
+    [],
+    [{ address: "writer-2:7710", base: "http://writer-2:7710", ok: false, status: 503, error: "http://writer-2:7710/status answered 503", attention_project: "/srv/dev/writer-2" }],
+    5_000,
+  );
+  expect(unseenAttentionOnly[0]).toMatchObject({ project: null, status: null, error: "http://writer-2:7710/status answered 503" });
+
+  const sameAttentionProject = mergeHosts<TestBodies>(
+    initialProject,
+    [{ address: "writer-2:7710", base: "http://writer-2:7710", ok: false, status: 503, error: "http://writer-2:7710/status answered 503", attention_project: "/srv/dev/writer-2" }],
+    6_000,
+  );
+  expect(sameAttentionProject[0]).toMatchObject({
+    project: "/srv/dev/writer-2",
+    status: second,
+    attention: activeAttention,
+    seen_ms: 1_000,
+  });
+
+  const switchedAttentionProject = mergeHosts<TestBodies>(
+    initialProject,
+    [{ address: "writer-2:7710", base: "http://writer-2:7710", ok: false, status: 503, error: "http://writer-2:7710/status answered 503", attention_project: "/srv/dev/new-proj" }],
+    7_000,
+  );
+  expect(switchedAttentionProject[0]).toMatchObject({
+    project: "/srv/dev/new-proj",
+    status: null,
+    attention: null,
+    seen_ms: null,
+    error: "http://writer-2:7710/status answered 503",
+  });
 });
 

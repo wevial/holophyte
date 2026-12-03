@@ -451,3 +451,70 @@ test("a prompt /attention 503 reports immediately while delivering a late schema
   const invalidStatus = await runDelayed({ project: 42 });
   expect(invalidStatus).toEqual([]);
 });
+
+test("a /status 503 reports promptly while surfacing validated /attention project identity immediately or via onIdentity, ignoring host attention bodies", async () => {
+  const PEER = "http://second:7710";
+  const good = peersFetch(ORIGIN, {
+    [ORIGIN]: { status: serveStatus, attention: serveAttention },
+    [PEER]: { status: { ...serveStatus, host: "second", project: "/srv/dev/second" }, attention: { ...serveAttention, project: "/srv/dev/croton" } },
+  });
+
+  let releaseAttention!: () => void;
+  const late: PollResult<ContractBodies>[] = [];
+  const delayedAttentionFetch: Fetch = (url, init) => {
+    if (url === `${PEER}/status`) return Promise.resolve(new Response("unavailable", { status: 503 }));
+    if (url === `${PEER}/attention`) {
+      return new Promise<Response>((resolve) => {
+        releaseAttention = () => resolve(Response.json({ ...serveAttention, project: "/srv/dev/croton" }));
+      });
+    }
+    return good(url, init);
+  };
+  const delayedResults = await pollPeers(ORIGIN, [], { fetch: delayedAttentionFetch }, 2_000, strictSchemas, (updated) => late.push(updated));
+  expect(delayedResults[1]).toMatchObject({
+    address: "second:7710",
+    base: PEER,
+    ok: false,
+    status: 503,
+    error: `${PEER}/status answered 503`,
+  });
+  expect(late).toEqual([]);
+
+  releaseAttention();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(late).toEqual([
+    expect.objectContaining({
+      address: "second:7710",
+      base: PEER,
+      ok: false,
+      status: 503,
+      error: `${PEER}/status answered 503`,
+      attention_project: "/srv/dev/croton",
+    }),
+  ]);
+
+  const immediateAttentionFetch: Fetch = (url, init) => {
+    if (url === `${PEER}/attention`) return Promise.resolve(Response.json({ ...serveAttention, project: "/srv/dev/croton" }));
+    if (url === `${PEER}/status`) return Promise.resolve().then(() => new Response("unavailable", { status: 503 }));
+    return good(url, init);
+  };
+  const immediateResults = await pollPeers(ORIGIN, [], { fetch: immediateAttentionFetch }, 2_000, strictSchemas);
+  expect(immediateResults[1]).toMatchObject({
+    address: "second:7710",
+    base: PEER,
+    ok: false,
+    status: 503,
+    attention_project: "/srv/dev/croton",
+  });
+
+  const hostAttentionLate: PollResult<ContractBodies>[] = [];
+  const hostAttentionFetch: Fetch = (url, init) => {
+    if (url === `${PEER}/status`) return Promise.resolve(new Response("unavailable", { status: 503 }));
+    if (url === `${PEER}/attention`) return Promise.resolve(Response.json({ level: "none", now: 1000, items: [] }));
+    return good(url, init);
+  };
+  const hostResults = await pollPeers(ORIGIN, [], { fetch: hostAttentionFetch }, 2_000, strictSchemas, (updated) => hostAttentionLate.push(updated));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect((hostResults[1] as { attention_project?: string }).attention_project).toBeUndefined();
+  expect(hostAttentionLate).toEqual([]);
+});

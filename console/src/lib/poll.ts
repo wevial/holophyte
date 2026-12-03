@@ -155,9 +155,10 @@ export function pollFailure(failure: unknown): PollFailure {
  *  why they could not be had. */
 export type ProjectAnswer<B extends PollBodies> = { name: string; path: string } & (({ ok: true } & PollAnswer<B>) | PollFailure);
 
-/** A failed root poll answer that preserves any validated `/status` identity. */
+/** A failed root poll answer that preserves any validated `/status` identity
+ *  or a project path confirmed by `/attention` when `/status` failed. */
 export type FailedDaemonAnswer<B extends PollBodies> =
-  { kind: "failed"; project?: string; host?: B["host"] } & PollFailure;
+  { kind: "failed"; project?: string; attention_project?: string; host?: B["host"] } & PollFailure;
 
 /** What one daemon answered: a project daemon's two bodies at its root,
  *  a host daemon's root `/status` and `/attention` with each project's
@@ -210,12 +211,17 @@ type ParsedStatus<B extends PollBodies> =
   | { kind: "host"; host: B["host"] };
 
 type RootOutcome =
-  | { kind: "failed"; reason: unknown; statusPending: boolean }
+  | { kind: "failed"; reason: unknown; statusPending: boolean; attention?: Settled }
   | { kind: "both"; status: unknown; attention: Settled };
 
 function parseStatusBody<B extends PollBodies>(body: unknown, url: string, schemas: PollSchemas<B>): ParsedStatus<B> {
   if (!isHostBody(body)) return { kind: "project", status: parseAt(schemas.status, body, url) };
   return { kind: "host", host: parseAt(schemas.host, body, url) };
+}
+
+function parseAttentionProject<B extends PollBodies>(body: unknown, url: string, schemas: PollSchemas<B>): string | null {
+  const parsed = parseAt(schemas.attention, body, url) as { project?: unknown };
+  return typeof parsed.project === "string" && parsed.project.length > 0 ? parsed.project : null;
 }
 
 function failedWithIdentity<B extends PollBodies>(parsed: ParsedStatus<B>, failure: unknown): FailedDaemonAnswer<B> {
@@ -236,7 +242,7 @@ function settleRoot(statusPromise: Promise<Settled>, attentionPromise: Promise<S
     };
     void statusPromise.then((result) => {
       status = result;
-      if (!result.ok) finish({ kind: "failed", reason: result.reason, statusPending: false });
+      if (!result.ok) finish({ kind: "failed", reason: result.reason, statusPending: false, attention });
       else if (attention != null) finish({ kind: "both", status: result.value, attention });
     });
     void attentionPromise.then((result) => {
@@ -254,7 +260,8 @@ function settleRoot(statusPromise: Promise<Settled>, attentionPromise: Promise<S
  *  Every request is bounded by `signal` when given, and every body parsed
  *  with `schemas`. When `/attention` fails before `/status` arrives,
  *  `onIdentity` receives the validated failure identity if `/status` settles
- *  within `signal`. */
+ *  within `signal`; when `/status` fails before `/attention` arrives,
+ *  `onIdentity` receives any validated `/attention` project path. */
 export async function pollDaemon<B extends PollBodies>(
   base: string,
   fetchImpl: Fetch,
@@ -283,6 +290,29 @@ export async function pollDaemon<B extends PollBodies>(
           // Ignore schema-invalid late /status; the attention failure was already reported.
         }
       });
+    } else if (!root.statusPending) {
+      if (root.attention?.ok) {
+        try {
+          const attentionProject = parseAttentionProject(root.attention.value, attentionUrl, schemas);
+          if (attentionProject != null) {
+            return { kind: "failed", attention_project: attentionProject, ...pollFailure(root.reason) };
+          }
+        } catch {
+          // Ignore schema-invalid or host /attention; report the status failure.
+        }
+      } else if (root.attention == null && onIdentity) {
+        void attentionPromise.then((result) => {
+          if (!result.ok) return;
+          try {
+            const attentionProject = parseAttentionProject(result.value, attentionUrl, schemas);
+            if (attentionProject != null) {
+              onIdentity({ kind: "failed", attention_project: attentionProject, ...pollFailure(root.reason) });
+            }
+          } catch {
+            // Ignore schema-invalid or host /attention; the status failure was already reported.
+          }
+        });
+      }
     }
     throw root.reason;
   }

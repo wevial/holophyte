@@ -125,7 +125,7 @@ export function baseOf(address: string): string {
 export type PollResult<B extends PollBodies> =
   | { address: string; base: string; ok: true; status: B["status"]; attention: B["attention"] }
   | { address: string; base: string; ok: true; host: B["host"]; host_attention: B["hostAttention"]; projects: ProjectAnswer<B>[] }
-  | ({ address: string; base: string; project?: string; host?: B["host"] } & PollFailure);
+  | ({ address: string; base: string; project?: string; attention_project?: string; host?: B["host"] } & PollFailure);
 
 /** The project a host serves, from its last good `/status`. */
 export function hostProject(status: Pick<Status, "project"> | null): string | null {
@@ -248,6 +248,15 @@ export function mergeHosts<B extends PollBodies>(previous: HostRecord<B>[], resu
         }];
       }
       const had = previous.filter((host) => host.address === address);
+      if (result.attention_project != null && had.length > 0) {
+        const switched = had.some((host) => host.host_status != null || (host.project != null && host.project !== result.attention_project));
+        if (switched) {
+          return [{
+            ...failed({ key: address, address, base }, result, undefined, now, priorTokenRejected),
+            project: result.attention_project,
+          }];
+        }
+      }
       if (had.length === 0) {
         return [failed({ key: address, address, base }, result, undefined, now)];
       }

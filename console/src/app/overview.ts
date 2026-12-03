@@ -46,6 +46,6 @@ export function useOverview(): Overview {
     runs: statuses.flatMap((status) => status.runs),
     running: statuses.reduce((sum, status) => sum + runCounts(status).active, 0),
     queued: statuses.flatMap((status) => status.queued),
-    mergedToday: useMergedToday(hosts, now, deps.fetch),
+    mergedToday: useMergedToday(hosts, now, deps.fetch, project),
   };
 }
