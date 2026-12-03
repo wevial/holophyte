@@ -41,23 +41,16 @@ function renderLog(entries: LedgerEntry[]) {
 afterEach(cleanup);
 
 test("glyph elements carry no background class across merged, failed, needs-you, operator and quiet dot rows", () => {
-  const rows = renderLog([MERGE, entry("failure"), entry("park"), OPERATOR, ROUND]);
-  const glyphs = rows.map((row) => row.querySelector("[data-tone]")!);
-  expect(glyphs.map((glyph) => glyph.getAttribute("data-tone"))).toEqual(["live", "bad", "ask", "act", "ink-3"]);
-  for (const glyph of glyphs) {
-    expect(glyph.getAttribute("aria-hidden")).toBe("true");
-    expect(fillOf(glyph)).toEqual([]);
-  }
+  const glyphs = renderLog([MERGE, entry("failure"), entry("park"), OPERATOR, ROUND]).map((row) => row.querySelector("[data-tone]")!);
+  expect(glyphs.map((glyph) => [glyph.getAttribute("data-tone"), glyph.getAttribute("aria-hidden"), fillOf(glyph)]))
+    .toEqual(["live", "bad", "ask", "act", "ink-3"].map((tone) => [tone, "true", []]));
 });
 
 test("a middle row with a glyph draws decorative rail segments above and below the glyph without covering it", () => {
-  const rows = renderLog(THREE);
-  const cell = cellOf(rows[1]!);
-  expect(cell.classList.contains("flex")).toBe(true);
-  expect(cell.classList.contains("flex-col")).toBe(true);
-  expect(cell.classList.contains("gap-0.5")).toBe(true);
+  const cell = cellOf(renderLog(THREE)[1]!);
+  expect([...cell.classList]).toEqual(expect.arrayContaining(["flex", "flex-col", "gap-0.5"]));
   expect(partsOf(cell)).toEqual(["above", "act", "below"]);
-  const [above, , below] = [...cell.children] as [Element, Element, Element];
+  const [above, below] = [cell.firstElementChild!, cell.lastElementChild!];
   for (const segment of [above, below]) {
     expect(segment.getAttribute("aria-hidden")).toBe("true");
     expect(segment.classList.contains("absolute")).toBe(false);
@@ -91,9 +84,7 @@ test("the first row has no rail above its glyph and the last row fades only belo
 });
 
 test("a row without a glyph keeps one continuous decorative rail segment", () => {
-  const many = Array.from({ length: 27 }, () => MERGE);
-  const rows = renderLog(many);
-  const overflow = rows.at(-1)!;
+  const overflow = renderLog(Array.from({ length: 27 }, () => MERGE)).at(-1)!;
   expect(overflow.textContent).toBe("and 2 earlier today");
   expect(overflow.querySelector("[data-tone]")).toBeNull();
   expect(overflow.querySelector('[data-rail="above"]')).toBeNull();
