@@ -1,5 +1,11 @@
 from holophyte.revert.checks import MAIN, dependent_lines, title_prefix
-from holophyte.tickets.ticket_template import MAX_IN_SCOPE, PLACEHOLDER_RE, _prose_paths
+from holophyte.tickets.ticket_template import (
+    FENCE_RE,
+    LIST_ITEM_RE,
+    MAX_IN_SCOPE,
+    PLACEHOLDER_RE,
+    _prose_paths,
+)
 
 ESTIMATE_MIN = 30
 
@@ -12,16 +18,33 @@ def shown(path):
     return plain(path) if PLACEHOLDER_RE.search(path) else f"`{path}`"
 
 
+def multiline_note(command, why):
+    lines = command.split("\n")
+    unsafe = (any(_prose_paths(command))
+              or any(FENCE_RE.match(line.strip())
+                     or (LIST_ITEM_RE.match(line.strip())
+                         and PLACEHOLDER_RE.search(line))
+                     for line in lines))
+    if unsafe:
+        quoted = "\n".join(
+            f"  > {escaped}" if (escaped := plain(line).replace("`", "&#96;"))
+            else "  >" for line in lines)
+        return f"- Dropped verify command ({why}):\n{quoted}"
+    body = "\n".join(f"  {line}" if line else "" for line in lines)
+    return f"- Dropped verify command ({why}):\n  ```\n{body}\n  ```"
+
+
 def dropped_note(item):
-    raw = " ".join(line.strip() for line in item.command.splitlines()
-                   if line.strip())
+    why = (f"this revert removes {plain(item.path)}" if item.added else
+           f"{MAIN} no longer has {plain(item.path)}")
+    if "\n" in item.command:
+        return multiline_note(item.command, why)
+    raw = item.command.strip()
     if ("`" in raw or PLACEHOLDER_RE.search(raw)
             or any(_prose_paths(f"`{raw}`"))):
         cmd = f'"{plain(raw).replace("`", "&#96;")}"'
     else:
         cmd = f"`{raw}`"
-    why = (f"this revert removes {plain(item.path)}" if item.added else
-           f"{MAIN} no longer has {plain(item.path)}")
     return f"- Dropped verify command {cmd}: {why}."
 
 

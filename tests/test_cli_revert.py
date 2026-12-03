@@ -60,8 +60,12 @@ class RevertCliTests(ConfigTestCase):
         for path, text in files.items():
             if path in GITLINKS:
                 continue
-            (self.target / path).parent.mkdir(parents=True, exist_ok=True)
-            (self.target / path).write_text(text)
+            target = self.target / path
+            if text is None:
+                target.unlink()
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text)
         self.git("add", "-A")
         for path in GITLINKS.intersection(files):
             self.git("update-index", "--add", "--cacheinfo",
@@ -526,11 +530,40 @@ class RevertCliTests(ConfigTestCase):
         self.assertEqual(parsed.verify_commands, ["ruff check ."])
         self.assert_note(parsed, "./scripts/removed.sh", "origin/main")
 
+    def run_filed_verify(self, name, merge_commit=False):
+        ((raw_verify,),) = self.read(
+            "SELECT verificationCommands FROM tickets"
+            " WHERE linearIdentifier = 'NAT-3'")
+        clone = self.root / name
+        self.git("clone", "-q", "-b", "main", str(self.root / "origin.git"),
+                 str(clone))
+        args = ["-m", "1", self.key_sha] if merge_commit else [self.key_sha]
+        self.git("-c", "revert.reference=false", "revert", "--no-edit",
+                 *args, cwd=clone)
+        ok, out = gates.run_verify("\n".join(json.loads(raw_verify)), clone,
+                                   rerun=False)
+        self.assertTrue(ok, out)
+
+    def assert_fenced_dropped(self, parsed, expected):
+        note_lines = parsed.sections["Implementation notes"].splitlines()
+        self.assertIn("  ```", note_lines, note_lines)
+        start = note_lines.index("  ```")
+        end = note_lines.index("  ```", start + 1)
+        quoted = "\n".join(line[2:] if line.startswith("  ") else line
+                           for line in note_lines[start + 1:end])
+        self.assertEqual(quoted, expected)
+        checked = subprocess.run(["bash", "-n"], input=quoted, text=True,
+                                 capture_output=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
     def test_a_multiline_verify_block_for_an_added_file_is_dropped_whole(self):
-        verify = (
+        dropped = (
             "if [ -f scripts/new.sh ]; then\n"
             "  sh scripts/new.sh\n"
-            "fi\n"
+            "fi"
+        )
+        verify = (
+            f"{dropped}\n"
             "if [ -f README.md ]; then\n"
             "  grep -q later README.md\n"
             "fi"
@@ -549,19 +582,70 @@ class RevertCliTests(ConfigTestCase):
         self.assertEqual(
             parsed.verify_commands,
             ["if [ -f README.md ]; then", "grep -q later README.md", "fi"])
-        self.assert_note(parsed, "if [ -f scripts/new.sh ]; then",
-                         "removes scripts/new.sh")
-        ((raw_verify,),) = self.read(
-            "SELECT verificationCommands FROM tickets"
-            " WHERE linearIdentifier = 'NAT-3'")
-        clone = self.root / "clone-multiline"
-        self.git("clone", "-q", "-b", "main", str(self.root / "origin.git"),
-                 str(clone))
-        self.git("-c", "revert.reference=false", "revert", "--no-edit",
-                 self.key_sha, cwd=clone)
-        ok, out = gates.run_verify("\n".join(json.loads(raw_verify)), clone,
-                                   rerun=False)
-        self.assertTrue(ok, out)
+        self.assert_note(parsed, "removes scripts/new.sh")
+        self.assert_fenced_dropped(parsed, dropped)
+        self.run_filed_verify("clone-multiline")
+
+    def test_shell_arithmetic_shift_preserves_following_verify_commands(self):
+        verify = (
+            "test $((3 << 2)) -eq 12\n"
+            "grep -q later README.md\n"
+            f"{NEW_TEST}"
+        )
+        self.project_adding_test(verify)
+
+        parsed = self.filed_revert()
+
+        self.assertEqual(
+            parsed.verify_commands,
+            ["test $((3 << 2)) -eq 12", "grep -q later README.md"])
+        self.assert_note(parsed, NEW_TEST, "removes tests/test_new.py")
+        self.run_filed_verify("clone-arith")
+
+        heredoc = (
+            "python3 - <<EOF\n"
+            "open('scripts/new.sh').read()\n"
+            "EOF"
+        )
+        ticket = (body("Header")
+                  .replace("- Doing the thing.",
+                           "- New helper script `scripts/new.sh`.")
+                  .replace(VERIFY, f"{heredoc}\ngrep -q later README.md"))
+        self.project_with(
+            ENABLED,
+            {"src/header.py": "broken\n", "scripts/new.sh": "exit 0\n"},
+            key_body=ticket)
+
+        parsed = self.filed_revert()
+
+        self.assertEqual(parsed.verify_commands, ["grep -q later README.md"])
+        self.assert_note(parsed, "removes scripts/new.sh")
+        self.assert_fenced_dropped(parsed, heredoc)
+        self.run_filed_verify("clone-heredoc")
+
+    def test_a_directory_verify_command_survives_when_revert_restores_a_file(
+            self):
+        verify = f"test -d tests/\n{NEW_TEST}"
+        ticket = (body("Header")
+                  .replace("- Doing the thing.",
+                           "- New test module `tests/test_new.py`.")
+                  .replace(VERIFY, verify))
+        for merge_commit in (False, True):
+            with self.subTest(merge_commit=merge_commit):
+                self.project_with(
+                    ENABLED,
+                    {"tests/test_thing.py": None,
+                     "tests/test_new.py": "import unittest\n"},
+                    key_merge_commit=merge_commit, key_body=ticket)
+
+                parsed = self.filed_revert()
+
+                self.assertEqual(parsed.verify_commands, ["test -d tests/"])
+                self.assert_note(parsed, NEW_TEST, "removes tests/test_new.py")
+                self.assertFalse(any("removes tests." in n
+                                     for n in parsed.notes), parsed.notes)
+                self.run_filed_verify(f"clone-restore-{int(merge_commit)}",
+                                      merge_commit=merge_commit)
 
     def test_shell_comments_alone_fall_back_and_indented_comments_file_cleanly(
             self):

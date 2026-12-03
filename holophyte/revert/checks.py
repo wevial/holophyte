@@ -1,5 +1,6 @@
 """What a revert may undo: the merged run, its files, its dependents."""
 import json
+import os
 import posixpath
 import re
 import subprocess
@@ -13,6 +14,8 @@ FILED_NOTE = re.compile(r"^filed (\S+): ")
 OPEN_STATUSES = ("needs_spec", "ready", "in_flight", "blocked_on_deps",
                  "blocked_on_operator")
 WORD_END = " \t\n;&|<>()"
+HEREDOC_EOF = re.compile(
+    r"warning: here-document at line \d+ delimited by end-of-file")
 
 
 class Refused(Exception):
@@ -90,74 +93,62 @@ def changed_files(repo, sha, *extra, parents=None):
     return tuple(name for name in names.split("\0") if name)
 
 
-def shell_word(line, at):
-    word, quote = "", ""
-    while at < len(line) and (quote or line[at] not in WORD_END):
-        char = line[at]
-        if char == quote or (not quote and char in "'\""):
-            quote = "" if quote else char
-        elif char == "\\" and quote != "'" and at + 1 < len(line):
-            at += 1
-            word += line[at]
-        else:
-            word += char
-        at += 1
-    return word, at
+def bash_status(text):
+    env = {**os.environ, "LC_ALL": "C", "LANGUAGE": ""}
+    done = subprocess.run(
+        ["bash", "-n"], input=text + "\n", text=True, capture_output=True,
+        env=env)
+    return done.returncode == 0, bool(HEREDOC_EOF.search(done.stderr))
 
 
-def read_heredoc(line, at):
-    strip = line.startswith("<<-", at)
-    at += 3 if strip else 2
-    while at < len(line) and line[at] in " \t":
-        at += 1
-    word, at = shell_word(line, at)
-    return ([(strip, word)] if word else []), at
+def bash_complete(text):
+    ok, heredoc = bash_status(text)
+    return ok and not heredoc
+
+
+def bash_continued(text):
+    if not text.endswith("\\"):
+        return False
+    return (bash_complete(text + "\n&& true")
+            or (bash_complete(text + '"') and not bash_complete(text + ' "')))
 
 
 def skip_quoted(line, at, quote):
+    closer = quote[-1]
     while at < len(line):
         char = line[at]
-        if char == quote:
+        if char == closer:
             return at + 1, "", False
-        if char == "\\" and quote == '"':
+        if char == "\\" and quote != "'":
             at += 1
             if at == len(line):
-                return at, quote, True
+                return at, quote, quote == '"'
         at += 1
     return at, quote, False
 
 
-def scan_shell_line(line, quote):
-    ends, at = [], 0
+def scan_quote_line(line, quote):
+    at = 0
     while at < len(line):
         if quote:
             at, quote, continued = skip_quoted(line, at, quote)
             if continued:
-                return ends, quote, True
+                return quote, True
             continue
         char = line[at]
-        if char in "'\"":
+        if char == "$" and line.startswith("$'", at):
+            quote = "$'"
+            at += 1
+        elif char in "'\"":
             quote = char
         elif char == "\\":
             at += 1
             if at == len(line):
-                return ends, quote, True
+                return quote, True
         elif char == "#" and (at == 0 or line[at - 1] in WORD_END):
             break
-        elif line.startswith("<<<", at):
-            at += 2
-        elif line.startswith("<<", at):
-            found, at = read_heredoc(line, at)
-            ends.extend(found)
-            continue
         at += 1
-    return ends, quote, False
-
-
-def shell_complete(text):
-    return subprocess.run(
-        ["bash", "-n"], input=text, text=True, capture_output=True
-    ).returncode == 0
+    return quote, False
 
 
 def format_command(lines):
@@ -165,35 +156,35 @@ def format_command(lines):
     return joined if len(lines) > 1 else joined.strip()
 
 
-def match_heredoc_end(ends, line):
-    strip, word = ends[0]
-    if (line.lstrip("\t") if strip else line) == word:
-        ends.pop(0)
+def append_part(parts, part, text, quote, continued, done):
+    part += text[:-1] if continued and not done else text
+    if done or not (quote or continued):
+        parts.append(part)
+        return ""
+    return part if continued else part + "\n"
 
 
 def shell_commands(script):
     commands, pending, parts, part = [], [], [], ""
-    ends, quote, continued = [], "", False
+    quote, in_heredoc = "", False
     for text in (script or "").splitlines():
-        if ends and not continued:
-            match_heredoc_end(ends, text)
-            part += text
-        elif not pending and (not text.strip()
-                              or text.lstrip().startswith("#")):
+        if not pending and (not text.strip()
+                            or text.lstrip().startswith("#")):
             continue
-        else:
-            found, quote, continued = scan_shell_line(text, quote)
-            ends.extend(found)
-            part += text[:-1] if continued else text
         pending.append(text)
-        if not (ends or quote or continued):
-            parts.append(part)
-            part = ""
-            if shell_complete("\n".join(pending)):
-                commands.append((format_command(pending), tuple(parts)))
-                pending, parts = [], []
-        elif not continued:
-            part += "\n"
+        joined = "\n".join(pending)
+        ok, heredoc = bash_status(joined)
+        if in_heredoc:
+            continued = False
+        else:
+            quote, continued = scan_quote_line(text, quote)
+        done = ok and not heredoc and not bash_continued(joined)
+        part = append_part(parts, part, text, quote, continued, done)
+        if done:
+            commands.append((format_command(pending), tuple(parts)))
+            pending, parts, quote, in_heredoc = [], [], "", False
+        else:
+            in_heredoc = heredoc and not continued
     if pending:
         commands.append((format_command(pending),
                          tuple(parts + ([part] if part else []))))
@@ -206,7 +197,7 @@ def path_entries(repo, normalized):
     return [name for name in out.split("\0") if name] if code == 0 else []
 
 
-def drop_verify(repo, command, parts, added):
+def drop_verify(repo, command, parts, added, deleted):
     paths = dict.fromkeys(
         path for part in parts for path in _verify_paths(part))
     for path in paths:
@@ -218,16 +209,19 @@ def drop_verify(repo, command, parts, added):
         entries = path_entries(repo, normalized)
         if not entries:
             return DroppedVerify(command, normalized, added=False)
-        if all(entry in added for entry in entries):
+        restored = (normalized not in entries
+                    and any(entry.startswith(f"{normalized}/")
+                            for entry in deleted))
+        if not restored and all(entry in added for entry in entries):
             return DroppedVerify(command, normalized, added=True)
     return None
 
 
-def filter_verify(repo, raw, added):
+def filter_verify(repo, raw, added, deleted):
     kept, dropped = [], []
     for item in json.loads(raw or "[]"):
         for command, parts in shell_commands(item):
-            if found := drop_verify(repo, command, parts, added):
+            if found := drop_verify(repo, command, parts, added, deleted):
                 dropped.append(found)
             else:
                 kept.append(command)
@@ -258,7 +252,9 @@ def merged_run(conn, repo, key):
     files = changed_files(repo, sha, parents=parents)
     added = set(files if not parents else changed_files(
         repo, sha, "--diff-filter=A", parents=parents))
-    verify, dropped = filter_verify(repo, ticket[2], added)
+    deleted = set(changed_files(
+        repo, sha, "--diff-filter=D", parents=parents) if parents else ())
+    verify, dropped = filter_verify(repo, ticket[2], added, deleted)
     return Merge(key, ticket[1], run_id, sha, len(parents), files, verify,
                  dropped)
 
