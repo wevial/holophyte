@@ -68,7 +68,7 @@ class RevertCliTests(ConfigTestCase):
 
     def project_with(self, config, key_files, later_files=None,
                      key_outcome="merged", key_merge_commit=False,
-                     later_pushed=True):
+                     later_pushed=True, key_body=None):
         """A repository whose NAT-1 merge changed `key_files` and whose
         NAT-2 merge after it changed `later_files`, pushed to origin unless
         `later_pushed` is false; NAT-1's merge is a two-parent merge commit
@@ -80,7 +80,9 @@ class RevertCliTests(ConfigTestCase):
                     "base")
         for title in ("Header", "Footer"):
             path = self.root / f"{title}.md"
-            path.write_text(body(title))
+            text = (key_body if title == "Header" and key_body is not None
+                    else body(title))
+            path.write_text(text)
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(holophyte.cli.entry.cli(
                     [str(self.target), "--file-ticket", str(path)]), 0)
@@ -417,3 +419,138 @@ class RevertCliTests(ConfigTestCase):
                     holophyte.cli.entry.cli([str(self.target)])
                 self.assertIn("[revert] refuse_paths must be a list",
                               str(raised.exception.code))
+
+    def filed_revert(self, key="NAT-3"):
+        ((text,),) = self.read(
+            "SELECT body FROM tickets WHERE linearIdentifier = ?", key)
+        filed = self.root / f"{key}.md"
+        filed.write_text(text)
+        with contextlib.redirect_stdout(io.StringIO()) as checked:
+            self.assertEqual(ticket_template.main(
+                ["--repo", str(self.target), str(filed)]), 0,
+                checked.getvalue())
+        return ticket_template.parse(text)
+
+    def test_a_verify_command_for_a_file_added_by_the_merge_is_dropped_and_noted(self):
+        new_test = "python3 -m unittest discover -s tests -p 'test_new.py'"
+        ticket = (body("Header")
+                  .replace("- Doing the thing.",
+                           "- New test module `tests/test_new.py`.")
+                  .replace(VERIFY, f"ruff check .\n{new_test}"))
+        for merge_commit in (False, True):
+            with self.subTest(merge_commit=merge_commit):
+                self.project_with(
+                    ENABLED,
+                    {"src/header.py": "broken\n",
+                     "tests/test_new.py": "import unittest\n"},
+                    key_merge_commit=merge_commit, key_body=ticket)
+
+                code, out, err = self.holo("revert", "NAT-1", "broke the header")
+
+                self.assertEqual(code, 0, out + err)
+                parsed = self.filed_revert()
+                self.assertEqual(parsed.verify_commands, ["ruff check ."])
+                self.assertTrue(
+                    any(new_test in note
+                        and "removes tests/test_new.py" in note
+                        for note in parsed.notes),
+                    parsed.notes)
+                self.assertNotIn("the verify commands are NAT-1's", parsed.how)
+
+    def test_a_verify_command_whose_path_origin_main_no_longer_has_is_dropped(self):
+        ticket = body("Header").replace(VERIFY, f"ruff check .\n{VERIFY}")
+        self.project_with(ENABLED, {"src/header.py": "broken\n"},
+                          key_body=ticket)
+        self.git("mv", "tests/test_thing.py", "tests/test_renamed.py")
+        self.git("commit", "-q", "-m", "NAT-3: rename test")
+        self.git("push", "-q", "origin", "main")
+
+        code, out, err = self.holo("revert", "NAT-1", "broke the header")
+
+        self.assertEqual(code, 0, out + err)
+        parsed = self.filed_revert()
+        self.assertEqual(parsed.verify_commands, ["ruff check ."])
+        self.assertTrue(
+            any(VERIFY in note
+                and "origin/main no longer has tests/test_thing.py" in note
+                for note in parsed.notes),
+            parsed.notes)
+
+    def test_dropping_every_verify_command_falls_back_to_checking_the_revert_commit(
+            self):
+        new_test = "python3 -m unittest discover -s tests -p 'test_new.py'"
+        ticket = (body("Header")
+                  .replace("- Doing the thing.",
+                           "- New test module `tests/test_new.py`.")
+                  .replace(VERIFY, new_test))
+        self.project_with(
+            ENABLED,
+            {"src/header.py": "broken\n",
+             "tests/test_new.py": "import unittest\n"},
+            key_body=ticket)
+
+        code, out, err = self.holo("revert", "NAT-1", "broke the header")
+
+        self.assertEqual(code, 0, out + err)
+        parsed = self.filed_revert()
+        expected = (f"git log -1 --format=%B | grep -qF"
+                    f" 'This reverts commit {self.key_sha}'")
+        self.assertEqual(parsed.verify_commands, [expected])
+        self.assertTrue(
+            any(new_test in note and "removes tests/test_new.py" in note
+                for note in parsed.notes),
+            parsed.notes)
+        command = parsed.verify_commands[0]
+        clone = self.root / "clone"
+        subprocess.run(["git", "clone", "-q", "-b", "main",
+                        str(self.root / "origin.git"), str(clone)], check=True)
+        before = subprocess.run(command, shell=True, cwd=clone,
+                                capture_output=True, text=True)
+        self.assertNotEqual(before.returncode, 0)
+        subprocess.run(
+            ["git", "-c", "user.name=Tester", "-c", "user.email=t@example.org",
+             "revert", "--no-edit", self.key_sha],
+            cwd=clone, capture_output=True, text=True, check=True)
+        after = subprocess.run(command, shell=True, cwd=clone,
+                               capture_output=True, text=True)
+        self.assertEqual(after.returncode, 0, after.stderr)
+
+    def test_a_root_commit_treats_every_file_as_added_when_filtering_verify(self):
+        self.project_with(ENABLED, {"src/header.py": "broken\n"})
+        root_sha = self.git("rev-list", "--max-parents=0", "HEAD")
+        with contextlib.closing(sqlite3.connect(self.project.store_path)) as conn:
+            conn.execute("UPDATE runs SET mergeSha = ? WHERE id = ?",
+                         (root_sha, self.runs["NAT-1"]))
+            conn.commit()
+
+        code, out, err = self.holo("revert", "NAT-1", "undo initial commit")
+
+        self.assertEqual(code, 0, out + err)
+        parsed = self.filed_revert()
+        self.assertEqual(parsed.verify_commands, [
+            f"git log -1 --format=%B | grep -qF 'This reverts commit {root_sha}'"])
+        self.assertTrue(
+            any(VERIFY in note and "removes" in note
+                and "tests/test_thing.py" in note
+                for note in parsed.notes),
+            parsed.notes)
+
+    def test_a_missing_single_path_verify_command_is_quoted_without_failing_filing(
+            self):
+        self.project_with(ENABLED, {"src/header.py": "broken\n"})
+        with contextlib.closing(sqlite3.connect(self.project.store_path)) as conn:
+            conn.execute(
+                "UPDATE tickets SET verificationCommands = ?"
+                " WHERE linearIdentifier = 'NAT-1'",
+                ('["ruff check .", "./scripts/removed.sh"]',))
+            conn.commit()
+
+        code, out, err = self.holo("revert", "NAT-1", "broke the header")
+
+        self.assertEqual(code, 0, out + err)
+        parsed = self.filed_revert()
+        self.assertEqual(parsed.verify_commands, ["ruff check ."])
+        self.assertTrue(
+            any("./scripts/removed.sh" in note and "origin/main" in note
+                for note in parsed.notes),
+            parsed.notes)

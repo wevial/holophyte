@@ -2,19 +2,30 @@
 import json
 import re
 import subprocess
+from pathlib import Path
 from typing import NamedTuple
+
+from holophyte.tickets.ticket_template import _verify_paths
 
 MAIN = "origin/main"
 LOCAL_MAIN = "main"
 FILED_NOTE = re.compile(r"^filed (\S+): ")
 OPEN_STATUSES = ("needs_spec", "ready", "in_flight", "blocked_on_deps",
                  "blocked_on_operator")
+VERIFY_MISSING = "missing"
+VERIFY_ADDED = "added"
 
 
 class Refused(Exception):
     def __init__(self, reason, paths=()):
         super().__init__(reason)
         self.paths = tuple(paths)
+
+
+class DroppedVerify(NamedTuple):
+    command: str
+    path: str
+    reason: str
 
 
 class Merge(NamedTuple):
@@ -25,6 +36,7 @@ class Merge(NamedTuple):
     parents: int
     files: tuple
     verify: tuple
+    dropped_verify: tuple = ()
 
 
 class Dependent(NamedTuple):
@@ -67,16 +79,45 @@ def parent_shas(repo, sha):
     return listed(repo, "rev-list", "--parents", "-n", "1", sha).split()[1:]
 
 
-def changed_files(repo, sha):
-    parents = parent_shas(repo, sha)
+def diff_files(repo, sha, parents, *extra):
     if parents:
         names = listed(repo, "diff", "--no-renames", "--name-only", "-z",
-                       "--ignore-submodules=none", parents[0], sha)
+                       "--ignore-submodules=none", *extra, parents[0], sha)
     else:
         names = listed(repo, "diff-tree", "--root", "-r", "--no-renames",
                        "--no-commit-id", "--name-only", "-z",
                        "--ignore-submodules=none", sha)
     return tuple(name for name in names.split("\0") if name)
+
+
+def changed_files(repo, sha):
+    return diff_files(repo, sha, parent_shas(repo, sha))
+
+
+def verify_lines(raw):
+    return [line.strip() for item in json.loads(raw or "[]")
+            for line in item.splitlines() if line.strip()]
+
+
+def drop_verify(repo, command, added):
+    for path in _verify_paths(command):
+        normalized = str(Path(path))
+        if git(repo, "cat-file", "-e", f"{MAIN}:{normalized}")[0] != 0:
+            return DroppedVerify(command, normalized, VERIFY_MISSING)
+        if normalized in added:
+            return DroppedVerify(command, normalized, VERIFY_ADDED)
+    return None
+
+
+def filter_verify(repo, commands, added):
+    kept, dropped = [], []
+    for command in commands:
+        found = drop_verify(repo, command, added)
+        if found is None:
+            kept.append(command)
+        else:
+            dropped.append(found)
+    return tuple(kept), tuple(dropped)
 
 
 def merged_run(conn, repo, key):
@@ -99,9 +140,13 @@ def merged_run(conn, repo, key):
     if git(repo, "merge-base", "--is-ancestor", sha, MAIN)[0] != 0:
         raise Refused(f"{key}: its merge {sha} is not on {MAIN}; nothing to"
                       " revert")
-    return Merge(key, ticket[1], run_id, sha, len(parent_shas(repo, sha)),
-                 changed_files(repo, sha),
-                 tuple(json.loads(ticket[2] or "[]")))
+    parents = parent_shas(repo, sha)
+    files = diff_files(repo, sha, parents)
+    added = set(files if not parents else diff_files(
+        repo, sha, parents, "--diff-filter=A"))
+    verify, dropped = filter_verify(repo, verify_lines(ticket[2]), added)
+    return Merge(key, ticket[1], run_id, sha, len(parents), files, verify,
+                 dropped)
 
 
 POSIX_CLASSES = {"alnum": "a-zA-Z0-9", "alpha": "a-zA-Z", "digit": "0-9",
