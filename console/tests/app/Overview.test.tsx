@@ -503,14 +503,7 @@ test("a merge from today shows its clock time alone while merges from before tod
 
 test("with more than three merges in a range, Merged lists the three newest and its N more link targets Runs with state merged and that range", async () => {
   const fetchImpl = weekFleet({
-    [DEMO]: [[
-      merged(44, "HOLO-44", on(14, 14, 40)),
-      merged(43, "HOLO-43", on(14, 14, 30)),
-      merged(42, "HOLO-42", on(14, 14, 20)),
-      merged(41, "HOLO-41", on(14, 14, 10)),
-      merged(40, "HOLO-40", on(13, 16, 0)),
-      merged(39, "HOLO-39", on(9, 11, 0)),
-    ]],
+    [DEMO]: [[...mergesOn(41, "HOLO", 4, on(14, 14, 40)), merged(40, "HOLO-40", on(13, 16, 0)), merged(39, "HOLO-39", on(9, 11, 0))]],
   });
 
   for (const { label, preset, more, hash, runsRange } of [
@@ -520,7 +513,7 @@ test("with more than three merges in a range, Merged lists the three newest and 
   ] as const) {
     await mountWeek("#/", fetchImpl);
     if (label !== "Today") await pickMergedRange(label);
-    expect(mergedTickets()).toEqual(["HOLO-44", "HOLO-43", "HOLO-42"]);
+    expect(mergedTickets()).toEqual(["HOLO-41", "HOLO-42", "HOLO-43"]);
     const link = within(mergedRegion()).getByRole("link", { name: more });
     expect(link.getAttribute("href")).toBe(`/${hash}`);
     await act(async () => {

@@ -14,7 +14,7 @@ import { STATE_ICONS, TONE_TEXT } from "../components/StateDot";
 import { WeekBars } from "../components/WeekBars";
 import { firstLoadLine, noticeLines, silentHosts, staleConsole, tokenWanted } from "../notices";
 import { useOverview } from "../overview";
-import { localMonday, useDayLedger, useMergedSince, usePeerList } from "../queries";
+import { dayAfter, localMonday, useDayLedger, useMergedSince, usePeerList } from "../queries";
 import { keepScope, OriginContext, PollDepsContext, useConsolePeers, type ScopeSearch } from "../scope";
 import type { Tone } from "../state";
 
@@ -25,12 +25,6 @@ const MERGED_RANGES = [
 ] as const;
 
 type MergedRange = (typeof MERGED_RANGES)[number]["value"];
-
-function mergedSince(now: number, back: number | null): number | null {
-  if (back == null) return null;
-  const day = new Date(now);
-  return new Date(day.getFullYear(), day.getMonth(), day.getDate() - back).getTime();
-}
 
 function Glyph({ children, className = "" }: { children: ReactNode; className?: string }) {
   return (
@@ -81,7 +75,7 @@ export function Overview() {
   const deps = useContext(PollDepsContext);
   const [range, setRange] = useState<MergedRange>("today");
   const picked = MERGED_RANGES.find((option) => option.value === range) ?? MERGED_RANGES[0];
-  const since = mergedSince(view.now, picked.back);
+  const since = picked.back == null ? null : dayAfter(new Date(view.now), -picked.back);
   const log = useDayLedger(view.hosts, view.now, deps);
   const week = useMergedSince(view.hosts, localMonday(view.now), deps.fetch);
   const ranged = useMergedSince(view.hosts, since, deps.fetch);

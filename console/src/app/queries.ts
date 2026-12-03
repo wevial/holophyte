@@ -343,7 +343,7 @@ export interface FindingsWindow {
 
 const RANGE_DAYS: Record<Exclude<FindingsRange, "7d">, number> = { "30d": 30, "90d": 90 };
 
-const dayAfter = (day: Date, days: number) => new Date(day.getFullYear(), day.getMonth(), day.getDate() + days).getTime();
+export const dayAfter = (day: Date, days: number) => new Date(day.getFullYear(), day.getMonth(), day.getDate() + days).getTime();
 
 function midnightOf(day: string): Date {
   const [year, month, date] = day.split("-").map(Number) as [number, number, number];
