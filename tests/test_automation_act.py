@@ -298,13 +298,12 @@ class ActTests(ActFixture):
     def test_a_pause_sent_during_a_slow_rerun_post_waits_and_commits(self):
         self.act("alpha")
         self.recorded_pass()
-        firing_id = self.only("alpha").id
         self.act_github.answer(
             self.paths["alpha"], f"EXEC BEFORE POST {RERUN_PATH}",
             "import time\ntime.sleep(90)\n")
         proc = subprocess.Popen(
-            [sys.executable, FACTORY, "--automation-firing", str(firing_id),
-             str(self.paths["alpha"])],
+            [sys.executable, FACTORY, "--automation-firing",
+             str(self.only("alpha").id), str(self.paths["alpha"])],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
             start_new_session=True)
         try:
@@ -488,9 +487,8 @@ class RerunTimeoutTests(ActFixture):
         self.assertLess(elapsed, 2.5)
 
     def test_rest_timeout_caps_a_retry_attempt_to_the_time_left(self):
-        marker = self.root / "attempt-1"
         elapsed = self.timed_post(
-            f"marker = Path({str(marker)!r})\n"
+            f"marker = Path({str(self.root / 'attempt-1')!r})\n"
             "if not marker.exists():\n"
             "    marker.write_text('1')\n"
             "    sys.exit(print('dial tcp 127.0.0.1:443: connection refused',"
