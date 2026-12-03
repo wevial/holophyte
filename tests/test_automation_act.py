@@ -10,6 +10,7 @@ import json
 import os
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -502,7 +503,7 @@ class RerunTimeoutTests(ActFixture):
         self.assertEqual(len(self.rerun_posts("alpha")), 2)
         self.assertLess(elapsed, 2.4)
 
-    def loopback_server(self, serve):
+    def loopback_server(self, serve, *, tls_context=None):
         release = threading.Event()
         served = threading.Event()
 
@@ -519,12 +520,45 @@ class RerunTimeoutTests(ActFixture):
                 pass
 
         server = HTTPServer(("127.0.0.1", 0), Handler)
+        if tls_context is not None:
+            server.socket = tls_context.wrap_socket(
+                server.socket, server_side=True)
         threading.Thread(target=server.serve_forever,
                          kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         self.addCleanup(release.set)
         return server, served
+
+    def loopback_tls(self):
+        config = self.root / "loopback-tls.cnf"
+        cert = self.root / "loopback-tls.pem"
+        key = self.root / "loopback-tls.key"
+        config.write_text(
+            "[req]\n"
+            "distinguished_name = dn\n"
+            "x509_extensions = v3\n"
+            "prompt = no\n"
+            "[dn]\n"
+            "CN = 127.0.0.1\n"
+            "[v3]\n"
+            "basicConstraints = critical, CA:TRUE\n"
+            "keyUsage = critical, digitalSignature, keyEncipherment,"
+            " keyCertSign\n"
+            "extendedKeyUsage = serverAuth\n"
+            "subjectKeyIdentifier = hash\n"
+            "authorityKeyIdentifier = keyid:always\n"
+            "subjectAltName = IP:127.0.0.1\n"
+        )
+        ran = subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048",
+             "-keyout", str(key), "-out", str(cert),
+             "-days", "1", "-nodes", "-config", str(config)],
+            capture_output=True, text=True)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certfile=str(cert), keyfile=str(key))
+        return context, cert
 
     def token_env(self, **extra):
         return {"GH_TOKEN": "ghp-timeout-test",
@@ -580,6 +614,42 @@ class RerunTimeoutTests(ActFixture):
         elapsed = self.token_post(stall_error, 0.25,
                                   r"\(503\): timed out in 0\.25s")
         self.assertLess(elapsed, 1.0)
+
+    def test_rest_timeout_completes_a_bounded_https_token_post(self):
+        received = []
+        response_body = b'{"status": "queued"}'
+
+        def ok(handler, _release):
+            length = int(handler.headers.get("Content-Length") or 0)
+            body = handler.rfile.read(length) if length else b""
+            received.append((handler.command, handler.path,
+                             handler.headers.get("Authorization"), body))
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(response_body)))
+            handler.end_headers()
+            handler.wfile.write(response_body[:11])
+            handler.wfile.flush()
+            handler.wfile.write(response_body[11:])
+            handler.wfile.flush()
+
+        tls_context, cert = self.loopback_tls()
+        server, served = self.loopback_server(ok, tls_context=tls_context)
+        with patch.object(github.shutil, "which", return_value=None), \
+                patch.object(
+                    github, "API",
+                    f"https://127.0.0.1:{server.server_address[1]}"), \
+                patch.dict(os.environ, self.token_env(
+                    SSL_CERT_FILE=str(cert))):
+            answer = github.rest(SimpleNamespace(), self.PULL, "POST",
+                                 RERUN_PATH, {"enable_debug_logging": True},
+                                 timeout=5.0)
+        self.assertTrue(served.is_set())
+        self.assertEqual(answer, {"status": "queued"})
+        self.assertEqual(received, [
+            ("POST", f"/{RERUN_PATH}", "Bearer ghp-timeout-test",
+             b'{"enable_debug_logging": true}'),
+        ])
 
     def test_rest_timeout_bounds_a_slow_https_proxy_connect(self):
         release = threading.Event()
