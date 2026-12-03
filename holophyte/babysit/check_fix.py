@@ -48,11 +48,10 @@ class CheckFix:
 
 
 def rerun_failed_jobs(target, pull, workflow_run_id, *, timeout=None):
-    path = (f"repos/{pull.owner}/{pull.name}/actions/runs"
-            f"/{workflow_run_id}/rerun-failed-jobs")
-    if timeout is None:
-        return github.rest(target, pull, "POST", path)
-    return github.rest(target, pull, "POST", path, timeout=timeout)
+    return github.rest(target, pull, "POST",
+                       f"repos/{pull.owner}/{pull.name}/actions/runs"
+                       f"/{workflow_run_id}/rerun-failed-jobs",
+                       timeout=timeout)
 
 
 def log_tail(log):

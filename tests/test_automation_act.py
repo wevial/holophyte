@@ -305,7 +305,7 @@ class ActTests(ActFixture):
         proc = subprocess.Popen(
             [sys.executable, FACTORY, "--automation-firing", str(firing_id),
              str(self.paths["alpha"])],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
             start_new_session=True)
         try:
             deadline = time.monotonic() + 30
@@ -329,7 +329,6 @@ class ActTests(ActFixture):
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
             proc.wait(timeout=5)
-            proc.stdout.close()
             proc.stderr.close()
 
         self.assertEqual(self.pauses("alpha"),

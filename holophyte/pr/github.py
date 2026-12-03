@@ -66,10 +66,6 @@ class MergeRefused(Exception):
     pass
 
 
-class _GhTimeout(InfraFailure):
-    pass
-
-
 @dataclass(frozen=True)
 class PullRequest:
     host: str
@@ -634,7 +630,9 @@ def _gh_output(target, host, method, path, payload, accept=JSON, flags=(),
         body = json.dumps(payload)
     end = None if timeout is None else time.monotonic() + timeout
     for wait in (*GH_RETRY_S, None):
-        r = _gh_attempt(target, argv, body, path, timeout, end)
+        r = (_gh_run(target, argv, body, path) if end is None else
+             _gh_run(target, argv, body, path,
+                     timeout=end - time.monotonic(), bound=timeout))
         if not r.returncode:
             return r.stdout
         if wait is None or not _never_connected(r.stderr):
@@ -649,19 +647,6 @@ def _gh_output(target, host, method, path, payload, accept=JSON, flags=(),
     raise InfraFailure(f"{GH} api {path} failed: {detail or 'no output'}")
 
 
-def _gh_attempt(target, argv, body, path, timeout, end):
-    if end is None:
-        return _gh_run(target, argv, body, path)
-    left = end - time.monotonic()
-    if left <= 0:
-        raise InfraFailure(f"{GH} api {path} did not answer in {timeout:g}s")
-    try:
-        return _gh_run(target, argv, body, path, timeout=left)
-    except _GhTimeout:
-        raise InfraFailure(f"{GH} api {path} did not answer in"
-                           f" {timeout:g}s") from None
-
-
 def _graphql_errors(stdout):
     try:
         answer = json.loads(stdout)
@@ -670,15 +655,18 @@ def _graphql_errors(stdout):
     return isinstance(answer, dict) and bool(answer.get("errors"))
 
 
-def _gh_run(target, argv, body, path, timeout=None):
+def _gh_run(target, argv, body, path, timeout=None, bound=None):
     limit = PR_TIMEOUT if timeout is None else timeout
+    shown = limit if bound is None else bound
+    message = f"{GH} api {path} did not answer in {shown:g}s"
+    if limit <= 0:
+        raise InfraFailure(message)
     try:
         return subprocess.run(argv, cwd=target.path, input=body or "",
                               capture_output=True, text=True,
                               timeout=limit)
     except subprocess.TimeoutExpired:
-        raise _GhTimeout(f"{GH} api {path} did not answer in"
-                         f" {limit:g}s") from None
+        raise InfraFailure(message) from None
 
 
 def _never_connected(stderr):
