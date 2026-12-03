@@ -1,9 +1,11 @@
 """A review round's blast-radius tier: set from the diff, raised, never lowered."""
 import fnmatch
+import io
 import json
 import os
 import re
 import subprocess
+import tokenize
 from dataclasses import dataclass
 
 import store
@@ -142,6 +144,18 @@ def _statement(lines, lineno):
     return " ".join(parts).replace("(", " (", 1)
 
 
+def _from_lines(text):
+    lines = set()
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(text).readline):
+            if (token.type == tokenize.NAME and token.string == "from"
+                    and not token.line[:token.start[1]].strip()):
+                lines.add(token.start[0])
+    except (tokenize.TokenError, SyntaxError):
+        pass
+    return lines
+
+
 def _record_imports(found, modules, names, source):
     for module in names & modules.keys():
         if modules[module] != source:
@@ -156,20 +170,21 @@ def importers(root, sha, modules):
         raise subprocess.CalledProcessError(run.returncode, run.args,
                                             run.stdout, run.stderr)
     found = {path: set() for path in modules.values()}
-    parents = {name.rpartition(".")[0] for name in modules if "." in name}
+    targets = modules.keys() | {name.rpartition(".")[0]
+                                for name in modules if "." in name}
     pending = {}
     for record in run.stdout.split("\n"):
         name, _, rest = record.partition("\0")
         lineno, _, line = rest.partition("\0")
         source = name.partition(":")[2]
-        _record_imports(found, modules, imported(line, source), source)
         if lineno.isdigit() and (package := _open_from_package(line, source)):
-            _record_imports(found, modules, {package}, source)
-            if package in parents:
+            if package in targets:
                 pending.setdefault(source, []).append(int(lineno))
+        else:
+            _record_imports(found, modules, imported(line, source), source)
     for source, text in _read_blobs(root, sha, pending):
         lines = text.split("\n")
-        for lineno in pending[source]:
+        for lineno in _from_lines(text).intersection(pending[source]):
             _record_imports(found, modules,
                             imported(_statement(lines, lineno), source), source)
     return found

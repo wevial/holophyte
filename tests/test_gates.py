@@ -499,6 +499,52 @@ class ImportingTestsTests(unittest.TestCase):
                       if call.args[0][:2] in (["git", "cat-file"], ["git", "show"])]
         self.assertEqual(blob_reads, [["git", "cat-file", "--batch"]])
 
+    def test_a_quoted_multiline_import_does_not_displace_an_importer_at_the_cap(self):
+        self.add_test("test_00_quoted", "pkg.b", label="quoted", preamble=(
+            'EXAMPLE = """\nfrom pkg import (\n    a,\n)\n"""\n'
+            "INLINE = '''\nfrom pkg import (a,\n    b,\n)\n'''\n"))
+        for index in range(1, 10):
+            self.write(f"tests/test_{index:02}.py", (
+                "import unittest\nimport pkg.a\n\n\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_value(self):\n"
+                f"        with open({str(self.log)!r}, 'a') as log:\n"
+                f"            log.write('imp{index:02}\\n')\n"
+                "        self.assertTrue(hasattr(pkg.a, 'VALUE'))\n"))
+        self.onto_main()
+        self.change_a(2)
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("test_a", self.ran())
+        self.assertNotIn("quoted", self.ran())
+        self.assertIn("FAIL: test_value (test_a.T.test_value)", out)
+
+    def test_a_quoted_multiline_package_import_does_not_run_when_init_changes(self):
+        self.write("pkg/__init__.py", "VALUE = 1\n")
+        self.add_test("test_quoted_init", "pkg.b", label="quoted_init", preamble=(
+            'SPACED = """\nfrom pkg import (\n    VALUE,\n)\n"""\n'
+            'COMPACT = """\nfrom pkg import(\n    VALUE,\n)\n"""\n'))
+        self.onto_main()
+        self.write("pkg/__init__.py", "VALUE = 2\n")
+        self.git("commit", "-q", "-am", "change pkg.__init__")
+        ok, out = self.gate()
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), ["test_unrelated"])
+
+    def test_a_multiline_importer_after_triple_quotes_or_before_syntax_error_runs(self):
+        self.add_test(
+            "test_a", "a", label="after_quotes",
+            import_stmt='MARKER = \'"""\'\n# """\nfrom pkg import (\n    a,\n)')
+        self.write("tests/test_broken_multiline.py",
+                   "from pkg import (\n    a,\n)\n\ndef broken(:\n")
+        self.onto_main()
+        self.change_a("1  # touched")
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertEqual(set(self.ran()), {"after_quotes", "test_unrelated"})
+        self.assertIn("test_broken_multiline.py", out)
+        self.assertIn("SyntaxError", out)
+
 
 class MergeLockTests(unittest.TestCase):
     def setUp(self):
