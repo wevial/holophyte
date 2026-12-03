@@ -1,6 +1,7 @@
 """A babysit covering review that asks for new changes gets an automatic fix round."""
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -23,14 +24,30 @@ def changes(finding):
                  "VERDICT: REQUEST_CHANGES")
 
 
+def json_changes(*findings):
+    return Reply(json.dumps({
+        "verdict": "REQUEST_CHANGES",
+        "criteria": [
+            {"id": "C1", "status": "met", "reason": "covered",
+             "witness": "tests/test_thing.py::test_it_works"},
+        ],
+        "findings": list(findings),
+        "follow_ups": [],
+        "scope": [{"path": "scripted-5.txt", "status": "needed",
+                   "reason": "the scripted fix"}],
+        "refuted": [],
+    }))
+
+
 class CoveringFixRoundTests(cases.BabysitHelpers, MergeModeFixture):
 
-    def rejected_fix(self, merge, *after):
+    def rejected_fix(self, merge, *after, review=None):
         self.configure('[merge]\nmode = "pr"\n' + merge)
         self.fake_route(states=[self.pr_state([self.DEFECT]), self.pr_state()])
         return self.loop(Commit("the scripted work"), APPROVE, Idle(""),
                          Reply("THREAD 1: ADDRESS -- a real crash"),
-                         Commit("fix: default load()"), changes(NEW_FINDING),
+                         Commit("fix: default load()"),
+                         review or changes(NEW_FINDING),
                          *after, provider=self.provider())[0]
 
     def automatic_rounds(self):
@@ -102,6 +119,49 @@ class CoveringFixRoundTests(cases.BabysitHelpers, MergeModeFixture):
                          [("awaiting_merge_approval", fixed)])
         self.assertEqual(self.automatic_rounds(), 1)
         self.assertFalse(self.merges())
+
+    def test_json_covering_review_keeps_code_path_and_drops_description(self):
+        code_message = "drops the missing contract guard."
+        description_message = "The pull request summary omits the contract route."
+        review = json_changes(
+            {"path": "app/(client)/contracts/[id]/page.tsx", "line": 12,
+             "severity": "p1", "category": "correctness", "target": "code",
+             "message": code_message},
+            {"path": None, "line": None, "severity": "p2", "category": "docs",
+             "target": "description", "message": description_message},
+        )
+        fake = self.rejected_fix('approve = "auto"\n',
+                                 Commit("fix: guard missing contract"),
+                                 APPROVE, Idle("Updated summary."),
+                                 review=review)
+
+        self.assertEqual(fake.roles[4:7], ["implement", "review", "implement"])
+        fix_note = fake.turns[6].goal.partition(
+            "Fix note from the review of the fix at")[2]
+        self.assertIn(
+            f"Fix app/(client)/contracts/[id]/page.tsx:12 \u2014 {code_message}",
+            fix_note)
+        self.assertNotIn(description_message, fix_note)
+        self.assertNotIn(description_message, fake.turns[6].goal)
+        self.assertEqual(self.automatic_rounds(), 1)
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
+    def test_json_code_finding_quoting_description_tag_stays_in_fix_note(self):
+        code_message = 'path: "PR description" is matched without a closing quote.'
+        review = json_changes(
+            {"path": "app/(client)/contracts/[id]/page.tsx", "line": 12,
+             "severity": "p1", "category": "correctness", "target": "code",
+             "message": code_message},
+        )
+        fake = self.rejected_fix('approve = "auto"\n',
+                                 Commit("fix: match closing quote"),
+                                 APPROVE, Idle(""), review=review)
+
+        fix_note = fake.turns[6].goal.partition(
+            "Fix note from the review of the fix at")[2]
+        self.assertIn(
+            f"Fix app/(client)/contracts/[id]/page.tsx:12 \u2014 {code_message}",
+            fix_note)
 
 
 if __name__ == "__main__":

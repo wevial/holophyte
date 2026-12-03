@@ -12,7 +12,7 @@ from holophyte.agents.roles import agent_route
 from holophyte.redact import safe_print as print
 from holophyte.review import review_runner
 from holophyte.review.criterion_ids import numbered
-from holophyte.review.json_reply import json_reply
+from holophyte.review.json_reply import json_reply, stored_findings
 from holophyte.review.reply_parsing import (
     criteria_findings,
     criteria_statuses,
@@ -207,6 +207,12 @@ def _ending_of(conn, run_id):
     return None, None
 
 
+def _review_findings(reply, replied):
+    if replied is not None:
+        return stored_findings(replied["findings"]) or [raw_finding(reply)]
+    return parse_findings(reply)
+
+
 def record_round(target, conn, run_id, rnd, role, reply, verify_cmd, ok, out,
                  started_at=None, criteria=(), root=None, route=None,
                  prior_reply="", structured_findings=None, approved_range=None,
@@ -217,10 +223,11 @@ def record_round(target, conn, run_id, rnd, role, reply, verify_cmd, ok, out,
     verdicts = (review_runner.REVIEW_VERDICTS if role == "review"
                 else review_runner.ADJUDICATION_VERDICTS)
     verdict = round_verdict(reply, verdicts)
+    replied = json_reply(reply)
     if verdict == "error":
         findings = [raw_finding(reply)]
     elif verdict == "changes_requested" and role == "review":
-        findings = parse_findings(reply)
+        findings = _review_findings(reply, replied)
     else:
         findings = []
     if structured_findings is not None:
@@ -254,7 +261,7 @@ def record_round(target, conn, run_id, rnd, role, reply, verify_cmd, ok, out,
                                   verification_results=results,
                                   started_at=started_at,
                                   ended_at=int(time() * 1000),
-                                  reply=json_reply(reply))
+                                  reply=replied)
         if then is not None:
             then()
 

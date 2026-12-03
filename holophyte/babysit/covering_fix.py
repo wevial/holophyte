@@ -114,6 +114,12 @@ def _code_goal(conn, run_id, pull, ticket, verdict, label, note):
 def _code_findings(findings):
     code = []
     for finding in findings:
+        target = finding.get("target")
+        if target == "description":
+            continue
+        if target is not None:
+            code.append(finding)
+            continue
         message = str(finding.get("message", ""))
         kept = without_description_items(message)
         if kept == message:

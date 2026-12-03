@@ -4,11 +4,13 @@ import shlex
 from pathlib import Path
 
 from holophyte.agents.agent_output import AgentOutput
+from holophyte.redact import redact_document
 from holophyte.review.briefs import REFUTED_CLOSE, REFUTED_OPEN
 from holophyte.review.reply_parsing import (
     UNPARSED_PATH,
     WORKSPACE_PREFIXES,
     parse_findings,
+    unparsed_path,
 )
 
 SCHEMA_FILE = Path(__file__).with_name("review_reply.schema.json")
@@ -17,6 +19,7 @@ CONSOLIDATED_SCHEMA_FILE = Path(__file__).with_name(
     "consolidated_reply.schema.json")
 
 TARGET_FIELD = "target"
+DESCRIBED = "PR description"
 
 TOKEN_COUNT_TAIL_RE = re.compile(r"\s*(?:tokens used\s+[\d,]+\s*)?")
 
@@ -301,6 +304,24 @@ def read_reply(reply):
 
 def json_reply(reply):
     return getattr(reply, "json_reply", None)
+
+
+def stored_findings(findings):
+    stored = []
+    for finding in findings:
+        message = message_line(finding["message"])
+        path = (DESCRIBED if finding["target"] == "description" else
+                candidate_path(kept_line(finding["path"])))
+        entry = {"path": path or unparsed_path(message),
+                 "severity": finding["severity"], "message": message,
+                 "category": finding["category"],
+                 "target": finding["target"]}
+        if finding["line"] is not None and finding["line"] > 0:
+            entry["line"] = finding["line"]
+        if "raised_by" in finding:
+            entry["raised_by"] = finding["raised_by"]
+        stored.append(entry)
+    return redact_document(stored)
 
 
 def record_format(conn, run_id, reply_format, review_round):
