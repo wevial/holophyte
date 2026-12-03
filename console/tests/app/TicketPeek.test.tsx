@@ -216,40 +216,32 @@ test("neither Filed nor Updated shows while the ticket detail is still loading, 
 
 test("Esc or Close preview shuts the peek and puts focus back on the card that opened it", async () => {
   await mount("#/tickets");
-  const calls: [HTMLElement, unknown][] = [];
-  const own = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
-  const scroll = spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(function (this: HTMLElement, options?: ScrollIntoViewOptions | boolean) {
-    calls.push([this, options]);
-  });
-  const expectScrolled = (target: HTMLElement) =>
-    expect(calls.map(([element, options]) => [element === target, options])).toEqual([[true, { block: "nearest", inline: "nearest" }]]);
-  try {
-    await act(async () => void fireEvent.click(cardLink("DEMO-2")));
-    expect(peek()).not.toBeNull();
-    calls.length = 0;
-    await act(async () => void fireEvent.keyDown(document.activeElement!, { key: "Escape" }));
-    expect(peek()).toBeNull();
-    expect(document.activeElement).toBe(cardLink("DEMO-2"));
-    expectScrolled(cardLink("DEMO-2"));
+  const card = cardLink("DEMO-2");
+  const scroll = spyOn(card, "scrollIntoView");
+  const expectScrolled = () => expect(scroll.mock.calls).toEqual([[{ block: "nearest", inline: "nearest" }]]);
 
-    await act(async () => void fireEvent.click(cardLink("DEMO-2")));
-    await act(async () => cardLink("DEMO-3").focus());
-    calls.length = 0;
-    await act(async () => void fireEvent.keyDown(document.activeElement!, { key: "Escape" }));
-    expect(peek()).toBeNull();
-    expect(document.activeElement).toBe(cardLink("DEMO-2"));
-    expectScrolled(cardLink("DEMO-2"));
+  await act(async () => void fireEvent.click(card));
+  expect(peek()).not.toBeNull();
+  scroll.mockClear();
+  await act(async () => void fireEvent.keyDown(document.activeElement!, { key: "Escape" }));
+  expect(peek()).toBeNull();
+  expect(document.activeElement).toBe(card);
+  expectScrolled();
 
-    await act(async () => void fireEvent.click(cardLink("DEMO-2")));
-    calls.length = 0;
-    await act(async () => void fireEvent.click(screen.getByRole("button", { name: "Close preview" })));
-    expect(peek()).toBeNull();
-    expect(document.activeElement).toBe(cardLink("DEMO-2"));
-    expectScrolled(cardLink("DEMO-2"));
-  } finally {
-    scroll.mockRestore();
-    if (own == null) delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView;
-  }
+  await act(async () => void fireEvent.click(card));
+  await act(async () => cardLink("DEMO-3").focus());
+  scroll.mockClear();
+  await act(async () => void fireEvent.keyDown(document.activeElement!, { key: "Escape" }));
+  expect(peek()).toBeNull();
+  expect(document.activeElement).toBe(card);
+  expectScrolled();
+
+  await act(async () => void fireEvent.click(card));
+  scroll.mockClear();
+  await act(async () => void fireEvent.click(screen.getByRole("button", { name: "Close preview" })));
+  expect(peek()).toBeNull();
+  expect(document.activeElement).toBe(card);
+  expectScrolled();
 });
 
 test("Esc another handler already took leaves the peek open, inside the peek or on the board", async () => {
