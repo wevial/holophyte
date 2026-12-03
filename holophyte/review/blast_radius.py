@@ -105,45 +105,40 @@ def imported(line, source):
 
 
 def _open_from_package(line, source):
-    found = FROM_RE.match(line)
-    if not found:
+    if not (found := FROM_RE.match(line)):
         return None
     head = found.group(2).split("#", 1)[0]
-    if "(" in head and ")" not in head:
-        return _absolute(found.group(1), source)
-    return None
+    return (_absolute(found.group(1), source)
+            if "(" in head and ")" not in head else None)
 
 
 def _read_blobs(root, sha, paths):
     if not paths:
-        return {}
-    specs = "".join(f"{sha}:{path}\n" for path in paths).encode()
+        return
     raw = subprocess.run(
-        ["git", "cat-file", "--batch"],
-        cwd=root, input=specs, capture_output=True, check=True).stdout
-    blobs, pos = {}, 0
+        ["git", "cat-file", "--batch"], cwd=root,
+        input="".join(f"{sha}:{path}\n" for path in paths).encode(),
+        capture_output=True, check=True).stdout
+    pos = 0
     for path in paths:
-        end = raw.find(b"\n", pos)
-        if end < 0:
+        if (end := raw.find(b"\n", pos)) < 0:
             break
         parts = raw[pos:end].split(b" ")
         pos = end + 1
         if len(parts) == 3 and parts[2].isdigit():
             size = int(parts[2])
             if parts[1] == b"blob":
-                blobs[path] = raw[pos:pos + size].decode("utf-8", "replace")
+                yield path, raw[pos:pos + size].decode("utf-8", "replace")
             pos += size + 1
-    return blobs
 
 
 def _statement(lines, lineno):
     parts = []
     for raw in lines[lineno - 1:]:
-        part = raw.split("#", 1)[0]
-        if ")" in part:
-            parts.append(part.split(")", 1)[0] + ")")
+        before, close, _ = raw.split("#", 1)[0].partition(")")
+        parts.append(before + close)
+        if close:
             break
-        parts.append(part)
     return " ".join(parts)
 
 
@@ -170,7 +165,7 @@ def importers(root, sha, modules):
         _record_imports(found, modules, line, source)
         if lineno.isdigit() and _open_from_package(line, source) in parents:
             pending.setdefault(source, []).append(int(lineno))
-    for source, text in _read_blobs(root, sha, pending).items():
+    for source, text in _read_blobs(root, sha, pending):
         lines = text.split("\n")
         for lineno in pending[source]:
             _record_imports(found, modules, _statement(lines, lineno), source)
