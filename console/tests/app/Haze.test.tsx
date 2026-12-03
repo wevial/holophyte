@@ -339,7 +339,6 @@ test("a moving lava runs less than a second of simulation on mount, then finishe
 
 test("a still lava finishes its full warm-up before mount returns, with Motion off or reduced motion", () => {
   const threeSecondDraws = lavaAdvanceDraws(3);
-  const held = heldFrames();
   let still: lava.LavaHandle | undefined;
   let reduced: lava.LavaHandle | undefined;
   let media: ReturnType<typeof spyOn> | undefined;
@@ -368,7 +367,6 @@ test("a still lava finishes its full warm-up before mount returns, with Motion o
     media?.mockRestore();
     still?.destroy();
     reduced?.destroy();
-    held.restore();
   }
 });
 

@@ -94,11 +94,8 @@ export function mount(container: HTMLElement, { transparent = false, ...opts }: 
 
   const aspect = () => (canvas.clientWidth || 1) / (canvas.clientHeight || 1);
   const layout = () => `${config.seed}|${config.amount}`;
-  const still = () => reducedMotion.matches || !config.motion;
   let filled = '';
   let warmupOwed = 0;
-  let reveal = still() ? 1 : 0;
-  let grainClock = 0;
 
   const finishWarmup = () => {
     if (warmupOwed <= 0) return;
@@ -110,17 +107,15 @@ export function mount(container: HTMLElement, { transparent = false, ...opts }: 
     filled = layout();
     fluid.fill(config.seed, aspect(), Math.min(Math.max(config.amount, 0.03), 0.4));
     warmupOwed = WARMUP_S;
-    if (still()) {
-      finishWarmup();
-    } else {
-      reveal = 0;
-    }
   };
   refill();
 
+  let reveal = reducedMotion.matches || !config.motion ? 1 : 0;
+  let grainClock = 0;
+
   function frame(dt: number, rawDtMs: number) {
     if (layout() !== filled || fluid.needsFill(aspect())) refill();
-    if (still()) {
+    if (reducedMotion.matches || !config.motion) {
       // One static frame: redraw only when the config or size changes.
       finishWarmup();
       reveal = 1;
@@ -130,7 +125,7 @@ export function mount(container: HTMLElement, { transparent = false, ...opts }: 
     } else if (warmupOwed > 0) {
       drawn = '';
       const slice = Math.min(warmupOwed, WARMUP_SLICE_S);
-      warmupOwed = Math.max(0, warmupOwed - slice);
+      warmupOwed -= slice;
       fluid.advance(slice, config.heat);
       reveal = 0;
     } else {
