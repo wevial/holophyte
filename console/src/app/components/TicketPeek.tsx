@@ -1,8 +1,9 @@
 import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import { Dialog, DialogClose, DialogContent, DialogTitle } from "@ui-sdk/react/dialog";
+import type { RevisionStamp, TicketDetail } from "../../lib/contract.gen";
 import { criteriaRows } from "../../lib/criteria";
-import { formatAge } from "../../lib/format";
+import { formatAge, formatShortDate } from "../../lib/format";
 import { summaryOf } from "../../lib/ticket";
 import { useRun, useTicket } from "../queries";
 import { keepScope, PollDepsContext, useConsolePeers } from "../scope";
@@ -57,10 +58,24 @@ export function Fact({ label, children }: { label: string; children: ReactNode }
 
 export const NUMBER = "font-mono text-[13px] font-medium tabular-nums";
 
+function revisionStamps(revisions: readonly RevisionStamp[]): { filed: number; updated: number | null } | null {
+  if (revisions.length === 0) return null;
+  const ordered = [...revisions].sort((a, b) => a.revision - b.revision);
+  return { filed: ordered[0]!.at, updated: ordered.length > 1 ? ordered.at(-1)!.at : null };
+}
+
+function Stamp({ at, now }: { at: number; now: number }) {
+  return (
+    <span className={NUMBER}>
+      <time dateTime={new Date(at).toISOString()}>{formatShortDate(at, now)}</time>
+      <span className="text-ink-3"> · {formatAge(now - at)} ago</span>
+    </span>
+  );
+}
+
 /** Blank while `/tickets/KEY` loads; the run's standings fill in as they land. */
-function Contract({ card }: { card: TicketCard }) {
+function Contract({ card, ticket, isSuccess }: { card: TicketCard; ticket: TicketDetail | null | undefined; isSuccess: boolean }) {
   const deps = useContext(PollDepsContext);
-  const { data: ticket, isSuccess } = useTicket(card.base, card.key, deps);
   const runId = ticket?.run ?? null;
   const run = useRun(runId == null ? null : card.base, runId, deps);
   if (!isSuccess) return null;
@@ -126,6 +141,9 @@ export function TicketPeek({
   now: number;
   onClose: () => void;
 }) {
+  const deps = useContext(PollDepsContext);
+  const { data: ticket, isSuccess } = useTicket(card.base, card.key, deps);
+  const stamps = isSuccess && ticket != null ? revisionStamps(ticket.revisions) : null;
   const { before, contentRef } = useNoCloseWatcher(true);
   const close = useRef<HTMLButtonElement>(null);
   const previousCard = useRef(card.id);
@@ -186,6 +204,16 @@ export function TicketPeek({
           <Ask card={card} now={now} />
           <dl className="mt-4 grid grid-cols-[90px_minmax(0,1fr)] items-baseline gap-x-3 gap-y-1.5">
             <Fact label="Project">{card.project}</Fact>
+            {stamps != null && (
+              <Fact label="Filed">
+                <Stamp at={stamps.filed} now={now} />
+              </Fact>
+            )}
+            {stamps?.updated != null && (
+              <Fact label="Updated">
+                <Stamp at={stamps.updated} now={now} />
+              </Fact>
+            )}
             <Fact label="Time box">{card.timeBoxMs == null ? "none" : <span className={NUMBER}>{formatAge(card.timeBoxMs)}</span>}</Fact>
             <Fact label="Run">
               {card.runId == null ? (
@@ -200,7 +228,7 @@ export function TicketPeek({
               )}
             </Fact>
           </dl>
-          <Contract key={card.id} card={card} />
+          <Contract key={card.id} card={card} ticket={ticket} isSuccess={isSuccess} />
         </div>
       </DialogContent>
     </Dialog>
