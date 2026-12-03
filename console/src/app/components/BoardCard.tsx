@@ -64,7 +64,8 @@ export function BoardCard({
         event.preventDefault();
         onOpen(card);
       }}
-      className="block text-inherit no-underline"
+      onFocus={(event) => event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" })}
+      className="block scroll-m-3 scroll-mt-14 text-inherit no-underline"
     >
       <article
         data-look={look}
