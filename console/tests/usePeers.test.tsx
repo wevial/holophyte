@@ -131,7 +131,7 @@ test("a peer whose /status fails immediately does not wait for a slow /attention
   });
 });
 
-test("a peer whose /attention fails with 503 while /status is stalled reports the attention failure promptly without waiting for the /status deadline", async () => {
+test("a peer whose /attention fails with 503 while /status is stalled reports the attention failure promptly without waiting for timers or the /status deadline", async () => {
   const PEER = "http://second:7710";
   const good = peersFetch(ORIGIN, {
     [ORIGIN]: { status: working, attention: NO_ATTENTION },
@@ -162,13 +162,28 @@ test("a peer whose /attention fails with 503 while /status is stalled reports th
     return good(url, init);
   };
 
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const heldTimers = new Map<number, () => void>();
+  let nextTimerId = 1;
+  globalThis.setTimeout = ((fn: TimerHandler) => {
+    const id = nextTimerId++;
+    if (typeof fn === "function") heldTimers.set(id, fn as () => void);
+    return id as unknown as ReturnType<typeof setTimeout>;
+  }) as unknown as typeof setTimeout;
+  globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+    heldTimers.delete(id as unknown as number);
+  }) as unknown as typeof clearTimeout;
+
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const poll = pollPeers(ORIGIN, [], { fetch: stalledStatusFetch }, 2_000, unchecked);
+  const late: PollResult<{ status: Status; attention: Attention; host: HostStatus; hostAttention: Attention }>[] = [];
+  const poll = pollPeers(ORIGIN, [], { fetch: stalledStatusFetch }, 2_000, unchecked, (updated) => late.push(updated));
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("pollPeers waited for stalled /status")), 200);
+    timer = realSetTimeout(() => reject(new Error("pollPeers waited for a timer or stalled /status")), 200);
   });
   try {
     const results = await Promise.race([poll, timeout]);
+    expect(heldTimers.size).toBe(0);
     expect(statusStarted).toBe(true);
     expect(statusSettled).toBe(false);
     expect(results).toEqual([
@@ -181,9 +196,23 @@ test("a peer whose /attention fails with 503 while /status is stalled reports th
         error: `${PEER}/attention answered 503`,
       }),
     ]);
+    releaseStatus?.(Response.json({ ...working, host: "second", project: "/srv/dev/second" }));
+    await new Promise((resolve) => realSetTimeout(resolve, 10));
+    expect(late).toEqual([
+      expect.objectContaining({
+        address: "second:7710",
+        base: PEER,
+        ok: false,
+        status: 503,
+        error: `${PEER}/attention answered 503`,
+        project: "/srv/dev/second",
+      }),
+    ]);
   } finally {
-    if (timer != null) clearTimeout(timer);
-    releaseStatus?.(Response.json(working));
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    if (timer != null) realClearTimeout(timer);
+    if (!statusSettled) releaseStatus?.(Response.json(working));
   }
   await new Promise((resolve) => setTimeout(resolve, 0));
 });
@@ -302,7 +331,7 @@ test("an /attention 401 is reported when /status returns JSON that fails schema 
   }
 });
 
-test("when /attention fails with 503 before a pending /status returns 401 ahead of the zero-delay timer, pollPeers preserves the attention 503 instead of triggering token handling", async () => {
+test("when /attention fails with 503 before a pending /status returns 401, pollPeers preserves the attention 503 instead of triggering token handling", async () => {
   const PEER = "http://second:7710";
   const good = peersFetch(ORIGIN, {
     [ORIGIN]: { status: working, attention: NO_ATTENTION },

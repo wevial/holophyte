@@ -475,12 +475,25 @@ function hasUnnamedProject(host: HostRecord<PollBodies>, project?: string): bool
 }
 
 /** Each host's `/shipped` page: `rows` from answering queries only, `known`
- *  including last good pages retained across a refresh failure, whether any
- *  host has answered, and whether every asked host completed its first read. */
+ *  including last good pages retained across a refresh failure, `failedBases`
+ *  naming asked hosts whose latest read failed, whether any host has answered,
+ *  whether every asked host completed its first read, whether host roots and
+ *  unnamed registry entries in scope are complete, and whether Today's read is
+ *  complete. */
 export function useTodayShipped(
   hosts: HostRecord<PollBodies>[],
   fetch: Fetch,
-): { rows: ShippedRow[]; known: ShippedRow[]; answered: boolean; settled: boolean } {
+  project?: string,
+  fleet: HostRecord<PollBodies>[] = hosts,
+): {
+  rows: ShippedRow[];
+  known: ShippedRow[];
+  failedBases: Set<string>;
+  answered: boolean;
+  settled: boolean;
+  rootsComplete: boolean;
+  complete: boolean;
+} {
   const asked = hosts.filter((host) => !isHostRoot(host));
   const path = shippedUrl("", SHIPPED_PAGE, undefined, "merged");
   const results = useQueries({
@@ -499,11 +512,21 @@ export function useTodayShipped(
     const data = results[index]?.data;
     return data ? tagRows(host, data.rows) : [];
   });
+  const failedBases = new Set(
+    asked
+      .filter((_, index) => results[index]?.status === "error")
+      .map((host) => host.base),
+  );
+  const rootsComplete = hosts.every((host) => !isHostRoot(host) || isConfirmedProjectless(host))
+    && fleet.every((host) => !hasUnnamedProject(host, project));
   return {
     rows,
     known,
+    failedBases,
     answered: results.some((result) => result.data !== undefined),
     settled: hosts.length > 0 && results.every((result) => result.isFetched),
+    rootsComplete,
+    complete: hosts.length > 0 && rootsComplete && results.every((result) => result.status === "success"),
   };
 }
 

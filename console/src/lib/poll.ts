@@ -228,31 +228,21 @@ function settleRoot(statusPromise: Promise<Settled>, attentionPromise: Promise<S
   return new Promise<RootOutcome>((resolve) => {
     let status: Settled | undefined;
     let attention: Settled | undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
     let done = false;
-    const finish = () => {
+    const finish = (outcome: RootOutcome) => {
       if (done) return;
       done = true;
-      if (timer != null) clearTimeout(timer);
-      if (status == null) {
-        resolve({ kind: "failed", reason: (attention as { ok: false; reason: unknown }).reason, statusPending: true });
-        return;
-      }
-      if (!status.ok) {
-        const reason = attention != null && !attention.ok ? attention.reason : status.reason;
-        resolve({ kind: "failed", reason, statusPending: false });
-        return;
-      }
-      resolve({ kind: "both", status: status.value, attention: attention! });
+      resolve(outcome);
     };
     void statusPromise.then((result) => {
       status = result;
-      if (!result.ok || attention != null) finish();
+      if (!result.ok) finish({ kind: "failed", reason: result.reason, statusPending: false });
+      else if (attention != null) finish({ kind: "both", status: result.value, attention });
     });
     void attentionPromise.then((result) => {
       attention = result;
-      if (status != null) finish();
-      else if (!result.ok && !done && timer == null) timer = setTimeout(finish, 0);
+      if (status != null && status.ok) finish({ kind: "both", status: status.value, attention: result });
+      else if (!result.ok) finish({ kind: "failed", reason: result.reason, statusPending: true });
     });
   });
 }

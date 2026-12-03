@@ -17,6 +17,7 @@ import { useOverview } from "../overview";
 import { isConfirmedProjectless, localMonday, useDayLedger, useMergedSince, usePeerList, useTodayShipped } from "../queries";
 import { keepScope, OriginContext, PollDepsContext, useConsolePeers, type ScopeSearch } from "../scope";
 import type { Tone } from "../state";
+import { localMidnight } from "../../lib/ledger";
 import { mergedRows } from "../../lib/shipped";
 import type { ShippedRow } from "../../lib/types";
 
@@ -109,7 +110,7 @@ export function Overview() {
   const { hosts: everyHost } = useConsolePeers();
   const log = useDayLedger(view.hosts, view.now, deps);
   const week = useMergedSince(view.hosts.filter((host) => host.status != null), localMonday(view.now), deps.fetch);
-  const today = useTodayShipped(view.hosts, deps.fetch);
+  const today = useTodayShipped(view.hosts, deps.fetch, view.project, everyHost);
   const ranged = useMergedSince(view.hosts, since, deps.fetch, view.project, everyHost);
   const colours = projectColours(view.hosts);
   const origin = useContext(OriginContext);
@@ -123,14 +124,19 @@ export function Overview() {
   const witnesses = witnessLines(lanes, view.now);
   const waiting = waitingRows(view.hosts, view.pullRequests, view.now);
   const anyProjectless = view.hosts.some(isConfirmedProjectless);
-  const allProjectless = view.hosts.length > 0 && view.hosts.every(isConfirmedProjectless);
-  const mergedLoaded = loaded || today.answered || anyProjectless;
-  const merged = since == null ? view.mergedToday : combineMerges(ranged.rows, [...today.known, ...week.rows], since, ranged.incompleteBases);
+  const anyIdentified = view.hosts.some((host) => host.project != null);
+  const mergedLoaded = loaded || today.answered || anyProjectless || anyIdentified;
+  const merged = since == null
+    ? combineMerges(view.mergedToday, [...today.known, ...week.rows], localMidnight(view.now), today.failedBases)
+    : combineMerges(ranged.rows, [...today.known, ...week.rows], since, ranged.incompleteBases);
   const mergedSettled = since == null
-    ? merged.length > 0 || ((loaded || today.answered || allProjectless) && today.settled)
+    ? merged.length > 0 || (mergedLoaded && today.settled)
     : mergedLoaded && ranged.settled;
-  const mergedUnavailable = mergedSettled && since != null && !ranged.complete && merged.length === 0;
-  const mergedPartial = mergedSettled && since != null && !ranged.complete && merged.length > 0;
+  const mergedIncomplete = since == null
+    ? !today.complete && (today.settled || today.failedBases.size > 0 || !today.rootsComplete)
+    : !ranged.complete;
+  const mergedUnavailable = mergedSettled && mergedIncomplete && merged.length === 0;
+  const mergedPartial = mergedSettled && mergedIncomplete && merged.length > 0;
   const mergedReady = mergedSettled && !mergedUnavailable;
   const more = merged.length - SHOWN_MERGES;
   const shown = (count: number) => (loaded ? count : undefined);
