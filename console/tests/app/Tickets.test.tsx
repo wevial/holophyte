@@ -336,8 +336,16 @@ test("the board's column grid carries min-w-[960px] and no min-w-[1160px]", asyn
 
 test("focusing a board card link scrolls it into view with nearest alignment on both axes", async () => {
   await mount("#/tickets?project=demo", fleet(demo).fetch);
-  const link = document.getElementById("card-demo-DEMO-10")!;
-  const scroll = spyOn(link, "scrollIntoView");
-  await act(async () => link.focus());
-  expect(scroll.mock.calls).toEqual([[{ block: "nearest", inline: "nearest" }]]);
+  const own = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+  const scroll = spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(() => {});
+  try {
+    const link = document.getElementById("card-demo-DEMO-10")!;
+    await act(async () => link.focus());
+    expect(scroll.mock.contexts).toHaveLength(1);
+    expect(scroll.mock.contexts[0]).toBe(link);
+    expect(scroll.mock.calls).toEqual([[{ block: "nearest", inline: "nearest" }]]);
+  } finally {
+    scroll.mockRestore();
+    if (own == null) delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView;
+  }
 });

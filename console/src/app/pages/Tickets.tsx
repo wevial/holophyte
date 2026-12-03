@@ -3,7 +3,7 @@ import { useNavigate, useSearch } from "@tanstack/react-router";
 import { projectName } from "../../lib/derive";
 import { Btn } from "../components/Btn";
 import { PageHeader } from "../components/PageHeader";
-import { cardElementId } from "../components/BoardCard";
+import { cardElementId, scrollCardIntoView } from "../components/BoardCard";
 import { BoardLane, GRID, LaneGrid } from "../components/BoardLane";
 import { GroupBy, readGroup, writeGroup } from "../components/GroupBy";
 import { FilterSelect, SearchField } from "../components/ListFilters";
@@ -54,6 +54,15 @@ function findCard(columns: Record<ColumnId, TicketCard[]>, id: string | null): {
   return null;
 }
 
+function focusOpener(id: string) {
+  const target = document.getElementById(id);
+  if (target == null) return;
+  const alreadyFocused = document.activeElement === target;
+  target.focus();
+  // Focusing an already-focused element fires no focus event, so scroll explicitly.
+  if (alreadyFocused && target.closest("[data-board-scroll]") != null) scrollCardIntoView(target);
+}
+
 export function Tickets() {
   const board = useTicketBoard();
   const { filter, q }: TicketsSearch = useSearch({ from: "/tickets" });
@@ -101,14 +110,14 @@ export function Tickets() {
       if (document.querySelector("[data-peek]")?.contains(document.activeElement)) return;
       event.preventDefault();
       setOpenId(null);
-      document.getElementById(opener)?.focus();
+      focusOpener(opener);
     };
     document.documentElement.addEventListener("keydown", shut);
     return () => document.documentElement.removeEventListener("keydown", shut);
   }, [opener]);
   const closePeek = () => {
     setOpenId(null);
-    if (opener != null) document.getElementById(opener)?.focus();
+    if (opener != null) focusOpener(opener);
   };
   const empty = (
     <p className="mt-4 font-mono text-[13px] text-ink-3">{view.project == null ? "No open tickets." : `No open tickets in ${view.project}.`}</p>

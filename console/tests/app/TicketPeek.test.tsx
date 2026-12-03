@@ -217,19 +217,30 @@ test("neither Filed nor Updated shows while the ticket detail is still loading, 
 test("Esc or Close preview shuts the peek and puts focus back on the card that opened it", async () => {
   await mount("#/tickets");
   const card = cardLink("DEMO-2");
-  const scroll = spyOn(card, "scrollIntoView");
-  for (const steps of [
-    [() => void fireEvent.keyDown(document.activeElement!, { key: "Escape" })],
-    [() => cardLink("DEMO-3").focus(), () => void fireEvent.keyDown(document.activeElement!, { key: "Escape" })],
-    [() => void fireEvent.click(screen.getByRole("button", { name: "Close preview" }))],
-  ]) {
-    await act(async () => void fireEvent.click(card));
-    expect(peek()).not.toBeNull();
-    scroll.mockClear();
-    for (const step of steps) await act(async () => step());
-    expect(peek()).toBeNull();
-    expect(document.activeElement).toBe(card);
-    expect(scroll.mock.calls).toEqual([[{ block: "nearest", inline: "nearest" }]]);
+  const own = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+  const scroll = spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(() => {});
+  try {
+    for (const { before, close } of [
+      { close: () => void fireEvent.keyDown(document.activeElement!, { key: "Escape" }) },
+      { before: () => cardLink("DEMO-3").focus(), close: () => void fireEvent.keyDown(document.activeElement!, { key: "Escape" }) },
+      { before: () => { card.focus(); fireEvent.click(card); }, close: () => void fireEvent.keyDown(document.activeElement!, { key: "Escape" }) },
+      { close: () => void fireEvent.click(screen.getByRole("button", { name: "Close preview" })) },
+      { before: () => card.focus(), close: () => void fireEvent.click(screen.getByRole("button", { name: "Close preview" })) },
+    ]) {
+      await act(async () => void fireEvent.click(card));
+      if (before != null) await act(async () => before());
+      expect(peek()).not.toBeNull();
+      scroll.mockClear();
+      await act(async () => close());
+      expect(peek()).toBeNull();
+      expect(document.activeElement).toBe(card);
+      expect(scroll.mock.contexts).toHaveLength(1);
+      expect(scroll.mock.contexts[0]).toBe(card);
+      expect(scroll.mock.calls).toEqual([[{ block: "nearest", inline: "nearest" }]]);
+    }
+  } finally {
+    scroll.mockRestore();
+    if (own == null) delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView;
   }
 });
 

@@ -22,6 +22,9 @@ const OPEN_RING = "shadow-[inset_0_0_0_1px_var(--accent),0_0_0_1px_var(--accent)
 
 export const cardElementId = (card: Pick<TicketCard, "project" | "key">) => `card-${card.project}-${card.key}`;
 
+export const scrollCardIntoView = (element: HTMLElement) =>
+  element.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+
 export function TicketGlyph({ state, tone }: { state: State; tone: Tone }) {
   if (state !== "merged") return <StateDot state={state} hideWord tone={tone} />;
   return (
@@ -64,7 +67,7 @@ export function BoardCard({
         event.preventDefault();
         onOpen(card);
       }}
-      onFocus={(event) => event.currentTarget.scrollIntoView?.({ block: "nearest", inline: "nearest" })}
+      onFocus={(event) => scrollCardIntoView(event.currentTarget)}
       className="block scroll-m-3 scroll-mt-14 text-inherit no-underline"
     >
       <article
