@@ -39,6 +39,8 @@ _INTERP_START = {tok for name in ("FSTRING_START", "TSTRING_START")
                  if (tok := getattr(tokenize, name, None)) is not None}
 _INTERP_END = {tok for name in ("FSTRING_END", "TSTRING_END")
                if (tok := getattr(tokenize, name, None)) is not None}
+_OPENERS = {"(", "[", "{"}
+_CLOSERS = {")", "]", "}"}
 BRIEF = ("\n\nInclude in your reply, before any closing line asked for "
          "below, one line naming the riskiest thing the change touches:\n"
          "BLAST RADIUS: high|medium|low — reason")
@@ -160,84 +162,146 @@ def _fstring_quote(text):
     return text[-3:] if text[-3:] in ('"""', "'''") else text[-1]
 
 
-def _close_fstrings(lines, index, col, quotes):
-    for quote in reversed(quotes):
-        if len(quote) != 3:
-            continue
-        while index < len(lines):
-            line = lines[index]
-            hit = line.find(quote, col)
-            if hit < 0:
-                index, col = index + 1, 0
-            elif (hit - len(line[:hit].rstrip("\\"))) % 2 == 0:
-                col = hit + 3
-                break
-            else:
-                col = hit + 1
-        else:
-            return len(lines), 0
-    if index < len(lines) and not lines[index][col:].strip():
-        return index + 1, 0
-    return index, col
+def _fstring_head(text):
+    quote = _fstring_quote(text)
+    raw = "r" if "r" in text[:-len(quote)].lower() else ""
+    return f"{raw}f{quote}"
 
 
-def _error_pos(err, offset, col, cursor):
+def _fstring_prefix(fstrings):
+    return "".join(
+        f"{head} " + "".join(f"{opener} " for opener in openers)
+        for head, openers in fstrings
+    )
+
+
+def _track_fstring(fstrings, token):
+    if token.type in _INTERP_START:
+        fstrings.append([_fstring_head(token.string), []])
+    elif token.type in _INTERP_END and fstrings:
+        fstrings.pop()
+    elif fstrings and token.type == tokenize.OP:
+        openers = fstrings[-1][1]
+        if token.string in _OPENERS:
+            openers.append(token.string)
+        elif token.string in _CLOSERS and openers:
+            openers.pop()
+        elif (token.string == ":" and openers and openers[-1] == "{"
+              and (len(openers) == 1 or openers[-2] == "{:")):
+            openers[-1] = "{:"
+
+
+def _unterminated_prefix(fstrings):
+    while fstrings and len(_fstring_quote(fstrings[-1][0])) != 3:
+        fstrings.pop()
+    if fstrings:
+        fstrings[-1][1].clear()
+    return _fstring_prefix(fstrings)
+
+
+def _file_pos(offset, col, prefix_len, rel_line, rel_col):
+    index = offset + rel_line - 1
+    if index == offset:
+        return index, col + max(rel_col - prefix_len, 0)
+    return index, max(rel_col, 0)
+
+
+def _error_pos(err, offset, col, prefix_len, cursor):
     if isinstance(err, tokenize.TokenError) and len(err.args) > 1:
         rel_line, rel_col = err.args[1]
         if rel_line and rel_line > 0:
-            err_index = offset + rel_line - 1
-            base_col = col if err_index == offset else 0
-            return err_index, base_col + max(rel_col or 0, 0)
+            return _file_pos(offset, col, prefix_len, rel_line, rel_col or 0)
     return max(cursor - 1, offset), col if cursor - 1 == offset else 0
 
 
-def _recover_scan(lines, offset, col, cursor, err, fstrings):
+def _resume_pos(lines, index, col, fstrings):
+    if index >= len(lines):
+        return len(lines), 0, ""
+    if col >= len(lines[index]):
+        return index + 1, 0, _unterminated_prefix(fstrings)
+    prefix = _fstring_prefix(fstrings)
+    if prefix or not col:
+        return index, col, prefix
+    rest = lines[index][col:]
+    stripped = rest.lstrip(" \t")
+    if not stripped or stripped[0] in "\r\n#":
+        return index + 1, 0, ""
+    return index, col + len(rest) - len(stripped), ""
+
+
+def _token_error_pos(lines, offset, col, prefix_len, cursor, last_end, err, fstrings):
+    msg = err.args[0] if err.args and isinstance(err.args[0], str) else ""
+    if "unterminated" in msg:
+        return max(cursor, offset + 1), 0, _unterminated_prefix(fstrings)
+    err_index, err_col = _error_pos(err, offset, col, prefix_len, cursor)
+    if "line continuation" in msg:
+        pos = (last_end[1] if last_end[0] == err_index
+               else (col if err_index == offset else 0))
+        hit = lines[err_index].find("\\", pos) if err_index < len(lines) else -1
+        if hit >= 0:
+            return _resume_pos(lines, err_index, hit + 1, fstrings)
+        return max(cursor, offset + 1), 0, _unterminated_prefix(fstrings)
+    if fstrings and "expecting '}'" in msg:
+        quote = _fstring_quote(fstrings[-1][0])
+        if (err_index < len(lines) and err_col > 0
+                and lines[err_index][err_col - 1:].startswith(quote)):
+            fstrings.pop()
+            err_col = err_col - 1 + len(quote)
+        else:
+            fstrings[-1][1].clear()
+    return _resume_pos(lines, err_index, err_col, fstrings)
+
+
+def _recover_scan(lines, offset, col, prefix_len, cursor, last_end, err, fstrings):
     if isinstance(err, IndentationError):
         target = offset + (err.lineno or 1) - 1
-        return (target, 0) if target > offset else (max(cursor, offset + 1), 0)
+        return ((target, 0, "") if target > offset
+                else (max(cursor, offset + 1), 0, ""))
     if cursor >= len(lines):
-        return len(lines), 0
-    if any(len(quote) == 3 for quote in fstrings):
-        err_index, err_col = _error_pos(err, offset, col, cursor)
-        next_pos = _close_fstrings(lines, err_index, err_col, fstrings)
-        if next_pos > (offset, col):
-            return next_pos
-    return max(cursor, offset + 1), 0
+        return len(lines), 0, ""
+    next_index, next_col, next_prefix = _token_error_pos(
+        lines, offset, col, prefix_len, cursor, last_end, err, fstrings)
+    if (next_index, next_col) > (offset, col):
+        return next_index, next_col, next_prefix
+    return max(cursor, offset + 1), 0, _unterminated_prefix(fstrings)
 
 
-def _scan_from(lines, offset, col, found):
-    cursor, fstrings = offset, []
+def _scan_from(lines, offset, col, prefix, found):
+    cursor, fstrings, last_end = offset, [], (offset, col)
+    prefix_len = len(prefix)
 
     def readline():
         nonlocal cursor
         if cursor >= len(lines):
             return ""
-        line = lines[cursor][col:] if cursor == offset and col else lines[cursor]
+        if cursor == offset and (col or prefix):
+            line = prefix + lines[cursor][col:]
+        else:
+            line = lines[cursor]
         cursor += 1
         return line
 
     try:
         for token in tokenize.generate_tokens(readline):
-            if token.type in _INTERP_START:
-                fstrings.append(_fstring_quote(token.string))
-            elif token.type in _INTERP_END and fstrings:
-                fstrings.pop()
-            elif (token.type == tokenize.NAME and token.string == "from"
-                  and not fstrings
-                  and not (col and token.start[0] == 1)
-                  and not token.line[:token.start[1]].strip()):
+            last_end = _file_pos(offset, col, prefix_len, *token.end)
+            _track_fstring(fstrings, token)
+            if (token.type == tokenize.NAME and token.string == "from"
+                    and not fstrings
+                    and not ((col or prefix) and token.start[0] == 1)
+                    and not token.line[:token.start[1]].strip()):
                 found.add(offset + token.start[0])
     except (tokenize.TokenError, SyntaxError) as err:
-        return _recover_scan(lines, offset, col, cursor, err, fstrings)
-    return len(lines), 0
+        return _recover_scan(
+            lines, offset, col, prefix_len, cursor, last_end, err, fstrings)
+    return len(lines), 0, ""
 
 
 def _from_lines(text, candidates):
-    lines = io.StringIO(text).readlines()
-    found, offset, col = set(), 0, 0
+    lines = io.StringIO(text.replace("\x00", " ")).readlines()
+    found, offset, col, prefix = set(), 0, 0, ""
     limit = max(candidates, default=0)
     while offset < limit and offset < len(lines):
-        offset, col = _scan_from(lines, offset, col, found)
+        offset, col, prefix = _scan_from(lines, offset, col, prefix, found)
     return found.intersection(candidates)
 
 

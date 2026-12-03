@@ -577,6 +577,10 @@ class ImportingTestsTests(unittest.TestCase):
             'DOC = """\nfrom pkg import (\n    a,\n)\n'))
         self.write("tests/test_00_broken_fstring_quoted.py", (
             'DOC = f"""\n}\nfrom pkg import (\n    a,\n)\n"""\n'))
+        self.write("tests/test_00_same_line_triple_after_fstring_error.py", (
+            'DOC = f"}" """\nfrom pkg import (\n    a,\n)\n"""\n'))
+        self.write("tests/test_00_same_line_triple_after_num_error.py", (
+            'DOC = 1_ """\nfrom pkg import (\n    a,\n)\n"""\n'))
         self.add_passing_importers()
         self.onto_main()
         self.change_a(2)
@@ -597,6 +601,21 @@ class ImportingTestsTests(unittest.TestCase):
              "SyntaxError"),
             ("broken_triple_fstring",
              'BROKEN = f"""\n}\n"""\nfrom pkg.a import (\n    VALUE,\n)\n',
+             "SyntaxError"),
+            ("fstring_then_multiline_string",
+             'DOC = f"}" """\nhello\n"""\nfrom pkg import (\n    a,\n)\n',
+             "SyntaxError"),
+            ("fstring_glued_triple_quote",
+             'DOC = f"}""""\nhello\n"""\nfrom pkg import (\n    a,\n)\n',
+             "SyntaxError"),
+            ("invalid_literal_then_multiline_string",
+             'DOC = 1_ """\nhello\n"""\nfrom pkg import (\n    a,\n)\n',
+             "SyntaxError"),
+            ("line_continuation_then_multiline_string",
+             'DOC = 1\\  """\nhello\n"""\nfrom pkg import (\n    a,\n)\n',
+             "SyntaxError"),
+            ("broken_fstring_expr_then_multiline_string",
+             'DOC = f"{1_:#x}" """\nhello\n"""\nfrom pkg import (\n    a,\n)\n',
              "SyntaxError"),
         )
         for index, (label, source, error_kind) in enumerate(cases, 1):
