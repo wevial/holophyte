@@ -96,12 +96,11 @@ export function mount(container: HTMLElement, { transparent = false, ...opts }: 
   const layout = () => `${config.seed}|${config.amount}`;
   let filled = '';
   let warmupOwed = 0;
-
-  const finishWarmup = () => {
-    if (warmupOwed <= 0) return;
-    const owed = warmupOwed;
-    warmupOwed = 0;
-    fluid.advance(owed, config.heat);
+  const warm = (limit = warmupOwed) => {
+    const slice = Math.min(warmupOwed, limit);
+    if (slice <= 0) return;
+    warmupOwed -= slice;
+    fluid.advance(slice, config.heat);
   };
   const refill = () => {
     filled = layout();
@@ -117,16 +116,14 @@ export function mount(container: HTMLElement, { transparent = false, ...opts }: 
     if (layout() !== filled || fluid.needsFill(aspect())) refill();
     if (reducedMotion.matches || !config.motion) {
       // One static frame: redraw only when the config or size changes.
-      finishWarmup();
+      warm();
       reveal = 1;
       const key = JSON.stringify(config) + aspect();
       if (key === drawn) return;
       drawn = key;
     } else if (warmupOwed > 0) {
       drawn = '';
-      const slice = Math.min(warmupOwed, WARMUP_SLICE_S);
-      warmupOwed -= slice;
-      fluid.advance(slice, config.heat);
+      warm(WARMUP_SLICE_S);
       reveal = 0;
     } else {
       drawn = '';
@@ -165,7 +162,7 @@ export function mount(container: HTMLElement, { transparent = false, ...opts }: 
     measure: () => fluid.measure(),
     advance(seconds) {
       if (layout() !== filled || fluid.needsFill(aspect())) refill();
-      finishWarmup();
+      warm();
       fluid.advance(seconds, config.heat);
       reveal = 1;
       draw();

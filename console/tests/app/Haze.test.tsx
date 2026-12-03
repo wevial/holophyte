@@ -255,13 +255,31 @@ function countDraws(run: () => void): number {
   return drawCalls - before;
 }
 
-function lavaAdvanceDraws(seconds: number): number {
-  const reference = lava.mount(document.createElement("div"), { motion: false });
+function withLava<T>(motion: boolean, run: (ctx: { handle: lava.LavaHandle; canvas: HTMLCanvasElement; mountDraws: number; held: ReturnType<typeof heldFrames> }) => T): T {
+  const held = heldFrames();
+  const container = document.createElement("div");
+  let handle: lava.LavaHandle | undefined;
   try {
-    return countDraws(() => reference.advance(seconds));
+    const before = drawCalls;
+    handle = lava.mount(container, { motion });
+    return run({ handle, canvas: container.querySelector("canvas")!, mountDraws: drawCalls - before, held });
   } finally {
-    reference.destroy();
+    handle?.destroy();
+    held.restore();
   }
+}
+
+const lavaAdvanceDraws = (seconds: number) => withLava(false, ({ handle }) => countDraws(() => handle.advance(seconds)));
+
+function warmUp(held: ReturnType<typeof heldFrames>) {
+  let frames = 0;
+  const draws = countDraws(() => {
+    while (frames < 30 && lastReveal === 0) {
+      held.runFrames(40);
+      frames += 1;
+    }
+  });
+  return { frames, draws };
 }
 
 test("a moving haze whose canvas changes size draws at the new size in the resize callback, before the next animation frame", () => {
@@ -308,81 +326,46 @@ test("a still haze redraws its static frame once at a new size and draws nothing
 
 test("a moving lava runs less than a second of simulation on mount, then finishes warming up over animation frames before revealing", () => {
   const threeSecondDraws = lavaAdvanceDraws(3);
-  const held = heldFrames();
-  const container = document.createElement("div");
-  let moving: lava.LavaHandle | undefined;
-  try {
-    const mountDraws = countDraws(() => {
-      moving = lava.mount(container, { motion: true });
-    });
+  withLava(true, ({ handle, mountDraws, held }) => {
     expect(lastReveal).toBe(0);
-
-    let frames = 0;
-    let frameDraws = 0;
-    while (frames < 30 && lastReveal === 0) {
-      frameDraws += countDraws(() => held.runFrames(40));
-      frames += 1;
-    }
+    const { frames, draws } = warmUp(held);
     const revealedAfterWarmup = lastReveal;
-    const oneSecondDraws = countDraws(() => moving!.advance(1));
+    const oneSecondDraws = countDraws(() => handle.advance(1));
 
     expect(mountDraws).toBeLessThan(oneSecondDraws);
     expect(revealedAfterWarmup).toBeGreaterThan(0);
     expect(frames).toBeGreaterThan(1);
     expect(frames).toBeLessThanOrEqual(30);
-    expect(mountDraws + frameDraws).toBeGreaterThanOrEqual(threeSecondDraws);
-  } finally {
-    moving?.destroy();
-    held.restore();
-  }
+    expect(mountDraws + draws).toBeGreaterThanOrEqual(threeSecondDraws);
+  });
 });
 
 test("a still lava finishes its full warm-up before mount returns, with Motion off or reduced motion", () => {
   const threeSecondDraws = lavaAdvanceDraws(3);
-  let still: lava.LavaHandle | undefined;
-  let reduced: lava.LavaHandle | undefined;
-  let media: ReturnType<typeof spyOn> | undefined;
+  const checkStill = (motion: boolean) => withLava(motion, ({ mountDraws }) => {
+    expect(mountDraws).toBeGreaterThanOrEqual(threeSecondDraws);
+    expect(lastReveal).toBe(1);
+  });
+  checkStill(false);
+
+  const media = spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+    matches: query === "(prefers-reduced-motion: reduce)",
+    media: query,
+    addEventListener() {},
+    removeEventListener() {},
+  }) as unknown as MediaQueryList);
   try {
-    const stillDraws = countDraws(() => {
-      still = lava.mount(document.createElement("div"), { motion: false });
-    });
-    const stillReveal = lastReveal;
-
-    media = spyOn(window, "matchMedia").mockImplementation((query: string) => ({
-      matches: query === "(prefers-reduced-motion: reduce)",
-      media: query,
-      addEventListener() {},
-      removeEventListener() {},
-    }) as unknown as MediaQueryList);
-    const reducedDraws = countDraws(() => {
-      reduced = lava.mount(document.createElement("div"), { motion: true });
-    });
-    const reducedReveal = lastReveal;
-
-    expect(stillDraws).toBeGreaterThanOrEqual(threeSecondDraws);
-    expect(stillReveal).toBe(1);
-    expect(reducedDraws).toBeGreaterThanOrEqual(threeSecondDraws);
-    expect(reducedReveal).toBe(1);
+    checkStill(true);
   } finally {
-    media?.mockRestore();
-    still?.destroy();
-    reduced?.destroy();
+    media.mockRestore();
   }
 });
 
 test("a moving lava refill on resize resets reveal and spreads warm-up, while advance flushes any owed warm-up", () => {
   const threeSecondDraws = lavaAdvanceDraws(3);
   const oneSecondDraws = lavaAdvanceDraws(1);
-  const held = heldFrames();
-  const container = document.createElement("div");
-  const moving = lava.mount(container, { motion: true });
-  try {
-    const canvas = container.querySelector("canvas")!;
-    let frames = 0;
-    while (frames < 30 && lastReveal === 0) {
-      held.runFrames(40);
-      frames += 1;
-    }
+  withLava(true, ({ handle, canvas, held }) => {
+    warmUp(held);
     expect(lastReveal).toBeGreaterThan(0);
 
     sizeTo(canvas, 400, 188);
@@ -390,11 +373,8 @@ test("a moving lava refill on resize resets reveal and spreads warm-up, while ad
     expect(resizeDraws).toBeLessThan(oneSecondDraws);
     expect(lastReveal).toBe(0);
 
-    const flushAndAdvanceDraws = countDraws(() => moving.advance(1));
+    const flushAndAdvanceDraws = countDraws(() => handle.advance(1));
     expect(resizeDraws + flushAndAdvanceDraws).toBeGreaterThanOrEqual(threeSecondDraws + oneSecondDraws);
     expect(lastReveal).toBe(1);
-  } finally {
-    moving.destroy();
-    held.restore();
-  }
+  });
 });
