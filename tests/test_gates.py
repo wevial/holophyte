@@ -545,6 +545,54 @@ class ImportingTestsTests(unittest.TestCase):
         self.assertIn("test_broken_multiline.py", out)
         self.assertIn("SyntaxError", out)
 
+    def test_a_multiline_importer_after_a_bad_dedent_fails_the_gate(self):
+        self.write("tests/test_00_quoted_then_dedent.py", (
+            'DOC = """\nfrom pkg import (\n    a,\n)\n"""\n\n'
+            'def helper():\n    if True:\n        return 1\n  return 2\n'))
+        self.write("tests/test_a.py", (
+            'def helper():\n    if True:\n        return 1\n  return 2\n\n\n'
+            'from pkg.a import (\n    VALUE,\n)\n'))
+        self.onto_main()
+        self.change_a("1  # touched")
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+        self.assertIn("IndentationError", out)
+
+    def test_a_shift_jis_multiline_importer_fails_the_gate(self):
+        (self.wt / "tests/test_00_sjis_quoted.py").write_bytes((
+            '# -*- coding: shift_jis -*-\n'
+            'import unittest\n'
+            'import pkg.b\n'
+            'LABEL = "ソ"\n'
+            'EXAMPLE = """\nfrom pkg import (\n    a,\n)\n"""\n\n\n'
+            'class T(unittest.TestCase):\n'
+            '    def test_value(self):\n'
+            f'        with open({str(self.log)!r}, "a") as log:\n'
+            '            log.write("sjis_quoted\\n")\n'
+            '        self.assertEqual(pkg.b.VALUE, 1)\n'
+        ).encode("shift_jis"))
+        (self.wt / "tests/test_a.py").write_bytes((
+            '# -*- coding: shift_jis -*-\n'
+            '"""ソ"""\n'
+            'import unittest\n'
+            'from pkg import (\n'
+            '    a,\n'
+            ')\n\n\n'
+            'class T(unittest.TestCase):\n'
+            '    """check value"""\n'
+            '    def test_value(self):\n'
+            f'        with open({str(self.log)!r}, "a") as log:\n'
+            '            log.write("test_a\\n")\n'
+            '        self.assertEqual(a.VALUE, 1)\n'
+        ).encode("shift_jis"))
+        self.onto_main()
+        self.change_a(2)
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertEqual(set(self.ran()), {"test_a", "test_unrelated"})
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+
 
 class MergeLockTests(unittest.TestCase):
     def setUp(self):

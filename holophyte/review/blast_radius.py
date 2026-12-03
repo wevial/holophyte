@@ -114,6 +114,14 @@ def _open_from_package(line, source):
     return _absolute(found.group(1), source) if ")" not in head else None
 
 
+def _decode_blob(data):
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+        return data.decode(encoding, "replace")
+    except (SyntaxError, LookupError, UnicodeError):
+        return data.decode("utf-8", "replace")
+
+
 def _read_blobs(root, sha, paths):
     if not paths:
         return
@@ -130,7 +138,7 @@ def _read_blobs(root, sha, paths):
         if len(parts) == 3 and parts[2].isdigit():
             size = int(parts[2])
             if parts[1] == b"blob":
-                yield path, raw[pos:pos + size].decode("utf-8", "replace")
+                yield path, _decode_blob(raw[pos:pos + size])
             pos += size + 1
 
 
@@ -144,16 +152,17 @@ def _statement(lines, lineno):
     return " ".join(parts).replace("(", " (", 1)
 
 
-def _from_lines(text):
-    lines = set()
+def _from_lines(text, candidates):
+    lines, scanned = set(), 0
     try:
         for token in tokenize.generate_tokens(io.StringIO(text).readline):
+            scanned = max(scanned, token.end[0])
             if (token.type == tokenize.NAME and token.string == "from"
                     and not token.line[:token.start[1]].strip()):
                 lines.add(token.start[0])
     except (tokenize.TokenError, SyntaxError):
-        pass
-    return lines
+        lines.update(lineno for lineno in candidates if lineno > scanned)
+    return lines.intersection(candidates)
 
 
 def _record_imports(found, modules, names, source):
@@ -184,7 +193,7 @@ def importers(root, sha, modules):
             _record_imports(found, modules, imported(line, source), source)
     for source, text in _read_blobs(root, sha, pending):
         lines = text.split("\n")
-        for lineno in _from_lines(text).intersection(pending[source]):
+        for lineno in _from_lines(text, pending[source]):
             _record_imports(found, modules,
                             imported(_statement(lines, lineno), source), source)
     return found
