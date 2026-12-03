@@ -194,9 +194,11 @@ class ImportingTestsTests(unittest.TestCase):
         (self.wt / path).parent.mkdir(parents=True, exist_ok=True)
         (self.wt / path).write_text(text)
 
-    def add_test(self, name, module, directory="tests", preamble="", label=None):
+    def add_test(self, name, module, directory="tests", preamble="", label=None,
+                 import_stmt=None):
+        imported = import_stmt or f"import {module}"
         self.write(f"{directory}/{name}.py", (
-            f"import unittest\nimport {module}\n{preamble}\n\n"
+            f"import unittest\n{imported}\n{preamble}\n\n"
             f"class T(unittest.TestCase):\n"
             f"    def test_value(self):\n"
             f"        with open({str(self.log)!r}, 'a') as log:\n"
@@ -443,13 +445,7 @@ class ImportingTestsTests(unittest.TestCase):
         self.assertIn("FAILED: pkg/test_relative.py imports a changed module", out)
 
     def test_a_multiline_parenthesized_importer_fails_the_gate(self):
-        self.write("tests/test_a.py", (
-            "import unittest\nfrom pkg import (\n    a,\n)\n\n\n"
-            "class T(unittest.TestCase):\n"
-            "    def test_value(self):\n"
-            f"        with open({str(self.log)!r}, 'a') as log:\n"
-            "            log.write('test_a\\n')\n"
-            "        self.assertEqual(a.VALUE, 1)\n"))
+        self.add_test("test_a", "a", import_stmt="from pkg import (\n    a,\n)")
         self.onto_main()
         self.change_a(2)
         ok, out = self.gate()
@@ -458,14 +454,8 @@ class ImportingTestsTests(unittest.TestCase):
         self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
 
     def test_a_multiline_importer_after_a_commented_line_runs(self):
-        self.write("tests/test_a.py", (
-            "import unittest\nfrom pkg import (\n"
-            "    b,  # noqa: E402\n    a,\n)\n\n\n"
-            "class T(unittest.TestCase):\n"
-            "    def test_value(self):\n"
-            f"        with open({str(self.log)!r}, 'a') as log:\n"
-            "            log.write('test_a\\n')\n"
-            "        self.assertEqual(a.VALUE, 1)\n"))
+        self.add_test("test_a", "a", import_stmt=(
+            "from pkg import (\n    b,  # noqa: E402\n    a,\n)"))
         self.onto_main()
         self.change_a("1  # touched")
         ok, out = self.gate()
@@ -473,21 +463,9 @@ class ImportingTestsTests(unittest.TestCase):
         self.assertEqual(self.ran(), ["test_a", "test_unrelated"])
 
     def test_multiple_multiline_importers_read_blobs_in_one_batch(self):
-        self.write("tests/test_a.py", (
-            "import unittest\nfrom pkg import (\n"
-            "    b,  # see (note) — keep\n    a,\n)\n\n\n"
-            "class T(unittest.TestCase):\n"
-            "    def test_value(self):\n"
-            f"        with open({str(self.log)!r}, 'a') as log:\n"
-            "            log.write('test_a\\n')\n"
-            "        self.assertEqual(a.VALUE, 1)\n"))
-        self.write("tests/test_more.py", (
-            "import unittest\nfrom pkg import (\n    a,\n)\n\n\n"
-            "class T(unittest.TestCase):\n"
-            "    def test_value(self):\n"
-            f"        with open({str(self.log)!r}, 'a') as log:\n"
-            "            log.write('test_more\\n')\n"
-            "        self.assertEqual(a.VALUE, 1)\n"))
+        self.add_test("test_a", "a", import_stmt=(
+            "from pkg import (\n    b,  # see (note) — keep\n    a,\n)"))
+        self.add_test("test_more", "a", import_stmt="from pkg import (\n    a,\n)")
         self.onto_main()
         self.change_a("1  # touched")
         with patch.object(subprocess, "run", wraps=subprocess.run) as run:
