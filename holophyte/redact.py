@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import contextvars
 import os
 import re
 import threading
@@ -338,30 +339,53 @@ PROSE_PAIR = re.compile(
 # Kept for the process lifetime, as a rotated source's old values can still be
 # echoed. Never persist this registry.
 _environment_values = frozenset()
+_environment_lock = threading.Lock()
+_held_values = contextvars.ContextVar("held_values", default=frozenset())
+
+
+def _normalized_values(values):
+    held = set(values)
+    held.update(value[1:-1] for value in tuple(held)
+                if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0])
+    return frozenset(v for v in held if v)
+
+
+def _active_values():
+    return _environment_values | _held_values.get()
 
 
 def register_values(values):
     global _environment_values
-    held = set(values)
-    held.update(value[1:-1] for value in tuple(held)
-                if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0])
-    _environment_values = _environment_values | frozenset(v for v in held if v)
+    new = _normalized_values(values) - _held_values.get()
+    if not new:
+        return
+    with _environment_lock:
+        _environment_values = _environment_values | new
 
 
 @contextlib.contextmanager
-def values_held(values):
+def values_held(values, *, process_wide=False):
+    if not process_wide:
+        token = _held_values.set(
+            _held_values.get() | _normalized_values(values))
+        try:
+            yield
+        finally:
+            _held_values.reset(token)
+        return
     global _environment_values
-    before = _environment_values
-    register_values(values)
-    added = _environment_values - before
+    with _environment_lock:
+        added = _normalized_values(values) - _environment_values
+        _environment_values = _environment_values | added
     try:
         yield
     finally:
-        _environment_values = before | (_environment_values - added)
+        with _environment_lock:
+            _environment_values = _environment_values - added
 
 
 def redact_values(text):
-    for value in sorted(_environment_values, key=len, reverse=True):
+    for value in sorted(_active_values(), key=len, reverse=True):
         text = text.replace(value, REDACTED)
     return text
 
@@ -381,17 +405,11 @@ def safe_print(*args, **kwargs):
     builtins.print(*(redact_values(str(arg)) for arg in args), **kwargs)
 
 
-def config_secrets(document):
-    values = (str(v) for v in secret_leaves(document or {}).values())
-    return frozenset(v for v in values if v.strip())
-
-
 def known_secrets(document, environ=None):
     environ = os.environ if environ is None else environ
-    values = (environ.get(name, "") for name in ENV_SECRETS)
-    return (config_secrets(document)
-            | frozenset(v for v in values if v.strip())
-            | _environment_values)
+    values = [str(v) for v in secret_leaves(document or {}).values()]
+    values += [environ.get(name, "") for name in ENV_SECRETS]
+    return frozenset(v for v in values if v.strip()) | _active_values()
 
 
 _SECRETS_SEEN = {}

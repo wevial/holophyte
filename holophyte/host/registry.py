@@ -10,7 +10,7 @@ from holophyte.config.config_tables import board_config, board_mode, split_addre
 from holophyte.config.project import DEFAULT_HOLOPHYTE_HOME, Project
 from holophyte.config.serve_settings import serve_config
 from holophyte.config.worktree_settings import ENV_NAME, process_value
-from holophyte.redact import config_secrets, remember_secrets, values_held
+from holophyte.redact import known_secrets, remember_secrets, values_held
 
 HOST_FILE = "host.toml"
 # Any other key is refused, so a typo is not a knob the operator believes set.
@@ -71,7 +71,7 @@ def loop_unit_environment(target):
         "implementer_credential")
     kept = {credential.get("env")} if isinstance(credential, dict) else set()
     saved = {}
-    with values_held(values.values()):
+    with values_held(values.values(), process_wide=True):
         try:
             for name, value in values.items():
                 if name not in UNIT_TARGET_KEYS or name in kept:
@@ -121,7 +121,7 @@ def _paths(document, source):
 def _entry(path):
     target = Project.locate(path, adopt=False)
     try:
-        remember_secrets(target.config_path, config_secrets(target.config()))
+        remember_secrets(target.config_path, known_secrets(target.config()))
         return HostProject(serve_config(target).name, path, target)
     except SystemExit as bad:
         # A config that gives no name is this entry's error, never the registry's.

@@ -1340,7 +1340,8 @@ class HostSecretsTests(HostServeCase):
     def test_a_reload_during_anothers_pipeline_request_does_not_leak_patterns(self):
         pattern = 'alpha-pipeline-pattern-0123456789'
         beta_secret = 'beta-reloaded-secret-0123456789'
-        self.config('alpha', f'\n[merge]\nprivate_patterns = ["{pattern}"]\n')
+        self.config('alpha', f"\n[extra]\napi_key = '{pattern}'\n"
+                    f'[merge]\nprivate_patterns = ["{pattern}"]\n')
         beta_config = Project.locate(self.paths['beta']).config_path
         beta_base = beta_config.read_text()
         with store.open(str(Project.locate(self.paths['beta']).store_path)) as conn:
@@ -1353,9 +1354,10 @@ class HostSecretsTests(HostServeCase):
         real_answered = holophyte.serve.serve_pipeline.answered
 
         def pause_while_held(*args, **kwargs):
+            result = real_answered(*args, **kwargs)
             held.set()
             release.wait(timeout=5)
-            return real_answered(*args, **kwargs)
+            return result
 
         alpha_results = []
 
@@ -1376,13 +1378,38 @@ class HostSecretsTests(HostServeCase):
                     beta_base + f"\n[extra]\napi_key = '{beta_secret}'\n")
                 self.assertEqual(self.request('GET', '/status')[0], 200)
                 beta_config.write_text(beta_base + '\n# rotated\n')
-                self.assertEqual(
-                    self.request('GET', '/projects/beta/runs/1/stages')[0], 200)
+                during_code, during_body = self.request(
+                    'GET', '/projects/beta/runs/1/stages')
             finally:
                 release.set()
                 alpha_req.join(timeout=5)
         self.assertFalse(alpha_req.is_alive())
         self.assertEqual(alpha_results, [200])
+        self.assertEqual(
+            (during_code, during_body['attempts'][0]['detail']['error']),
+            (200, f'[redacted] ordinary {pattern}'))
         code, body = self.request('GET', '/projects/beta/runs/1/stages')
         self.assertEqual((code, body['attempts'][0]['detail']['error']),
                          (200, f'[redacted] ordinary {pattern}'))
+
+    def test_a_removed_pipeline_pattern_stays_redacted_for_that_project_only(self):
+        pattern = 'alpha-removed-pattern-0123456789'
+        alpha_config = Project.locate(self.paths['alpha']).config_path
+        alpha_base = alpha_config.read_text()
+        alpha_config.write_text(
+            alpha_base + f'\n[merge]\nprivate_patterns = ["{pattern}"]\n')
+        for name, error in (('alpha', f'saw {pattern}'),
+                            ('beta', f'ordinary {pattern}')):
+            with store.open(str(Project.locate(self.paths[name]).store_path)) as conn:
+                store.stages.open_stage(conn, 1, 'implement', detail={'error': error})
+        self.start()
+        self.assertEqual(self.request('GET', '/projects/alpha/pipeline')[0], 200)
+        alpha_config.write_text(alpha_base + '\n# pattern removed\n')
+        self.assertEqual(self.request('GET', '/status')[0], 200)
+        code, body = self.request('GET', '/projects/alpha/runs/1/stages')
+        self.assertEqual((code, body['attempts'][0]['detail']['error']),
+                         (200, 'saw [redacted]'))
+        self.assertNotIn(pattern, json.dumps(body))
+        code, body = self.request('GET', '/projects/beta/runs/1/stages')
+        self.assertEqual((code, body['attempts'][0]['detail']['error']),
+                         (200, f'ordinary {pattern}'))

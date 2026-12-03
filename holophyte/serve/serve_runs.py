@@ -740,23 +740,17 @@ READ_FILE = object()
 
 def current_secrets(project, *snapshots, on_disk=READ_FILE):
     from holophyte.config.reader import load_config
-    from holophyte.redact import (
-        config_secrets,
-        known_secrets,
-        remember_secrets,
-        seen_secrets,
-    )
-    found = frozenset().union(*map(config_secrets, snapshots))
+    from holophyte.redact import known_secrets, remember_secrets, seen_secrets
+    found = frozenset().union(*map(known_secrets, snapshots))
     if on_disk is READ_FILE:
         try:
             on_disk = load_config(project.config_path)
         except (SystemExit, ValueError, OSError):
             on_disk = None
     if on_disk is not None:
-        found |= config_secrets(project.config()) | config_secrets(on_disk)
+        found |= known_secrets(project.config()) | known_secrets(on_disk)
     remember_secrets(project.config_path, found)
-    return (None if on_disk is None
-            else seen_secrets(project.config_path) | known_secrets(None))
+    return None if on_disk is None else seen_secrets(project.config_path)
 
 
 def served_pipeline(pinned):
