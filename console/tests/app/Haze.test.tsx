@@ -18,8 +18,12 @@ const status = await Bun.file(new URL("../../../tests/fixtures/serve/status.json
 
 /** Each draw to the canvas, as the viewport it covered. */
 let canvasDraws: [number, number][] = [];
+/** Every drawArrays call, offscreen passes included. */
+let drawCalls = 0;
+/** Latest uReveal uniform passed to a shader. */
+let lastReveal: number | undefined;
 
-/** A WebGL2 context that grants float targets, compiles every shader, links every program and records each draw to its canvas. */
+/** A WebGL2 context that grants float targets, compiles every shader, links every program and records draws and uReveal. */
 function grantingGl(canvas: HTMLCanvasElement) {
   let framebuffer: unknown = null;
   let viewport: [number, number] = [0, 0];
@@ -28,12 +32,18 @@ function grantingGl(canvas: HTMLCanvasElement) {
       if (typeof name === "string" && /^[A-Z_0-9]+$/.test(name)) return name;
       if (name === "drawingBufferWidth") return canvas.width;
       if (name === "drawingBufferHeight") return canvas.height;
-      if (name === "getProgramParameter") return (_program: unknown, pname: string) => (pname === "ACTIVE_UNIFORMS" ? 0 : true);
+      if (name === "getProgramParameter") return (_program: unknown, pname: string) => (pname === "ACTIVE_UNIFORMS" ? 1 : true);
+      if (name === "getActiveUniform") return () => ({ name: "uReveal" });
+      if (name === "getUniformLocation") return (_program: unknown, uniform: string) => uniform;
+      if (name === "uniform1f") return (location: unknown, value: number) => { if (location === "uReveal") lastReveal = value; };
       if (name === "getShaderParameter") return () => true;
       if (name === "getExtension") return (extension: string) => (extension === "EXT_color_buffer_float" ? {} : null);
       if (name === "bindFramebuffer") return (_target: unknown, bound: unknown) => { framebuffer = bound; };
       if (name === "viewport") return (_x: number, _y: number, width: number, height: number) => { viewport = [width, height]; };
-      if (name === "drawArrays") return () => { if (framebuffer === null) canvasDraws.push(viewport); };
+      if (name === "drawArrays") return () => {
+        drawCalls += 1;
+        if (framebuffer === null) canvasDraws.push(viewport);
+      };
       return () => ({});
     },
   });
@@ -48,6 +58,8 @@ beforeEach(() => {
   webgl2Asks = 0;
   contextAlpha = undefined;
   canvasDraws = [];
+  drawCalls = 0;
+  lastReveal = undefined;
   spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation((function (this: HTMLCanvasElement, kind: string, attributes?: WebGLContextAttributes) {
     if (kind !== "webgl2") return null;
     webgl2Asks += 1;
@@ -217,9 +229,13 @@ function heldFrames() {
       observers.delete(this.#fire);
     }
   } as unknown as typeof ResizeObserver;
+  let clock = performance.now();
   const raf = spyOn(window, "requestAnimationFrame").mockImplementation((callback) => frames.push(callback));
   return {
-    runFrames: () => frames.splice(0).forEach((callback) => callback(performance.now() + 16)),
+    runFrames: (stepMs = 16) => {
+      clock = Math.max(clock, performance.now()) + stepMs;
+      frames.splice(0).forEach((callback) => callback(clock));
+    },
     resizeAll: () => observers.forEach((fire) => fire()),
     restore: () => {
       globalThis.ResizeObserver = savedObserver;
@@ -231,6 +247,21 @@ function heldFrames() {
 function sizeTo(canvas: HTMLCanvasElement, width: number, height: number) {
   Object.defineProperty(canvas, "clientWidth", { configurable: true, value: width });
   Object.defineProperty(canvas, "clientHeight", { configurable: true, value: height });
+}
+
+function countDraws(run: () => void): number {
+  const before = drawCalls;
+  run();
+  return drawCalls - before;
+}
+
+function lavaAdvanceDraws(seconds: number): number {
+  const reference = lava.mount(document.createElement("div"), { motion: false });
+  try {
+    return countDraws(() => reference.advance(seconds));
+  } finally {
+    reference.destroy();
+  }
 }
 
 test("a moving haze whose canvas changes size draws at the new size in the resize callback, before the next animation frame", () => {
@@ -271,6 +302,101 @@ test("a still haze redraws its static frame once at a new size and draws nothing
     expect(canvasDraws.slice(settled)).toEqual([[400, 188]]);
   } finally {
     drawing.destroy();
+    held.restore();
+  }
+});
+
+test("a moving lava runs less than a second of simulation on mount, then finishes warming up over animation frames before revealing", () => {
+  const threeSecondDraws = lavaAdvanceDraws(3);
+  const held = heldFrames();
+  const container = document.createElement("div");
+  let moving: lava.LavaHandle | undefined;
+  try {
+    const mountDraws = countDraws(() => {
+      moving = lava.mount(container, { motion: true });
+    });
+    expect(lastReveal).toBe(0);
+
+    let frames = 0;
+    let frameDraws = 0;
+    while (frames < 30 && lastReveal === 0) {
+      frameDraws += countDraws(() => held.runFrames(40));
+      frames += 1;
+    }
+    const revealedAfterWarmup = lastReveal;
+    const oneSecondDraws = countDraws(() => moving!.advance(1));
+
+    expect(mountDraws).toBeLessThan(oneSecondDraws);
+    expect(revealedAfterWarmup).toBeGreaterThan(0);
+    expect(frames).toBeGreaterThan(1);
+    expect(frames).toBeLessThanOrEqual(30);
+    expect(mountDraws + frameDraws).toBeGreaterThanOrEqual(threeSecondDraws);
+  } finally {
+    moving?.destroy();
+    held.restore();
+  }
+});
+
+test("a still lava finishes its full warm-up before mount returns, with Motion off or reduced motion", () => {
+  const threeSecondDraws = lavaAdvanceDraws(3);
+  const held = heldFrames();
+  let still: lava.LavaHandle | undefined;
+  let reduced: lava.LavaHandle | undefined;
+  let media: ReturnType<typeof spyOn> | undefined;
+  try {
+    const stillDraws = countDraws(() => {
+      still = lava.mount(document.createElement("div"), { motion: false });
+    });
+    const stillReveal = lastReveal;
+
+    media = spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)",
+      media: query,
+      addEventListener() {},
+      removeEventListener() {},
+    }) as unknown as MediaQueryList);
+    const reducedDraws = countDraws(() => {
+      reduced = lava.mount(document.createElement("div"), { motion: true });
+    });
+    const reducedReveal = lastReveal;
+
+    expect(stillDraws).toBeGreaterThanOrEqual(threeSecondDraws);
+    expect(stillReveal).toBe(1);
+    expect(reducedDraws).toBeGreaterThanOrEqual(threeSecondDraws);
+    expect(reducedReveal).toBe(1);
+  } finally {
+    media?.mockRestore();
+    still?.destroy();
+    reduced?.destroy();
+    held.restore();
+  }
+});
+
+test("a moving lava refill on resize resets reveal and spreads warm-up, while advance flushes any owed warm-up", () => {
+  const threeSecondDraws = lavaAdvanceDraws(3);
+  const oneSecondDraws = lavaAdvanceDraws(1);
+  const held = heldFrames();
+  const container = document.createElement("div");
+  const moving = lava.mount(container, { motion: true });
+  try {
+    const canvas = container.querySelector("canvas")!;
+    let frames = 0;
+    while (frames < 30 && lastReveal === 0) {
+      held.runFrames(40);
+      frames += 1;
+    }
+    expect(lastReveal).toBeGreaterThan(0);
+
+    sizeTo(canvas, 400, 188);
+    const resizeDraws = countDraws(() => held.resizeAll());
+    expect(resizeDraws).toBeLessThan(oneSecondDraws);
+    expect(lastReveal).toBe(0);
+
+    const flushAndAdvanceDraws = countDraws(() => moving.advance(1));
+    expect(resizeDraws + flushAndAdvanceDraws).toBeGreaterThanOrEqual(threeSecondDraws + oneSecondDraws);
+    expect(lastReveal).toBe(1);
+  } finally {
+    moving.destroy();
     held.restore();
   }
 });
