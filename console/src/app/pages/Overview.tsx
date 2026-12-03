@@ -93,7 +93,8 @@ export function Overview() {
   const waiting = waitingRows(view.hosts, view.pullRequests, view.now);
   const shown = (count: number) => (loaded ? count : undefined);
   const merged = since == null ? view.mergedToday : ranged.rows;
-  const mergedCount = since == null || ranged.settled ? shown(merged.length) : undefined;
+  const mergedReady = since == null || ranged.settled;
+  const mergedCount = mergedReady ? shown(merged.length) : undefined;
   const more = merged.length - SHOWN_MERGES;
   const weekBars = useRef<HTMLDivElement>(null);
   const page = useRef<HTMLDivElement>(null);
@@ -162,14 +163,14 @@ export function Overview() {
               count={mergedCount}
               empty={picked.empty}
               aside={(
-                <span className="inline-flex items-center gap-3 py-1">
-                  {mergedCount != null && more > 0 && (
-                    <Link to="/runs" search={(previous: ScopeSearch) => ({ ...keepScope(previous), state: "merged", range })} className="inline-flex items-center gap-1.5 font-sans text-[13px] text-ink-2 hover:text-ink">
+                <>
+                  {mergedReady && more > 0 && (
+                    <Link to="/runs" search={(previous: ScopeSearch) => ({ ...keepScope(previous), state: "merged", range })} className="inline-flex items-center gap-1.5 whitespace-nowrap font-sans text-[13px] text-ink-2 hover:text-ink">
                       {more} more <span aria-hidden="true">→</span>
                     </Link>
                   )}
                   <Segmented label="Merged range" options={MERGED_RANGES} value={range} onPick={setRange} />
-                </span>
+                </>
               )}
             >
               <MergedRows rows={merged.slice(0, SHOWN_MERGES)} colours={colours} now={view.now} />

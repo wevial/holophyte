@@ -534,3 +534,42 @@ test("when a range has no merges, Merged shows that range's empty line", async (
     expect(within(mergedRegion()).queryByRole("link", { name: /more$/ })).toBeNull();
   }
 });
+
+test("on Today during a first-load status failure, Merged still shows the N more link when shipped returns more than three merges", async () => {
+  const merges = mergesOn(51, "HOLO", 4, on(14, 14, 40));
+  await mountWeek("#/", async (url) => {
+    if (url === `${DEMO}/peers`) return Response.json({ self: "writer-host:7710", peers: [] });
+    if (url === `${DEMO}/status`) return new Response("unavailable", { status: 503 });
+    if (url.startsWith(`${DEMO}/shipped?`)) return Response.json({ rows: merges, next_before: null, limit: 50 });
+    return new Response("not found", { status: 404 });
+  });
+  expect(screen.getByText("Asking writer-host for its projects…")).toBeTruthy();
+  expect(mergedRegion().querySelector("[data-count]")).toBeNull();
+  const link = within(mergedRegion()).getByRole("link", { name: "1 more" });
+  expect(link.getAttribute("href")).toBe("/#/runs?state=merged&range=today");
+});
+
+test("Merged's header wraps its overflow link and range control, and narrow merge rows stack their metadata under the title", async () => {
+  const merges = [
+    ...mergesOn(61, "HOLO", 2, on(14, 14, 40)),
+    { ...merged(60, "HOLO-60", on(13, 9, 5)), pr_url: null, merge_sha: "3c9a2f1d0e4b5a6978877665544332211aabbccd", commit_url: null },
+    merged(59, "HOLO-59", on(12, 11, 0)),
+  ];
+  await mountWeek("#/", weekFleet({ [DEMO]: [merges] }));
+  await pickMergedRange("7d");
+
+  const region = mergedRegion();
+  const header = region.querySelector("header")!;
+  const link = within(region).getByRole("link", { name: "1 more" });
+  const range = mergedRangeGroup();
+  expect(classes(header)).toContain("flex-wrap");
+  expect([link.parentElement, range.parentElement]).toEqual([header, header]);
+
+  const list = within(region).getByRole("list", { name: "Merged runs" });
+  expect(classes(list)).toContain("@container");
+  const row = region.querySelector<HTMLElement>('li[data-merge="HOLO-60"]')!;
+  expect(row.querySelector("time")?.textContent).toBe("Tue 09:05");
+  expect(classes(row)).toEqual(expect.arrayContaining(["@max-[400px]:grid-cols-[16px_minmax(0,1fr)]"]));
+  const meta = row.querySelector("time")!.parentElement!;
+  expect(classes(meta)).toEqual(expect.arrayContaining(["@max-[400px]:col-start-2", "@max-[400px]:flex-wrap"]));
+});
