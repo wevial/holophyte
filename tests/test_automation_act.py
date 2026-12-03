@@ -980,8 +980,7 @@ class RerunTimeoutTests(ActFixture):
         def destination(handler, release):
             received.append((handler.command, handler.path,
                              handler.headers.get("Authorization")))
-            if handler.path == "/slow":
-                release.wait(timeout=5)
+            if handler.path == "/slow" and release.wait(timeout=0.16):
                 return
             body = b'{"ok": true}'
             handler.send_response(200)
@@ -995,8 +994,8 @@ class RerunTimeoutTests(ActFixture):
 
         def redirect(handler, release):
             target = "/slow" if handler.path.endswith("/slow") else "/fast"
-            if target == "/slow":
-                release.wait(timeout=0.1)
+            if target == "/slow" and release.wait(timeout=0.16):
+                return
             handler.send_response(302)
             handler.send_header(
                 "Location", f"http://127.0.0.1:{dest_port}{target}")
