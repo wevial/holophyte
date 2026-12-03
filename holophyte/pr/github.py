@@ -1,3 +1,5 @@
+import http.client
+import io
 import json
 import os
 import re
@@ -700,6 +702,124 @@ class _TokenStaysHome(urllib.request.HTTPRedirectHandler):
         return new
 
 
+def _remaining(end):
+    left = end - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("timed out")
+    return left
+
+
+class _DeadlineStream(io.RawIOBase):
+    def __init__(self, sock, raw, end):
+        self._sock = sock
+        self._raw = raw
+        self._end = end
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        self._sock.settimeout(_remaining(self._end))
+        return self._raw.readinto(b)
+
+    def fileno(self):
+        return self._raw.fileno()
+
+    def close(self):
+        if not self.closed:
+            try:
+                self._raw.close()
+            finally:
+                super().close()
+
+
+class _DeadlineSocket:
+    def __init__(self, sock, end):
+        self._sock = sock
+        self._end = end
+
+    def sendall(self, data):
+        with memoryview(data) as view, view.cast("B") as raw:
+            pos = 0
+            while pos < len(raw):
+                self._sock.settimeout(_remaining(self._end))
+                sent = self._sock.send(raw[pos:])
+                if not sent:
+                    raise ConnectionResetError("socket connection broken")
+                pos += sent
+
+    def makefile(self, mode="r", buffering=None, *args, **kwargs):
+        if mode != "rb" or args or kwargs:
+            return self._sock.makefile(mode, buffering, *args, **kwargs)
+        raw = self._sock.makefile("rb", buffering=0)
+        stream = _DeadlineStream(self._sock, raw, self._end)
+        if buffering == 0:
+            return stream
+        size = io.DEFAULT_BUFFER_SIZE if buffering in (None, -1) else buffering
+        return io.BufferedReader(stream, size)
+
+    def close(self):
+        self._sock.close()
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+class _DeadlineHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args, end, **kwargs):
+        self._end = end
+        super().__init__(*args, **kwargs)
+
+    def connect(self):
+        self.timeout = _remaining(self._end)
+        super().connect()
+        self.sock = _DeadlineSocket(self.sock, self._end)
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, end, **kwargs):
+        self._end = end
+        super().__init__(*args, **kwargs)
+
+    def connect(self):
+        self.timeout = _remaining(self._end)
+        http.client.HTTPConnection.connect(self)
+        self.sock.settimeout(_remaining(self._end))
+        self.sock = self._context.wrap_socket(
+            self.sock, server_hostname=self._tunnel_host or self.host)
+        self.sock = _DeadlineSocket(self.sock, self._end)
+
+
+class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, end):
+        super().__init__()
+        self._end = end
+
+    def http_open(self, req):
+        return self.do_open(
+            lambda host, **kw: _DeadlineHTTPConnection(
+                host, end=self._end, **kw), req)
+
+
+class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, end):
+        super().__init__()
+        self._end = end
+
+    def https_open(self, req):
+        return self.do_open(
+            lambda host, **kw: _DeadlineHTTPSConnection(
+                host, end=self._end, **kw), req, context=self._context)
+
+
+def _timeout_detail(err, limit):
+    if isinstance(err, TimeoutError) or (
+            isinstance(err, urllib.error.URLError)
+            and isinstance(err.reason, TimeoutError)):
+        return f"timed out in {limit:g}s"
+    return str(err)
+
+
 def _api_output(host, method, path, payload, token, accept=JSON,
                 timeout=None):
     return _api_bytes(host, method, path, payload, token, accept,
@@ -725,17 +845,26 @@ def _api_bytes(host, method, path, payload, token, accept, timeout=None):
     if limit <= 0:
         raise InfraFailure(f"GitHub did not answer {method} {path}:"
                            f" timed out in {limit:g}s")
+    end = time.monotonic() + limit
+    opener = urllib.request.build_opener(
+        _DeadlineHTTPHandler(end), _DeadlineHTTPSHandler(end),
+        _TokenStaysHome)
     try:
-        opener = urllib.request.build_opener(_TokenStaysHome)
         with opener.open(request, timeout=limit) as response:
             return response.read()
     except urllib.error.HTTPError as e:
-        detail = " ".join(e.read().decode("utf-8", "replace").split())[-500:]
+        try:
+            detail = " ".join(
+                e.read().decode("utf-8", "replace").split())[-500:]
+        except (OSError, http.client.HTTPException) as err:
+            detail = _timeout_detail(err, limit)
+        finally:
+            e.close()
         raise InfraFailure(f"GitHub refused {method} {path} ({e.code}):"
                            f" {detail}") from None
-    except (urllib.error.URLError, OSError) as e:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
         raise InfraFailure(f"GitHub did not answer {method} {path}:"
-                           f" {e}") from None
+                           f" {_timeout_detail(e, limit)}") from None
 
 
 def _short(value):

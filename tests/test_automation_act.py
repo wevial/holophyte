@@ -500,17 +500,18 @@ class RerunTimeoutTests(ActFixture):
         self.assertEqual(len(self.rerun_posts("alpha")), 2)
         self.assertLess(elapsed, 2.4)
 
-    def test_rest_timeout_bounds_the_token_path(self):
+    def token_post(self, serve, timeout, pattern):
         release = threading.Event()
 
-        class SlowHandler(BaseHTTPRequestHandler):
+        class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
-                release.wait(timeout=5)
+                with contextlib.suppress(OSError):
+                    serve(self, release)
 
             def log_message(self, *_args):
                 pass
 
-        server = HTTPServer(("127.0.0.1", 0), SlowHandler)
+        server = HTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=server.serve_forever,
                          kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(server.server_close)
@@ -522,10 +523,45 @@ class RerunTimeoutTests(ActFixture):
                 patch.object(github, "API",
                              f"http://127.0.0.1:{server.server_address[1]}"), \
                 patch.dict(os.environ, {"GH_TOKEN": "ghp-timeout-test"}), \
-                self.assertRaisesRegex(InfraFailure, "timed out"):
+                self.assertRaisesRegex(InfraFailure, pattern):
             github.rest(SimpleNamespace(), self.PULL, "POST", RERUN_PATH,
-                        timeout=0.3)
-        self.assertLess(time.monotonic() - started, 2.0)
+                        timeout=timeout)
+        return time.monotonic() - started
+
+    def test_rest_timeout_bounds_the_token_path(self):
+        elapsed = self.token_post(
+            lambda _handler, release: release.wait(timeout=5),
+            0.3, "timed out")
+        self.assertLess(elapsed, 2.0)
+
+    def test_rest_timeout_bounds_a_slow_trickling_token_response(self):
+        body = b"{" + b" " * 38 + b"}"
+
+        def trickle(handler, release):
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            for index in range(len(body)):
+                handler.wfile.write(body[index:index + 1])
+                handler.wfile.flush()
+                if release.wait(timeout=0.05):
+                    return
+
+        elapsed = self.token_post(trickle, 0.25, r"timed out in 0\.25s")
+        self.assertLess(elapsed, 1.0)
+
+    def test_rest_timeout_turns_a_stalled_error_body_into_infra_failure(self):
+        def stall_error(handler, release):
+            handler.send_response(503)
+            handler.send_header("Content-Length", "100")
+            handler.end_headers()
+            handler.wfile.write(b"upstream error: ")
+            handler.wfile.flush()
+            release.wait(timeout=5)
+
+        elapsed = self.token_post(stall_error, 0.25,
+                                  r"\(503\): timed out in 0\.25s")
+        self.assertLess(elapsed, 1.0)
 
 
 class PolicyTests(ActFixture):
