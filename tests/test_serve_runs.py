@@ -26,6 +26,7 @@ import holophyte.cli.report  # noqa: E402 - after the sys.path insert above
 import holophyte.config.project  # noqa: E402 - after the sys.path insert above
 import holophyte.loop.pipeline  # noqa: E402 - after the sys.path insert above
 import holophyte.pr.pullrequest  # noqa: E402 - after the sys.path insert above
+import holophyte.serve.serve_pipeline  # noqa: E402 - after the sys.path insert above
 import holophyte.serve.serve_runs  # noqa: E402 - after the sys.path insert above
 import store  # noqa: E402 - after the sys.path insert above
 import store.stages  # noqa: E402 - after the sys.path insert above
@@ -1335,3 +1336,53 @@ class HostSecretsTests(HostServeCase):
         self.assertEqual((code, body['attempts'][0]['detail']['error']),
                          (200, 'saw [redacted]'))
         self.assertNotIn(secret_a, json.dumps(body))
+
+    def test_a_reload_during_anothers_pipeline_request_does_not_leak_patterns(self):
+        pattern = 'alpha-pipeline-pattern-0123456789'
+        beta_secret = 'beta-reloaded-secret-0123456789'
+        self.config('alpha', f'\n[merge]\nprivate_patterns = ["{pattern}"]\n')
+        beta_config = Project.locate(self.paths['beta']).config_path
+        beta_base = beta_config.read_text()
+        with store.open(str(Project.locate(self.paths['beta']).store_path)) as conn:
+            store.stages.open_stage(
+                conn, 1, 'implement',
+                detail={'error': f'{beta_secret} ordinary {pattern}'})
+        self.start()
+        held = threading.Event()
+        release = threading.Event()
+        real_answered = holophyte.serve.serve_pipeline.answered
+
+        def pause_while_held(*args, **kwargs):
+            held.set()
+            release.wait(timeout=5)
+            return real_answered(*args, **kwargs)
+
+        alpha_results = []
+
+        def fetch_pipeline():
+            try:
+                alpha_results.append(
+                    self.request('GET', '/projects/alpha/pipeline')[0])
+            except Exception as error:
+                alpha_results.append(error)
+
+        with patch.object(holophyte.serve.serve_pipeline, 'answered',
+                          side_effect=pause_while_held):
+            alpha_req = threading.Thread(target=fetch_pipeline)
+            alpha_req.start()
+            try:
+                self.assertTrue(held.wait(timeout=5))
+                beta_config.write_text(
+                    beta_base + f"\n[extra]\napi_key = '{beta_secret}'\n")
+                self.assertEqual(self.request('GET', '/status')[0], 200)
+                beta_config.write_text(beta_base + '\n# rotated\n')
+                self.assertEqual(
+                    self.request('GET', '/projects/beta/runs/1/stages')[0], 200)
+            finally:
+                release.set()
+                alpha_req.join(timeout=5)
+        self.assertFalse(alpha_req.is_alive())
+        self.assertEqual(alpha_results, [200])
+        code, body = self.request('GET', '/projects/beta/runs/1/stages')
+        self.assertEqual((code, body['attempts'][0]['detail']['error']),
+                         (200, f'[redacted] ordinary {pattern}'))

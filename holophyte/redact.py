@@ -381,11 +381,17 @@ def safe_print(*args, **kwargs):
     builtins.print(*(redact_values(str(arg)) for arg in args), **kwargs)
 
 
+def config_secrets(document):
+    values = (str(v) for v in secret_leaves(document or {}).values())
+    return frozenset(v for v in values if v.strip())
+
+
 def known_secrets(document, environ=None):
     environ = os.environ if environ is None else environ
-    values = [str(v) for v in secret_leaves(document or {}).values()]
-    values += [environ.get(name, "") for name in ENV_SECRETS]
-    return frozenset(v for v in values if v.strip()) | _environment_values
+    values = (environ.get(name, "") for name in ENV_SECRETS)
+    return (config_secrets(document)
+            | frozenset(v for v in values if v.strip())
+            | _environment_values)
 
 
 _SECRETS_SEEN = {}
