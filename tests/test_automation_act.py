@@ -5,6 +5,7 @@ the factory's `gh api` path to a `gh` on PATH that logs each method and path.
 Run: python3 -m unittest discover -s tests -p 'test_automation_act.py' -v
 """
 import contextlib
+import http.client
 import json
 import os
 import signal
@@ -702,6 +703,52 @@ class RerunTimeoutTests(ActFixture):
         self.assertTrue(served.is_set())
         self.assertEqual(raw, b"".join(chunks))
         self.assertEqual(text, "".join(f"chunk-{i}\n" for i in range(9)))
+
+    def test_token_opener_oserror_raises_infra_failure(self):
+        missing = str(self.root / "missing-dir" / "keylog")
+        for timeout in (None, 0.5):
+            with self.subTest(timeout=timeout), \
+                    patch.object(github.shutil, "which", return_value=None), \
+                    patch.dict(os.environ, self.token_env(
+                        SSLKEYLOGFILE=missing)), \
+                    self.assertRaisesRegex(
+                        InfraFailure,
+                        rf"GitHub did not answer POST {RERUN_PATH}:"):
+                if timeout is None:
+                    github.rest(SimpleNamespace(), self.PULL, "POST",
+                                RERUN_PATH)
+                else:
+                    github.rest(SimpleNamespace(), self.PULL, "POST",
+                                RERUN_PATH, timeout=timeout)
+
+    def test_omitted_timeout_propagates_incomplete_read(self):
+        def truncated(status, body):
+            def serve(handler, _release):
+                handler.send_response(status)
+                handler.send_header("Content-Length", "100")
+                handler.end_headers()
+                handler.wfile.write(body)
+                handler.wfile.flush()
+            return serve
+
+        cases = (
+            ("rerun_503", 503, b"upstream error", lambda: github.rest(
+                SimpleNamespace(), self.PULL, "POST", RERUN_PATH)),
+            ("job_log_200", 200, b"partial log\n", lambda: github.job_log(
+                SimpleNamespace(), self.PULL, 41)),
+        )
+        for name, status, body, call in cases:
+            with self.subTest(case=name):
+                server, served = self.loopback_server(truncated(status, body))
+                with patch.object(github.shutil, "which", return_value=None), \
+                        patch.object(
+                            github, "API",
+                            f"http://127.0.0.1:{server.server_address[1]}"), \
+                        patch.dict(os.environ, self.token_env()), \
+                        self.assertRaises(http.client.IncompleteRead) as err:
+                    call()
+                self.assertTrue(served.is_set())
+                self.assertEqual(err.exception.partial, body)
 
 
 class PolicyTests(ActFixture):

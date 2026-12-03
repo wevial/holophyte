@@ -881,13 +881,48 @@ def _api_output(host, method, path, payload, token, accept=JSON,
                       timeout=timeout).decode("utf-8", "replace")
 
 
-def _api_opener(timeout):
-    if timeout is None:
-        return urllib.request.build_opener(_TokenStaysHome)
+def _api_read_default(request, method, path):
+    try:
+        opener = urllib.request.build_opener(_TokenStaysHome)
+        with opener.open(request, timeout=PR_TIMEOUT) as response:
+            return response.read()
+    except urllib.error.HTTPError as e:
+        try:
+            detail = " ".join(
+                e.read().decode("utf-8", "replace").split())[-500:]
+        finally:
+            e.close()
+        raise InfraFailure(f"GitHub refused {method} {path} ({e.code}):"
+                           f" {detail}") from None
+    except (urllib.error.URLError, OSError) as e:
+        raise InfraFailure(f"GitHub did not answer {method} {path}:"
+                           f" {e}") from None
+
+
+def _api_read_bounded(request, method, path, timeout):
+    if timeout <= 0:
+        raise InfraFailure(f"GitHub did not answer {method} {path}:"
+                           f" timed out in {timeout:g}s")
     end = time.monotonic() + timeout
-    return urllib.request.build_opener(
-        _DeadlineHTTPHandler(end), _DeadlineHTTPSHandler(end),
-        _TokenStaysHome)
+    try:
+        opener = urllib.request.build_opener(
+            _DeadlineHTTPHandler(end), _DeadlineHTTPSHandler(end),
+            _TokenStaysHome)
+        with opener.open(request, timeout=timeout) as response:
+            return response.read()
+    except urllib.error.HTTPError as e:
+        try:
+            detail = " ".join(
+                e.read().decode("utf-8", "replace").split())[-500:]
+        except (OSError, http.client.HTTPException) as err:
+            detail = _timeout_detail(err, timeout)
+        finally:
+            e.close()
+        raise InfraFailure(f"GitHub refused {method} {path} ({e.code}):"
+                           f" {detail}") from None
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        raise InfraFailure(f"GitHub did not answer {method} {path}:"
+                           f" {_timeout_detail(e, timeout)}") from None
 
 
 def _api_bytes(host, method, path, payload, token, accept, timeout=None):
@@ -905,27 +940,9 @@ def _api_bytes(host, method, path, payload, token, accept, timeout=None):
                  "Accept": accept,
                  "Content-Type": "application/json",
                  "User-Agent": "holophyte"})
-    limit = PR_TIMEOUT if timeout is None else timeout
-    if limit <= 0:
-        raise InfraFailure(f"GitHub did not answer {method} {path}:"
-                           f" timed out in {limit:g}s")
-    opener = _api_opener(timeout)
-    try:
-        with opener.open(request, timeout=limit) as response:
-            return response.read()
-    except urllib.error.HTTPError as e:
-        try:
-            detail = " ".join(
-                e.read().decode("utf-8", "replace").split())[-500:]
-        except (OSError, http.client.HTTPException) as err:
-            detail = _timeout_detail(err, limit)
-        finally:
-            e.close()
-        raise InfraFailure(f"GitHub refused {method} {path} ({e.code}):"
-                           f" {detail}") from None
-    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
-        raise InfraFailure(f"GitHub did not answer {method} {path}:"
-                           f" {_timeout_detail(e, limit)}") from None
+    if timeout is None:
+        return _api_read_default(request, method, path)
+    return _api_read_bounded(request, method, path, timeout)
 
 
 def _short(value):
