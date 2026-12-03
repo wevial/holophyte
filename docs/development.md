@@ -322,6 +322,8 @@ Each module, one line:
   briefs a reviewer is sent, with the git scope they read.
 - `holophyte/review/reply_parsing.py` — reviewer output as structured findings,
   witness checks and a verdict.
+- `holophyte/review/js_titles.py` — JS, TS and JSX test-title and template-literal
+  scanner shared by `holophyte/review/reply_parsing.py` and review briefs.
 - `holophyte/review/json_reply.py` — the review reply as schema-checked JSON:
   the `review_reply.schema.json` path, the brief that describes its fields,
   the rendering of a valid reply into the line format
