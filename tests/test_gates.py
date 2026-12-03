@@ -453,6 +453,29 @@ class ImportingTestsTests(unittest.TestCase):
         self.assertEqual(set(self.ran()), {"test_a", "test_unrelated"})
         self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
 
+    def test_a_multiline_importer_without_space_before_paren_fails_the_gate(self):
+        self.add_test("test_a", "a", import_stmt="from pkg import(\n    a,\n)")
+        self.onto_main()
+        self.change_a(2)
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertEqual(set(self.ran()), {"test_a", "test_unrelated"})
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+
+    def test_a_multiline_package_importer_without_space_fails_when_init_changes(self):
+        self.write("pkg/__init__.py", "VALUE = 1\n")
+        self.write("tests/test_pkg.py", (
+            "import unittest\nfrom pkg import(\n    VALUE,\n)\n\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_value(self):\n"
+            "        self.assertEqual(VALUE, 1)\n"))
+        self.onto_main()
+        self.write("pkg/__init__.py", "VALUE = 2\n")
+        self.git("commit", "-q", "-am", "change pkg.__init__")
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("FAILED: tests/test_pkg.py imports a changed module", out)
+
     def test_a_multiline_importer_after_a_commented_line_runs(self):
         self.add_test("test_a", "a", import_stmt=(
             "from pkg import (\n    b,  # noqa: E402\n    a,\n)"))

@@ -31,6 +31,7 @@ DECLARED_RE = re.compile(
     r"(?:[—–:-]+[ \t]*)?(.*?)[*`_ \t]*$", re.IGNORECASE | re.MULTILINE)
 IMPORT_RE = re.compile(r"^\s*import\s+(.+)$")
 FROM_RE = re.compile(r"^\s*from\s+([\w.]+)\s+import\s+(.+)$")
+OPEN_FROM_RE = re.compile(r"^\s*from\s+([\w.]+)\s+import\s*(\(.*)$")
 IMPORT_LINE = r"^[[:space:]]*(import|from)[[:space:]]"
 BRIEF = ("\n\nInclude in your reply, before any closing line asked for "
          "below, one line naming the riskiest thing the change touches:\n"
@@ -105,11 +106,10 @@ def imported(line, source):
 
 
 def _open_from_package(line, source):
-    if not (found := FROM_RE.match(line)):
+    if not (found := OPEN_FROM_RE.match(line)):
         return None
     head = found.group(2).split("#", 1)[0]
-    return (_absolute(found.group(1), source)
-            if "(" in head and ")" not in head else None)
+    return _absolute(found.group(1), source) if ")" not in head else None
 
 
 def _read_blobs(root, sha, paths):
@@ -139,11 +139,11 @@ def _statement(lines, lineno):
         parts.append(before + close)
         if close:
             break
-    return " ".join(parts)
+    return " ".join(parts).replace("(", " (", 1)
 
 
-def _record_imports(found, modules, line, source):
-    for module in imported(line, source) & modules.keys():
+def _record_imports(found, modules, names, source):
+    for module in names & modules.keys():
         if modules[module] != source:
             found[modules[module]].add(source)
 
@@ -162,13 +162,16 @@ def importers(root, sha, modules):
         name, _, rest = record.partition("\0")
         lineno, _, line = rest.partition("\0")
         source = name.partition(":")[2]
-        _record_imports(found, modules, line, source)
-        if lineno.isdigit() and _open_from_package(line, source) in parents:
-            pending.setdefault(source, []).append(int(lineno))
+        _record_imports(found, modules, imported(line, source), source)
+        if lineno.isdigit() and (package := _open_from_package(line, source)):
+            _record_imports(found, modules, {package}, source)
+            if package in parents:
+                pending.setdefault(source, []).append(int(lineno))
     for source, text in _read_blobs(root, sha, pending):
         lines = text.split("\n")
         for lineno in pending[source]:
-            _record_imports(found, modules, _statement(lines, lineno), source)
+            _record_imports(found, modules,
+                            imported(_statement(lines, lineno), source), source)
     return found
 
 
