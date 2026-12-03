@@ -68,9 +68,7 @@ CONDITION_PAIR = ('test("test_a", () => {{ if (true) /"/.test("text"); '
                   'expect({a}); }}); test("test_b", () => expect({b}));\n')
 EACH_PAIR = ('test("a", () => expect({a}));\n'
              'it.each([[1], [2]])("doubles %i", (n) => expect(n * {b}));\n')
-TYPED_EACH_PAIR = ('test("a", () => expect({a}));\n'
-                   'it.each<[number]>([[1], [2]])("doubles %i", '
-                   '(n) => expect(n * {b}));\n')
+TYPED_EACH_PAIR = EACH_PAIR.replace("it.each(", "it.each<[number]>(")
 GO_PAIR = ("package pair\n\nfunc TestFooBar(t *testing.T) {{ _ = {a} }}\n\n"
            "func TestFoo(t *testing.T) {{ _ = {b} }}\n")
 ASYNC_PAIR = ("async def test_a(): assert {a}\n\n\n"
@@ -386,6 +384,8 @@ class TrimLoopTests(TrimFixture):
         [result] = self.results()
         self.assertEqual(result["outcome"], "reverted")
         self.assertIn("criterion witness", result["reason"])
+        self.assertEqual(self.git("show", f"main:{path}"),
+                         pair.format(a="3", b="4"))
 
     def test_deleting_a_multiline_js_test_from_a_named_file_is_reverted(self):
         self.assert_witness_reverted(
@@ -408,14 +408,10 @@ class TrimLoopTests(TrimFixture):
     def test_deleting_an_it_each_test_from_a_named_js_file_is_reverted(self):
         self.assert_witness_reverted(
             "pair.test.js", EACH_PAIR, 'test("a", () => expect(3));\n')
-        self.assertIn('it.each([[1], [2]])("doubles %i"',
-                      self.git("show", "main:pair.test.js"))
 
     def test_deleting_a_typed_it_each_test_from_a_named_ts_file_is_reverted(self):
         self.assert_witness_reverted(
             "pair.test.ts", TYPED_EACH_PAIR, 'test("a", () => expect(3));\n')
-        self.assertIn('it.each<[number]>([[1], [2]])("doubles %i"',
-                      self.git("show", "main:pair.test.ts"))
 
     def test_deleting_a_test_from_a_named_file_with_glob_characters_is_reverted(self):
         path = "app/[id]/route.test.ts"

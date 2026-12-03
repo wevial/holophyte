@@ -451,9 +451,7 @@ def _code_end(text, i, patterns, depth=1, titles=None):
     parens, condition = [], False
     while i < len(text) and depth != 0:
         title = titles is not None and _JS_TITLE.match(text, i)
-        skipped = not title and (_JS_SKIPPED.match(text, i) or (
-            text[i] == "/" and _regex_starts(text, i, condition)
-            and _JS_REGEX.match(text, i)))
+        skipped = not title and _skipped(text, i, condition, backticks=False)
         if title:
             titles.append(title[2] if title[2] is not None else title[3])
             parens.append(False)
@@ -512,23 +510,27 @@ def _template_literals(text, i, patterns, titles=None):
 
 _DECLARED = re.compile(
     r"(?<![.\w$])(?:it|test)"
-    r"(?:\.(?:only|skip|concurrent|todo|failing|serial))*(?:(\.each)\b|\s*\()")
+    r"(?:\.(?:only|skip|concurrent|todo|failing|serial))*(?:(\.each)\b\s*|\s*\()")
 
 
-_EACH_DECLARED = re.compile(r"(?<![.\w$])(?:it|test)(\.each)\b")
+_EACH_DECLARED = re.compile(r"(?<![.\w$])(?:it|test)(\.each)\b\s*")
 
 
 _TITLE = re.compile(r"\s*(['\"`])((?:(?!\1)[^\\]|\\.)*)\1")
 
 
-_EACH_TITLE = re.compile(r"\s*\(" + _TITLE.pattern)
+_OPEN = re.compile(r"\s*\(")
+
+
+_EACH_TITLE = re.compile(_OPEN.pattern + _TITLE.pattern)
 
 
 _BACKTICKED = re.compile(r"`(?:[^`\\]|\\.)*`")
 
 
-def _skipped(text, i, condition=False):
-    return (_JS_SKIPPED.match(text, i) or _BACKTICKED.match(text, i)
+def _skipped(text, i, condition, *, backticks=True):
+    return (_JS_SKIPPED.match(text, i)
+            or backticks and _BACKTICKED.match(text, i)
             or text[i] == "/" and _regex_starts(text, i, condition)
             and _JS_REGEX.match(text, i))
 
@@ -550,15 +552,12 @@ def _angle_end(text, i):
 
 
 def _each_open(text, i):
-    while i < len(text) and text[i].isspace():
-        i += 1
-    if i < len(text) and text[i] == "<":
+    if text.startswith("<", i):
         i = _angle_end(text, i)
         if i is None:
             return None
-        while i < len(text) and text[i].isspace():
-            i += 1
-    return i + 1 if i < len(text) and text[i] == "(" else None
+    paren = _OPEN.match(text, i)
+    return paren.end() if paren else None
 
 
 def _match_declared(text, i, pattern):
