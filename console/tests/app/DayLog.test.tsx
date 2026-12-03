@@ -13,7 +13,14 @@ const entry = (kind: string, source = "loop", text = ""): LedgerEntry => ({
   at: 0, run: null, ticket: null, pr_url: null, kind, source, text,
 });
 
+const MERGE = entry("merge");
+const OPERATOR = entry("intervention", "operator", "human requeue: retry");
+const ROUND = entry("round", "loop", "Round 1: APPROVE");
+const THREE = [MERGE, OPERATOR, ROUND];
+
 const fillOf = (element: Element) => [...element.classList].filter((name) => /^(bg|from|to)-/.test(name));
+const cellOf = (row: HTMLElement) => row.querySelector("[data-tone]")!.parentElement!;
+const partsOf = (cell: Element) => [...cell.children].map((child) => child.getAttribute("data-rail") ?? child.getAttribute("data-tone"));
 const SOLID = ["bg-rule"];
 const FADE = ["bg-linear-to-b", "from-rule", "to-transparent"];
 
@@ -34,35 +41,23 @@ function renderLog(entries: LedgerEntry[]) {
 afterEach(cleanup);
 
 test("glyph elements carry no background class across merged, failed, needs-you, operator and quiet dot rows", () => {
-  const rows = renderLog([
-    entry("merge"),
-    entry("failure"),
-    entry("park"),
-    entry("intervention", "operator", "human requeue: retry after flaky check"),
-    entry("round", "loop", "Round 1: APPROVE"),
-  ]);
+  const rows = renderLog([MERGE, entry("failure"), entry("park"), OPERATOR, ROUND]);
   const glyphs = rows.map((row) => row.querySelector("[data-tone]")!);
   expect(glyphs.map((glyph) => glyph.getAttribute("data-tone"))).toEqual(["live", "bad", "ask", "act", "ink-3"]);
   for (const glyph of glyphs) {
     expect(glyph.getAttribute("aria-hidden")).toBe("true");
-    expect([...glyph.classList].filter((name) => name.startsWith("bg-"))).toEqual([]);
+    expect(fillOf(glyph)).toEqual([]);
   }
 });
 
 test("a middle row with a glyph draws decorative rail segments above and below the glyph without covering it", () => {
-  const rows = renderLog([
-    entry("merge"),
-    entry("intervention", "operator", "human steer: keep the rail broken"),
-    entry("round", "loop", "Round 1: APPROVE"),
-  ]);
-  const glyph = rows[1]!.querySelector("[data-tone]")!;
-  const cell = glyph.parentElement!;
+  const rows = renderLog(THREE);
+  const cell = cellOf(rows[1]!);
   expect(cell.classList.contains("flex")).toBe(true);
   expect(cell.classList.contains("flex-col")).toBe(true);
   expect(cell.classList.contains("gap-0.5")).toBe(true);
-  const children = [...cell.children];
-  expect(children.map((child) => child.getAttribute("data-rail") ?? child.getAttribute("data-tone"))).toEqual(["above", "act", "below"]);
-  const [above, , below] = children as [Element, Element, Element];
+  expect(partsOf(cell)).toEqual(["above", "act", "below"]);
+  const [above, , below] = [...cell.children] as [Element, Element, Element];
   for (const segment of [above, below]) {
     expect(segment.getAttribute("aria-hidden")).toBe("true");
     expect(segment.classList.contains("absolute")).toBe(false);
@@ -73,34 +68,30 @@ test("a middle row with a glyph draws decorative rail segments above and below t
 });
 
 test("the first row has no rail above its glyph and the last row fades only below its glyph", () => {
-  const three = renderLog([
-    entry("merge"),
-    entry("intervention", "operator", "human requeue: retry"),
-    entry("round", "loop", "Round 1: APPROVE"),
-  ]);
-  const firstCell = three[0]!.querySelector("[data-tone]")!.parentElement!;
+  const three = renderLog(THREE);
+  const firstCell = cellOf(three[0]!);
   expect(three[0]!.querySelector('[data-rail="above"]')).toBeNull();
-  expect([...firstCell.children].map((child) => child.getAttribute("data-rail") ?? child.getAttribute("data-tone"))).toEqual(["live", "below"]);
+  expect(partsOf(firstCell)).toEqual(["live", "below"]);
   expect(firstCell.classList.contains("pt-2")).toBe(true);
   const firstBelow = firstCell.lastElementChild!;
   expect(firstBelow.getAttribute("aria-hidden")).toBe("true");
   expect(fillOf(firstBelow)).toEqual(SOLID);
 
-  const lastCell = three[2]!.querySelector("[data-tone]")!.parentElement!;
-  expect([...lastCell.children].map((child) => child.getAttribute("data-rail") ?? child.getAttribute("data-tone"))).toEqual(["above", "ink-3", "below"]);
+  const lastCell = cellOf(three[2]!);
+  expect(partsOf(lastCell)).toEqual(["above", "ink-3", "below"]);
   expect(fillOf(lastCell.firstElementChild!)).toEqual(SOLID);
   expect(fillOf(lastCell.lastElementChild!)).toEqual(FADE);
   cleanup();
 
-  const one = renderLog([entry("merge")]);
-  const onlyCell = one[0]!.querySelector("[data-tone]")!.parentElement!;
+  const one = renderLog([MERGE]);
+  const onlyCell = cellOf(one[0]!);
   expect(one[0]!.querySelector('[data-rail="above"]')).toBeNull();
-  expect([...onlyCell.children].map((child) => child.getAttribute("data-rail") ?? child.getAttribute("data-tone"))).toEqual(["live", "below"]);
+  expect(partsOf(onlyCell)).toEqual(["live", "below"]);
   expect(fillOf(onlyCell.lastElementChild!)).toEqual(FADE);
 });
 
 test("a row without a glyph keeps one continuous decorative rail segment", () => {
-  const many = Array.from({ length: 27 }, () => entry("merge"));
+  const many = Array.from({ length: 27 }, () => MERGE);
   const rows = renderLog(many);
   const overflow = rows.at(-1)!;
   expect(overflow.textContent).toBe("and 2 earlier today");
