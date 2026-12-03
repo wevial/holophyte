@@ -27,6 +27,7 @@ import holophyte.pr.pullrequest  # noqa: E402 - after the sys.path insert above
 import holophyte.serve.serve_runs  # noqa: E402 - after the sys.path insert above
 import store  # noqa: E402 - after the sys.path insert above
 import store.stages  # noqa: E402 - after the sys.path insert above
+import store.tickets  # noqa: E402 - after the sys.path insert above
 from holophyte.config.config_tables import LOOP_KEYS  # noqa: E402
 from holophyte.config.project import Project  # noqa: E402
 from holophyte.host.registry import Host  # noqa: E402
@@ -1231,12 +1232,10 @@ class HostSecretsTests(HostServeCase):
 
     def test_an_unreadable_project_config_adds_no_secrets_and_keeps_its_error(self):
         secret = 'healthy-alpha-secret-0123456789'
-        alpha_config = Project.locate(self.paths['alpha']).config_path
-        beta_config = Project.locate(self.paths['beta']).config_path
         self.config('alpha', f"\n[extra]\napi_key = '{secret}'\n")
-        beta_config.write_text("[extra]\napi_key = 'broken-secret'\n[[\n")
-        entries = {entry.path: entry for entry in Host.locate().projects()}
-        self.assertIsNone(entries[self.paths['alpha']].error)
-        self.assertIn(secret, seen_secrets(alpha_config))
-        self.assertIsNotNone(entries[self.paths['beta']].error)
-        self.assertEqual(seen_secrets(beta_config), frozenset())
+        self.config('beta', "\n[extra]\napi_key = 'broken-secret'\n[[\n")
+        alpha, beta = Host.locate().projects()
+        self.assertIsNone(alpha.error)
+        self.assertIn(secret, seen_secrets(alpha.target.config_path))
+        self.assertIsNotNone(beta.error)
+        self.assertEqual(seen_secrets(beta.target.config_path), frozenset())
