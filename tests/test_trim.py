@@ -43,6 +43,8 @@ from holophyte.agents.roles import agent  # noqa: E402
 from holophyte.loop.retire import SUBJECT, retire  # noqa: E402
 from holophyte.loop.test_removal import removed_outside_scope  # noqa: E402
 from holophyte.loop.trim import trim  # noqa: E402
+from holophyte.review.briefs import test_name_listing  # noqa: E402
+from holophyte.review.reply_parsing import test_names  # noqa: E402
 from tests.test_harness import CONFIG, FAKE_CLAUDE  # noqa: E402
 from tests.test_ticket_criteria_rows import COMMANDS, ticket_body  # noqa: E402
 
@@ -64,6 +66,11 @@ SPACED_PAIR = ('test ("test_a", () => expect({a}));\n'
                'test ("test_b", () => expect({b}));\n')
 CONDITION_PAIR = ('test("test_a", () => {{ if (true) /"/.test("text"); '
                   'expect({a}); }}); test("test_b", () => expect({b}));\n')
+EACH_PAIR = ('test("a", () => expect({a}));\n'
+             'it.each([[1], [2]])("doubles %i", (n) => expect(n * {b}));\n')
+TYPED_EACH_PAIR = ('test("a", () => expect({a}));\n'
+                   'it.each<[number]>([[1], [2]])("doubles %i", '
+                   '(n) => expect(n * {b}));\n')
 GO_PAIR = ("package pair\n\nfunc TestFooBar(t *testing.T) {{ _ = {a} }}\n\n"
            "func TestFoo(t *testing.T) {{ _ = {b} }}\n")
 ASYNC_PAIR = ("async def test_a(): assert {a}\n\n\n"
@@ -377,6 +384,7 @@ class TrimLoopTests(TrimFixture):
                                  "witnesses it.)", trimmed_pair, path, pair)
         self.assertEqual(self.review_candidates(fake), [self.shas()["work tests"]])
         [result] = self.results()
+        self.assertEqual(result["outcome"], "reverted")
         self.assertIn("criterion witness", result["reason"])
 
     def test_deleting_a_multiline_js_test_from_a_named_file_is_reverted(self):
@@ -396,6 +404,18 @@ class TrimLoopTests(TrimFixture):
         self.assert_witness_reverted(
             "pair.test.js", CONDITION_PAIR,
             'test("test_a", () => { if (true) /"/.test("text"); expect(3); });\n')
+
+    def test_deleting_an_it_each_test_from_a_named_js_file_is_reverted(self):
+        self.assert_witness_reverted(
+            "pair.test.js", EACH_PAIR, 'test("a", () => expect(3));\n')
+        self.assertIn('it.each([[1], [2]])("doubles %i"',
+                      self.git("show", "main:pair.test.js"))
+
+    def test_deleting_a_typed_it_each_test_from_a_named_ts_file_is_reverted(self):
+        self.assert_witness_reverted(
+            "pair.test.ts", TYPED_EACH_PAIR, 'test("a", () => expect(3));\n')
+        self.assertIn('it.each<[number]>([[1], [2]])("doubles %i"',
+                      self.git("show", "main:pair.test.ts"))
 
     def test_deleting_a_test_from_a_named_file_with_glob_characters_is_reverted(self):
         path = "app/[id]/route.test.ts"
@@ -1289,6 +1309,29 @@ class TrimStepTests(unittest.TestCase):
         [result] = self.payloads("trim_result")
         self.assertEqual((result["outcome"], result["reason"]),
                          ("skipped", "the worktree is mid-merge with main"))
+
+
+class EachTitleTests(unittest.TestCase):
+    def test_js_each_counting_excludes_disabled_modifiers_and_lists_typed(self):
+        active = (
+            'test("plain", () => { if (true) /"/.test("text"); });\n'
+            'test.each([[1]])("table %i", () => {});\n'
+            'it.each<[string, Record<string, () => void>]>([["x", {}]])'
+            '("nested %s", () => {});\n'
+            'test.skip("skipped", () => {});\n'
+            'test.todo("todo");\n'
+            'test.only("only", () => {});\n'
+            'it.skip.each([[1]])("skipped each %i", () => {});\n'
+            'it.only.each([[1]])("only each %i", () => {});\n'
+            'it.todo.each([[1]])("todo each %i", () => {});\n'
+        )
+        self.assertEqual(test_names(active, ".ts"),
+                         ["plain", "table %i", "nested %s"])
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "typed.test.ts").write_text(
+                TYPED_EACH_PAIR.format(a="1", b="2"))
+            self.assertIn('- typed.test.ts::"doubles %i"\n',
+                          test_name_listing(tmp, ["typed.test.ts"]))
 
 
 if __name__ == "__main__":

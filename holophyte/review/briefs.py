@@ -194,52 +194,8 @@ def _python_tests(text):
     return names
 
 
-_DECLARED = re.compile(
-    r"(?<![.\w$])(?:it|test)"
-    r"(?:\.(?:only|skip|concurrent|todo|failing|serial))*(\.each)?\s*\(")
-
-
-_TITLE = re.compile(r"\s*(['\"`])((?:(?!\1)[^\\]|\\.)*)\1")
-
-
-_EACH_TITLE = re.compile(r"\s*\(" + _TITLE.pattern)
-
-
-_BACKTICKED = re.compile(r"`(?:[^`\\]|\\.)*`")
-
-
-def _skipped(text, i):
-    from holophyte.review.reply_parsing import _JS_REGEX, _JS_SKIPPED, _regex_starts
-
-    return (_JS_SKIPPED.match(text, i) or _BACKTICKED.match(text, i)
-            or text[i] == "/" and _regex_starts(text, i, False)
-            and _JS_REGEX.match(text, i))
-
-
-def _declared_titles(text):
-    titles, closes, depth, i = [], [], 0, 0
-    while i < len(text):
-        skipped = _skipped(text, i)
-        declared = not skipped and _DECLARED.match(text, i)
-        if skipped or declared:
-            if declared and declared[1]:
-                closes.append(depth)
-            elif declared and (title := _TITLE.match(text, declared.end())):
-                titles.append(title[2])
-            depth += bool(declared)
-            i = (skipped or declared).end()
-            continue
-        depth += {"(": 1, ")": -1}.get(text[i], 0)
-        if text[i] == ")" and closes and closes[-1] == depth:
-            closes.pop()
-            if title := _EACH_TITLE.match(text, i + 1):
-                titles.append(title[2])
-        i += 1
-    return titles
-
-
 def _test_names(text, suffix):
-    from holophyte.review.reply_parsing import test_names
+    from holophyte.review.reply_parsing import _declared_titles, test_names
 
     if suffix == ".py":
         return _python_tests(text)

@@ -510,6 +510,94 @@ def _template_literals(text, i, patterns, titles=None):
     return literals, i
 
 
+_DECLARED = re.compile(
+    r"(?<![.\w$])(?:it|test)"
+    r"(?:\.(?:only|skip|concurrent|todo|failing|serial))*(?:(\.each)\b|\s*\()")
+
+
+_EACH_DECLARED = re.compile(r"(?<![.\w$])(?:it|test)(\.each)\b")
+
+
+_TITLE = re.compile(r"\s*(['\"`])((?:(?!\1)[^\\]|\\.)*)\1")
+
+
+_EACH_TITLE = re.compile(r"\s*\(" + _TITLE.pattern)
+
+
+_BACKTICKED = re.compile(r"`(?:[^`\\]|\\.)*`")
+
+
+def _skipped(text, i, condition=False):
+    return (_JS_SKIPPED.match(text, i) or _BACKTICKED.match(text, i)
+            or text[i] == "/" and _regex_starts(text, i, condition)
+            and _JS_REGEX.match(text, i))
+
+
+def _angle_end(text, i):
+    depth = 0
+    while i < len(text):
+        if skipped := _JS_SKIPPED.match(text, i) or _BACKTICKED.match(text, i):
+            i = skipped.end()
+            continue
+        if text.startswith("=>", i):
+            i += 2
+            continue
+        depth += {"<": 1, ">": -1}.get(text[i], 0)
+        i += 1
+        if depth == 0:
+            return i
+    return None
+
+
+def _each_open(text, i):
+    while i < len(text) and text[i].isspace():
+        i += 1
+    if i < len(text) and text[i] == "<":
+        i = _angle_end(text, i)
+        if i is None:
+            return None
+        while i < len(text) and text[i].isspace():
+            i += 1
+    return i + 1 if i < len(text) and text[i] == "(" else None
+
+
+def _match_declared(text, i, pattern):
+    match = pattern.match(text, i)
+    if match is None:
+        return None
+    if not match[1]:
+        return match.end(), False
+    end = _each_open(text, match.end())
+    return (end, True) if end is not None else None
+
+
+def _declared_titles(text, pattern=_DECLARED):
+    titles, closes, parens, condition, i = [], [], [], False, 0
+    while i < len(text):
+        if skipped := _skipped(text, i, condition):
+            i = skipped.end()
+            continue
+        if match := _match_declared(text, i, pattern):
+            end, is_each = match
+            if is_each:
+                closes.append(len(parens))
+            elif title := _TITLE.match(text, end):
+                titles.append(title[2])
+            parens.append(False)
+            i = end
+            continue
+        if text[i] == "(":
+            parens.append(_previous_token(text, i) in _CONDITIONS)
+        elif text[i] == ")":
+            condition = parens.pop() if parens else False
+            if closes and closes[-1] == len(parens):
+                closes.pop()
+                if title := _EACH_TITLE.match(text, i + 1):
+                    titles.append(title[2])
+        i += 1
+    return titles
+
+
 _GO_STRING = r'"((?:[^"\\\n]|\\.)*)"'
 
 
@@ -559,7 +647,7 @@ def test_names(text, suffix):
     if suffix == ".go":
         return _go_test_names(text)
     if suffix != ".py":
-        return _spec_titles(text)
+        return _spec_titles(text) + _declared_titles(text, _EACH_DECLARED)
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
