@@ -89,11 +89,6 @@ def changed_files(repo, sha, *extra, parents=None):
     return tuple(name for name in names.split("\0") if name)
 
 
-def verify_lines(raw):
-    return [line.strip() for item in json.loads(raw or "[]")
-            for line in item.splitlines() if line.strip()]
-
-
 def drop_verify(repo, command, added):
     for path in _verify_paths(command):
         normalized = str(Path(path))
@@ -104,14 +99,14 @@ def drop_verify(repo, command, added):
     return None
 
 
-def filter_verify(repo, commands, added):
+def filter_verify(repo, raw, added):
     kept, dropped = [], []
-    for command in commands:
-        found = drop_verify(repo, command, added)
-        if found is None:
-            kept.append(command)
-        else:
+    for command in (line.strip() for item in json.loads(raw or "[]")
+                    for line in item.splitlines() if line.strip()):
+        if found := drop_verify(repo, command, added):
             dropped.append(found)
+        else:
+            kept.append(command)
     return tuple(kept), tuple(dropped)
 
 
@@ -139,7 +134,7 @@ def merged_run(conn, repo, key):
     files = changed_files(repo, sha, parents=parents)
     added = set(files if not parents else changed_files(
         repo, sha, "--diff-filter=A", parents=parents))
-    verify, dropped = filter_verify(repo, verify_lines(ticket[2]), added)
+    verify, dropped = filter_verify(repo, ticket[2], added)
     return Merge(key, ticket[1], run_id, sha, len(parents), files, verify,
                  dropped)
 

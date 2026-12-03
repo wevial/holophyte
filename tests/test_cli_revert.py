@@ -81,9 +81,8 @@ class RevertCliTests(ConfigTestCase):
                     "base")
         for title in ("Header", "Footer"):
             path = self.root / f"{title}.md"
-            text = (key_body if title == "Header" and key_body is not None
-                    else body(title))
-            path.write_text(text)
+            path.write_text(key_body if title == "Header" and key_body is not None
+                            else body(title))
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(holophyte.cli.entry.cli(
                     [str(self.target), "--file-ticket", str(path)]), 0)
@@ -482,19 +481,15 @@ class RevertCliTests(ConfigTestCase):
 
         parsed = self.filed_revert()
 
-        expected = (f"git log -1 --format=%B | grep -qF"
-                    f" 'This reverts commit {self.key_sha}'")
-        self.assertEqual(parsed.verify_commands, [expected])
+        cmd = f"git log -1 --format=%B | grep -qF 'This reverts commit {self.key_sha}'"
+        self.assertEqual(parsed.verify_commands, [cmd])
         self.assert_note(parsed, NEW_TEST, "removes tests/test_new.py")
-        command = parsed.verify_commands[0]
         clone = self.root / "clone"
-        self.git("clone", "-q", "-b", "main",
-                 str(self.root / "origin.git"), str(clone))
-        before = subprocess.run(command, shell=True, cwd=clone,
-                                capture_output=True, text=True)
-        self.assertNotEqual(before.returncode, 0)
+        self.git("clone", "-q", "-b", "main", str(self.root / "origin.git"), str(clone))
+        self.assertNotEqual(subprocess.run(
+            cmd, shell=True, cwd=clone, capture_output=True).returncode, 0)
         self.git("revert", "--no-edit", self.key_sha, cwd=clone)
-        after = subprocess.run(command, shell=True, cwd=clone,
+        after = subprocess.run(cmd, shell=True, cwd=clone,
                                capture_output=True, text=True)
         self.assertEqual(after.returncode, 0, after.stderr)
 

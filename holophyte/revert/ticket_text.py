@@ -1,9 +1,5 @@
 from holophyte.revert.checks import MAIN, dependent_lines, title_prefix
-from holophyte.tickets.ticket_template import (
-    MAX_IN_SCOPE,
-    PLACEHOLDER_RE,
-    _prose_paths,
-)
+from holophyte.tickets.ticket_template import MAX_IN_SCOPE, PLACEHOLDER_RE, _prose_paths
 
 ESTIMATE_MIN = 30
 
@@ -16,15 +12,12 @@ def shown(path):
     return plain(path) if PLACEHOLDER_RE.search(path) else f"`{path}`"
 
 
-def shown_command(command):
-    text = plain(command).replace("`", "&#96;")
-    return f'"{text}"' if list(_prose_paths(f"`{text}`")) else f"`{text}`"
-
-
 def dropped_note(item):
+    text = plain(item.command).replace("`", "&#96;")
+    cmd = f'"{text}"' if any(_prose_paths(f"`{text}`")) else f"`{text}`"
     why = (f"this revert removes {plain(item.path)}" if item.added else
            f"{MAIN} no longer has {plain(item.path)}")
-    return f"- Dropped verify command {shown_command(item.command)}: {why}."
+    return f"- Dropped verify command {cmd}: {why}."
 
 
 def revert_ticket(merge, reason, found):
@@ -41,12 +34,6 @@ def revert_ticket(merge, reason, found):
            if merge.verify else
            f"none of {merge.key}'s verify commands still hold after the"
            " revert, so verify checks the revert commit")
-    notes = [
-        "- A dependent above changed a file this revert restores, so the"
-        " revert may conflict with it." if found else
-        "- No later merge on main changed these files.",
-        *(dropped_note(item) for item in merge.dropped_verify),
-    ]
     return "\n".join([
         "+++",
         'ui_change = "none"',
@@ -102,7 +89,10 @@ def revert_ticket(merge, reason, found):
         "",
         "## Implementation notes",
         "",
-        *notes,
+        "- A dependent above changed a file this revert restores, so the"
+        " revert may conflict with it." if found else
+        "- No later merge on main changed these files.",
+        *(dropped_note(item) for item in merge.dropped_verify),
         "",
         "## Open questions",
         "",
