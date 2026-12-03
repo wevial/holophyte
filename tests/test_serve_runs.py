@@ -6,6 +6,7 @@ import json
 import socket
 import sqlite3
 import sys
+import threading
 from pathlib import Path
 from time import time
 from unittest.mock import patch
@@ -22,6 +23,7 @@ from pool_restart_cases import PreviousBuildCases  # noqa: E402
 from serve_fixture import MERGE_SHA, MIN, SEC, ServeTestCase  # noqa: E402
 
 import holophyte.cli.report  # noqa: E402 - after the sys.path insert above
+import holophyte.config.project  # noqa: E402 - after the sys.path insert above
 import holophyte.loop.pipeline  # noqa: E402 - after the sys.path insert above
 import holophyte.pr.pullrequest  # noqa: E402 - after the sys.path insert above
 import holophyte.serve.serve_runs  # noqa: E402 - after the sys.path insert above
@@ -1230,3 +1232,106 @@ class HostSecretsTests(HostServeCase):
         self.assertIn(secret, seen_secrets(alpha.target.config_path))
         self.assertIsNotNone(beta.error)
         self.assertEqual(seen_secrets(beta.target.config_path), frozenset())
+
+    def test_a_rotated_secret_stays_redacted_in_turns_after_another_route(self):
+        secret_a = 'rotated-turn-secret-a-0123456789'
+        secret_b = 'rotated-turn-secret-b-9876543210-longer'
+        alpha_config = Project.locate(self.paths['alpha']).config_path
+        base = alpha_config.read_text()
+        alpha_config.write_text(base + f"\n[extra]\napi_key = '{secret_a}'\n")
+        with store.open(str(Project.locate(self.paths['alpha']).store_path)) as conn:
+            store.record_agent_session(
+                conn, 1, f'sess-{secret_a}', 'implement', 'primary')
+            store.record_event(
+                conn, 1, 'agent_turn', 'ended', level='detail',
+                payload=json.dumps(dict(role='implement', route='primary',
+                                        label=f'claude {secret_a}')))
+        self.start()
+        alpha_config.write_text(base + f"\n[extra]\napi_key = '{secret_b}'\n")
+        self.assertEqual(self.request('GET', '/status')[0], 200)
+        code, body = self.request('GET', '/projects/alpha/runs/1/turns')
+        self.assertEqual(code, 200)
+        (turn,) = body['turns']
+        self.assertEqual((turn['label'], turn['session_id']),
+                         ('claude [redacted]', 'sess-[redacted]'))
+        self.assertNotIn(secret_a, json.dumps(body))
+
+    def test_a_serve_validation_error_still_remembers_parsed_secrets(self):
+        secret_a = 'serve-error-secret-a-0123456789'
+        secret_b = 'serve-error-secret-b-9876543210-longer'
+        alpha_config = Project.locate(self.paths['alpha']).config_path
+        base = alpha_config.read_text()
+        with store.open(str(Project.locate(self.paths['alpha']).store_path)) as conn:
+            store.stages.open_stage(conn, 1, 'implement',
+                                    detail={'error': f'saw {secret_a}'})
+        alpha_config.write_text(
+            base + f"\n[serve]\nactions = 'false'\n[extra]\napi_key = '{secret_a}'\n")
+        self.start()
+        code, status = self.request('GET', '/status')
+        self.assertEqual(code, 200)
+        alpha_row = next(p for p in status['projects']
+                         if p['path'] == str(self.paths['alpha']))
+        self.assertIsNone(alpha_row['name'])
+        self.assertIn('[serve] actions', alpha_row['error'])
+        alpha_config.write_text(
+            base + f"\n[serve]\nactions = false\n[extra]\napi_key = '{secret_b}'\n")
+        code, body = self.request('GET', '/projects/alpha/runs/1/stages')
+        self.assertEqual((code, body['attempts'][0]['detail']['error']),
+                         (200, 'saw [redacted]'))
+        self.assertNotIn(secret_a, json.dumps(body))
+
+    def test_a_reload_remembers_each_projects_secrets_before_the_next_loads(self):
+        secret_a = 'concurrent-secret-a-0123456789'
+        secret_b = 'concurrent-secret-b-9876543210-longer'
+        alpha_config = Project.locate(self.paths['alpha']).config_path
+        beta_config = Project.locate(self.paths['beta']).config_path
+        base = alpha_config.read_text()
+        with store.open(str(Project.locate(self.paths['alpha']).store_path)) as conn:
+            store.stages.open_stage(conn, 1, 'implement',
+                                    detail={'error': f'saw {secret_a}'})
+        self.start()
+        alpha_config.write_text(base + f"\n[extra]\napi_key = '{secret_a}'\n")
+        beta_entered = threading.Event()
+        release_beta = threading.Event()
+        real_load = holophyte.config.project.load_config
+        gate_lock = threading.Lock()
+        paused_once = False
+
+        def slow_beta_load(path):
+            nonlocal paused_once
+            if Path(path) == beta_config:
+                should_pause = False
+                with gate_lock:
+                    if not paused_once:
+                        paused_once = True
+                        should_pause = True
+                if should_pause:
+                    beta_entered.set()
+                    release_beta.wait(timeout=5)
+            return real_load(path)
+
+        first_results = []
+
+        def first_reload():
+            try:
+                first_results.append(self.request('GET', '/status')[0])
+            except Exception as error:
+                first_results.append(error)
+
+        with patch.object(holophyte.config.project, 'load_config',
+                          side_effect=slow_beta_load):
+            first = threading.Thread(target=first_reload)
+            first.start()
+            try:
+                self.assertTrue(beta_entered.wait(timeout=5))
+                alpha_config.write_text(
+                    base + f"\n[extra]\napi_key = '{secret_b}'\n")
+                code, body = self.request('GET', '/projects/alpha/runs/1/stages')
+            finally:
+                release_beta.set()
+                first.join(timeout=5)
+        self.assertFalse(first.is_alive())
+        self.assertEqual(first_results, [200])
+        self.assertEqual((code, body['attempts'][0]['detail']['error']),
+                         (200, 'saw [redacted]'))
+        self.assertNotIn(secret_a, json.dumps(body))

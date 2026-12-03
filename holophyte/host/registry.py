@@ -121,6 +121,7 @@ def _paths(document, source):
 def _entry(path):
     target = Project.locate(path, adopt=False)
     try:
+        remember_secrets(target.config_path, known_secrets(target.config()))
         return HostProject(serve_config(target).name, path, target)
     except SystemExit as bad:
         # A config that gives no name is this entry's error, never the registry's.
@@ -220,10 +221,6 @@ class Host:
         configs = tuple(_stamp(Project.locate(path, adopt=False).config_path)
                         for path in paths)
         entries = tuple(_entry(path) for path in paths)
-        for entry in entries:
-            if entry.error is None:
-                remember_secrets(entry.target.config_path,
-                                 known_secrets(entry.target.config()))
         _refuse_duplicates(entries, self.path)
         state = ((registry, configs), table, entries)
         self._state = state
