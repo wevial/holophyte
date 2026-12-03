@@ -201,7 +201,7 @@ def _test_names(text, suffix):
         return _python_tests(text)
     if suffix == ".go":
         return test_names(text, suffix)
-    return test_names(text, suffix) + _declared_titles(text)
+    return _declared_titles(text, suffix=suffix)
 
 
 def _cited(file, path, name):

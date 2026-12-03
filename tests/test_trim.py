@@ -413,6 +413,37 @@ class TrimLoopTests(TrimFixture):
         self.assert_witness_reverted(
             "pair.test.ts", TYPED_EACH_PAIR, 'test("a", () => expect(3));\n')
 
+    def test_deleting_an_it_each_with_a_nested_template_paren_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each([[`outer ${{`open(`}}`]])("doubles %i", '
+                '(s) => expect(s, {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.js", pair, 'test("a", () => expect(3));\n')
+
+    def test_dropping_a_nested_template_holding_an_it_each_example_is_kept(self):
+        pair = ('test("a", () => {{ const sample = '
+                '`outer ${{`it.each([[1]])("fake", () => {{}})`}}`; '
+                'expect({a}, {b}); }});\n')
+        fake = self.trimmed_pair(
+            "Given a spec, then it holds. (`pair.test.js` witnesses it.)",
+            'test("a", () => { expect(3, 4); });\n', "pair.test.js", pair)
+        self.assertEqual(self.review_candidates(fake), [self.shas()["trim: tests"]])
+        self.assertEqual(self.results()[0]["outcome"], "kept")
+
+    def test_deleting_an_it_each_with_comments_before_table_and_title_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each<[number]> /* rows */ ([[1], [2]])'
+                '(/* runner title */ "doubles %i", (n) => expect(n * {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.ts", pair, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_tsx_it_each_holding_a_jsx_paren_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each([[<span>)</span>]])("renders %s", '
+                '(el) => expect(el, {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.tsx", pair, 'test("a", () => expect(3));\n')
+
     def test_deleting_a_test_from_a_named_file_with_glob_characters_is_reverted(self):
         path = "app/[id]/route.test.ts"
         self.on_main(path, JS_PAIR.format(a="1", b="2"))
@@ -1143,6 +1174,16 @@ class RetireLoopTests(TrimFixture):
         self.assertEqual((result["outcome"], result["reason"]),
                          ("skipped", "no run-added test outside the protected set"))
 
+    def test_run_added_it_each_is_not_advertised_as_a_retirement_candidate(self):
+        table = 'it.each([[1], [2]])("doubles %i", () => {});\n'
+        fake = self.retired(work=(Files("work", {
+            "thing.txt": "the thing\n", "tests/test_new.py": NEW,
+            "tests/table.test.js": table}),))
+        self.assertEqual(fake.roles, ["implement", "review"])
+        [result] = self.retire_results()
+        self.assertEqual((result["outcome"], result["candidates"]),
+                         ("skipped", []))
+
     def test_disabled_trim_records_no_retire_and_lands_the_approved_sha(self):
         fake = self.retired(config="[trim]\nenabled = false\n")
         self.assertEqual(fake.roles, ["implement", "review"])
@@ -1321,8 +1362,9 @@ class EachTitleTests(unittest.TestCase):
             'it.only.each([[1]])("only each %i", () => {});\n'
             'it.todo.each([[1]])("todo each %i", () => {});\n'
         )
-        self.assertEqual(test_names(active, ".ts"),
+        self.assertEqual(test_names(active, ".ts", include_each=True),
                          ["plain", "table %i", "nested %s"])
+        self.assertEqual(test_names(active, ".ts"), ["plain"])
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "typed.test.ts").write_text(
                 TYPED_EACH_PAIR.format(a="1", b="2"))

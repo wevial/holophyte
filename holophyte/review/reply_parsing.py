@@ -420,79 +420,38 @@ def _quoted_spellings(name):
     return [name, *(doubled.replace(quote, "\\" + quote) for quote in "\"'`")]
 
 
-_JS_QUOTED = re.compile(r"""(['"])(?:(?!\1)[^\\\n]|\\.)*\1""")
-
-
+_JS_QUOTED = re.compile(r"""(['"])(?:(?!\1)[^\\\n]|\\[\s\S])*\1""")
+_TRIVIA = re.compile(r"(?:\s+|//[^\n]*|/\*[\s\S]*?\*/)*")
 _JS_SKIPPED = re.compile(_JS_QUOTED.pattern + r"|//[^\n]*|/\*.*?\*/", re.S)
-
-
 _JS_REGEX = re.compile(r"/(?![/*])(?:[^/\\\n\[]|\\.|\[(?:[^\]\\\n]|\\.)*\])+/")
-
-
-_REGEX_AFTER = frozenset([*"(,=:[!&|?{};", "return", "typeof", "case", "do", "else",
-                          "in", "of", "new", "delete", "void", "throw",
-                          "instanceof", "yield", "await"])
-
-
+_EXPR_AFTER = frozenset([*"(,=:[!&|?{};", "=>", "return", "typeof", "case",
+                         "do", "else", "in", "of", "new", "delete", "void",
+                         "throw", "instanceof", "yield", "await", "default"])
 _CONDITIONS = frozenset(["if", "while", "for", "with"])
-
-
-_JS_TITLE = re.compile(r"(?<![.\w$])(?:it|test)\s*\(\s*(?:(['\"])"
-                       r"((?:(?!\1)[^\\\n]|\\.)*)\1|`((?:[^`\\]|\\.)*)`)")
+_IDENT = re.compile(r"[\w$]+")
+_SPACE_OPEN = re.compile(r"\s*\(")
+_JS_TITLE = re.compile(
+    r"(?<![.\w$])(?:it|test)\s*\(" + _TRIVIA.pattern
+    + r"(?:(['\"])((?:(?!\1)[^\\\n]|\\.)*)\1|`((?:[^`\\]|\\.)*)`)")
+_MODIFIER = re.compile(
+    r"\." + _TRIVIA.pattern + r"(?:only|skip|concurrent|todo|failing|serial)\b")
+_DOT_EACH = re.compile(r"\." + _TRIVIA.pattern + r"each\b")
+_JSX_TAG = re.compile(r"[A-Za-z_$][\w$-]*(?:(?:\.|:)[A-Za-z_$][\w$-]*)*")
+_JSX_ATTR = re.compile(r"[A-Za-z_$][\w$-]*(?::[A-Za-z_$][\w$-]*)?")
+_JSX_CLOSE = re.compile(
+    r"</" + _TRIVIA.pattern + r"(" + _JSX_TAG.pattern + r")?"
+    + _TRIVIA.pattern + r">")
+_NON_JSX_SUFFIXES = frozenset({".ts", ".mts", ".cts"})
 
 
 def _template_patterns(text):
     patterns = []
-    _code_end(text, 0, patterns, depth=None)
+    _code_end(text, 0, patterns, depth=None, prev="(", failed_jsx=set())
     return patterns
 
 
-def _code_end(text, i, patterns, depth=1, titles=None):
-    parens, condition = [], False
-    while i < len(text) and depth != 0:
-        title = titles is not None and _JS_TITLE.match(text, i)
-        skipped = not title and _skipped(text, i, condition, backticks=False)
-        if title:
-            titles.append(title[2] if title[2] is not None else title[3])
-            parens.append(False)
-            i = title.end()
-        elif skipped:
-            i = skipped.end()
-        elif text[i] == "`":
-            literals, i = _template_literals(text, i + 1, patterns, titles)
-            i += 1
-            if len(literals) > 1:
-                patterns.append(re.compile("[^\n]+?".join(map(re.escape, literals))))
-        else:
-            if text[i] == "(":
-                parens.append(_previous_token(text, i) in _CONDITIONS)
-            elif text[i] == ")":
-                condition = parens.pop() if parens else False
-            if depth is not None:
-                depth += {"{": 1, "}": -1}.get(text[i], 0)
-            i += 1
-    return i
-
-
-def _regex_starts(text, i, condition):
-    token = _previous_token(text, i)
-    return token in _REGEX_AFTER or condition and token == ")"
-
-
-def _spec_titles(text):
-    titles = []
-    _code_end(text, 0, [], depth=None, titles=titles)
-    return titles
-
-
-def _previous_token(text, i):
-    stripped = text[max(0, i - 200):i].rstrip()
-    word = re.search(r"\w+$", stripped)
-    return word.group() if word else stripped[-1:] or "("
-
-
-def _template_literals(text, i, patterns, titles=None):
-    literals, piece = [], []
+def _scan_template(text, i, *, patterns=None, jsx=False, failed_jsx):
+    literals, piece, i = [], [], i + 1
     while i < len(text) and text[i] != "`":
         if text[i] == "\\":
             piece.append(text[i + 1:i + 2])
@@ -500,91 +459,228 @@ def _template_literals(text, i, patterns, titles=None):
         elif text.startswith("${", i):
             literals.append("".join(piece))
             piece = []
-            i = _code_end(text, i + 2, patterns, titles=titles)
+            i = _code_end(text, i + 2, patterns, jsx=jsx, failed_jsx=failed_jsx)
         else:
             piece.append(text[i])
             i += 1
-    literals.append("".join(piece))
-    return literals, i
+    if patterns is not None and literals:
+        literals.append("".join(piece))
+        patterns.append(re.compile("[^\n]+?".join(map(re.escape, literals))))
+    return (i + 1, True) if i < len(text) else (i, False)
 
 
-_DECLARED = re.compile(
-    r"(?<![.\w$])(?:it|test)"
-    r"(?:\.(?:only|skip|concurrent|todo|failing|serial))*(?:(\.each)\b\s*|\s*\()")
+def _code_end(text, i, patterns=None, depth=1, *, prev="{", jsx=False,
+              failed_jsx):
+    parens, condition = [], False
+    while i < len(text) and depth != 0:
+        if stepped := _step_js_token(text, i, prev, condition, jsx, failed_jsx,
+                                     patterns):
+            i, prev, condition = stepped
+            continue
+        ch = text[i]
+        condition = parens.pop() if ch == ")" and parens else False
+        if ch == "(":
+            parens.append(prev in _CONDITIONS)
+        elif ch != ")" and depth is not None:
+            depth += {"{": 1, "}": -1}.get(ch, 0)
+        prev, i = ch, i + 1
+    return i
 
 
-_EACH_DECLARED = re.compile(r"(?<![.\w$])(?:it|test)(\.each)\b\s*")
-
-
-_TITLE = re.compile(r"\s*(['\"`])((?:(?!\1)[^\\]|\\.)*)\1")
-
-
-_OPEN = re.compile(r"\s*\(")
-
-
-_EACH_TITLE = re.compile(_OPEN.pattern + _TITLE.pattern)
-
-
-_BACKTICKED = re.compile(r"`(?:[^`\\]|\\.)*`")
-
-
-def _skipped(text, i, condition, *, backticks=True):
-    return (_JS_SKIPPED.match(text, i)
-            or backticks and _BACKTICKED.match(text, i)
-            or text[i] == "/" and _regex_starts(text, i, condition)
-            and _JS_REGEX.match(text, i))
+def _skip_trivia(text, i):
+    return _TRIVIA.match(text, i).end()
 
 
 def _angle_end(text, i):
     depth, i = 1, i + 1
     while i < len(text) and depth:
-        if skipped := _JS_SKIPPED.match(text, i) or _BACKTICKED.match(text, i):
+        if text[i] == "`":
+            i, _ = _scan_template(text, i, failed_jsx=set())
+        elif skipped := _JS_SKIPPED.match(text, i):
             i = skipped.end()
         elif text.startswith("=>", i):
             i += 2
         else:
             depth += {"<": 1, ">": -1}.get(text[i], 0)
             i += 1
-    return i
+    return i if depth == 0 else None
 
 
-def _match_declared(text, i, pattern):
-    match = pattern.match(text, i)
-    if match is None:
+def _jsx_attr_value_end(text, i, failed_jsx):
+    if i < len(text) and text[i] in "'\"":
+        end = text.find(text[i], i + 1)
+        return end + 1 if end >= 0 else None
+    if i < len(text) and text[i] == "{":
+        return _code_end(text, i + 1, jsx=True, failed_jsx=failed_jsx)
+    return _jsx_end(text, i, failed_jsx) if text.startswith("<", i) else None
+
+
+def _jsx_open_end(text, i, failed_jsx):
+    j = _skip_trivia(text, i + 1)
+    if text.startswith(">", j):
+        return j + 1, "", False
+    if (tag := _JSX_TAG.match(text, i + 1)) is None:
         return None
-    if not match[1]:
-        return match.end(), False
-    end = match.end()
-    if text.startswith("<", end):
-        end = _angle_end(text, end)
-    paren = _OPEN.match(text, end)
-    return (paren.end(), True) if paren else None
+    j = _skip_trivia(text, tag.end())
+    if text.startswith("<", j) and (j := _angle_end(text, j)) is None:
+        return None
+    return _jsx_attrs_end(text, j, tag.group(0), failed_jsx)
 
 
-def _declared_titles(text, pattern=_DECLARED):
-    titles, closes, parens, condition, i = [], [], [], False, 0
-    while i < len(text):
-        if skipped := _skipped(text, i, condition):
-            i = skipped.end()
+def _jsx_attrs_end(text, j, tag, failed_jsx):
+    while j < len(text):
+        j = _skip_trivia(text, j)
+        if text.startswith(("/>", ">"), j):
+            self_closing = text.startswith("/>", j)
+            return j + 1 + self_closing, tag, self_closing
+        if text.startswith("{", j):
+            j = _code_end(text, j + 1, jsx=True, failed_jsx=failed_jsx)
             continue
-        if match := _match_declared(text, i, pattern):
+        if (attr := _JSX_ATTR.match(text, j)) is None:
+            return None
+        j = _skip_trivia(text, attr.end())
+        if text.startswith("=", j):
+            if (j := _jsx_attr_value_end(text, _skip_trivia(text, j + 1),
+                                         failed_jsx)) is None:
+                return None
+        elif attr.group(0) in ("extends", "const"):
+            return None
+    return None
+
+
+def _jsx_tag_step(text, j, stack, failed_jsx):
+    if text.startswith("</", j):
+        close = _JSX_CLOSE.match(text, j)
+        if close is None or (close[1] or "") != stack[-1]:
+            return None
+        stack.pop()
+        return close.end()
+    if (child := _jsx_open_end(text, j, failed_jsx)) is None:
+        return None
+    if not child[2]:
+        stack.append(child[1])
+    return child[0]
+
+
+def _jsx_end(text, i, failed_jsx):
+    if i in failed_jsx or (opened := _jsx_open_end(text, i, failed_jsx)) is None:
+        return None
+    j, tag, self_closing = opened
+    if self_closing:
+        return j
+    stack = [tag]
+    while j < len(text) and stack:
+        ch = text[j]
+        if ch == "{":
+            j = _code_end(text, j + 1, jsx=True, failed_jsx=failed_jsx)
+        elif ch == "<":
+            if (j := _jsx_tag_step(text, j, stack, failed_jsx)) is None:
+                break
+        elif ch in "}>":
+            break
+        else:
+            j += 1
+    if not stack:
+        return j
+    failed_jsx.add(i)
+    return None
+
+
+def _skip_literal(text, i, prev, condition, jsx, failed_jsx, patterns=None):
+    ch = text[i]
+    if ch == "`":
+        return _scan_template(text, i, patterns=patterns, jsx=jsx,
+                              failed_jsx=failed_jsx)[0]
+    expr = prev in _EXPR_AFTER or condition and prev == ")"
+    if jsx and expr and ch == "<":
+        return _jsx_end(text, i, failed_jsx)
+    pattern = (_JS_QUOTED if ch in "'\""
+               else _JS_REGEX if expr and ch == "/" else None)
+    match = pattern and pattern.match(text, i)
+    return match.end() if match else None
+
+
+def _step_js_token(text, i, prev, condition, jsx, failed_jsx, patterns=None):
+    if (end := _skip_trivia(text, i)) > i:
+        return end, prev, condition
+    if (end := _skip_literal(text, i, prev, condition, jsx, failed_jsx,
+                             patterns)) is not None:
+        return end, "value", False
+    if text.startswith("=>", i):
+        return i + 2, "=>", False
+    if match := _IDENT.match(text, i):
+        return match.end(), "prop" if prev == "." else match.group(0), False
+    return None
+
+
+def _match_each_open(text, end):
+    end = _skip_trivia(text, end)
+    if text.startswith("<", end):
+        if (end := _angle_end(text, end)) is None:
+            return None
+        end = _skip_trivia(text, end)
+    return (end + 1, True) if text.startswith("(", end) else None
+
+
+def _match_declared(text, i, mode):
+    head = _IDENT.match(text, i)
+    if head is None or head.group(0) not in ("it", "test"):
+        return None
+    if mode == "direct":
+        open_ = _SPACE_OPEN.match(text, head.end())
+        return (open_.end(), False) if open_ else None
+    end = _skip_trivia(text, head.end())
+    if mode == "all":
+        while mod := _MODIFIER.match(text, end):
+            end = _skip_trivia(text, mod.end())
+    if each := _DOT_EACH.match(text, end):
+        return _match_each_open(text, each.end())
+    return (end + 1, False) if text.startswith("(", end) else None
+
+
+def _match_title(text, i):
+    i = _skip_trivia(text, i)
+    if i < len(text) and text[i] in "'\"":
+        match = _JS_QUOTED.match(text, i)
+        return match.group(0)[1:-1] if match else None
+    if i < len(text) and text[i] == "`":
+        end, closed = _scan_template(text, i, failed_jsx=set())
+        return text[i + 1:end - 1] if closed else None
+    return None
+
+
+def _record_each_title(text, i, parens, closes, titles):
+    if closes and closes[-1] == len(parens):
+        closes.pop()
+        j = _skip_trivia(text, i + 1)
+        if text.startswith("(", j) and (title := _match_title(text, j + 1)) is not None:
+            titles.append(title)
+
+
+def _declared_titles(text, mode="all", *, suffix=".tsx"):
+    jsx = suffix not in _NON_JSX_SUFFIXES
+    titles, closes, parens, failed_jsx = [], [], [], set()
+    prev, condition, i = "(", False, 0
+    while i < len(text):
+        if prev != "." and (match := _match_declared(text, i, mode)):
             end, is_each = match
             if is_each:
                 closes.append(len(parens))
-            elif title := _TITLE.match(text, end):
-                titles.append(title[2])
+            elif (title := _match_title(text, end)) is not None:
+                titles.append(title)
             parens.append(False)
-            i = end
+            prev, condition, i = "(", False, end
             continue
-        if text[i] == "(":
-            parens.append(_previous_token(text, i) in _CONDITIONS)
-        elif text[i] == ")":
-            condition = parens.pop() if parens else False
-            if closes and closes[-1] == len(parens):
-                closes.pop()
-                if title := _EACH_TITLE.match(text, i + 1):
-                    titles.append(title[2])
-        i += 1
+        if stepped := _step_js_token(text, i, prev, condition, jsx, failed_jsx):
+            i, prev, condition = stepped
+            continue
+        ch = text[i]
+        condition = parens.pop() if ch == ")" and parens else False
+        if ch == "(":
+            parens.append(prev in _CONDITIONS)
+        elif ch == ")":
+            _record_each_title(text, i, parens, closes, titles)
+        prev, i = ch, i + 1
     return titles
 
 
@@ -633,11 +729,12 @@ def _go_table_titles(text, parent):
             if token.group(1) is not None}
 
 
-def test_names(text, suffix):
+def test_names(text, suffix, *, include_each=False):
     if suffix == ".go":
         return _go_test_names(text)
     if suffix != ".py":
-        return _spec_titles(text) + _declared_titles(text, _EACH_DECLARED)
+        mode = "active" if include_each else "direct"
+        return _declared_titles(text, mode, suffix=suffix)
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
