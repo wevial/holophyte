@@ -34,7 +34,6 @@ import store.tickets  # noqa: E402 - after the sys.path insert above
 from holophyte.config.config_tables import LOOP_KEYS  # noqa: E402
 from holophyte.config.project import Project  # noqa: E402
 from holophyte.host.registry import Host  # noqa: E402
-from holophyte.redact import seen_secrets  # noqa: E402
 from tests.phase_fixture import finish_run
 from tests.test_serve_host import HostServeCase
 from tests.ticket_url_fixture import assert_api_url
@@ -1225,6 +1224,7 @@ class HostSecretsTests(HostServeCase):
                          (200, f'ordinary {secret}'))
 
     def test_an_unreadable_project_config_adds_no_secrets_and_keeps_its_error(self):
+        from holophyte.redact import seen_secrets
         secret = 'healthy-alpha-secret-0123456789'
         self.config('alpha', f"\n[extra]\napi_key = '{secret}'\n")
         self.config('beta', "\n[extra]\napi_key = 'broken-secret'\n[[\n")
@@ -1233,6 +1233,23 @@ class HostSecretsTests(HostServeCase):
         self.assertIn(secret, seen_secrets(alpha.target.config_path))
         self.assertIsNotNone(beta.error)
         self.assertEqual(seen_secrets(beta.target.config_path), frozenset())
+
+    def test_a_rotated_secret_stays_redacted_in_stages_after_another_route(self):
+        secret_a = 'rotated-stage-secret-a-0123456789'
+        secret_b = 'rotated-stage-secret-b-9876543210-longer'
+        alpha_config = Project.locate(self.paths['alpha']).config_path
+        base = alpha_config.read_text()
+        alpha_config.write_text(base + f"\n[extra]\napi_key = '{secret_a}'\n")
+        with store.open(str(Project.locate(self.paths['alpha']).store_path)) as conn:
+            store.stages.open_stage(conn, 1, 'implement',
+                                    detail={'error': f'saw {secret_a}'})
+        self.start()
+        alpha_config.write_text(base + f"\n[extra]\napi_key = '{secret_b}'\n")
+        self.assertEqual(self.request('GET', '/status')[0], 200)
+        code, body = self.request('GET', '/projects/alpha/runs/1/stages')
+        self.assertEqual((code, body['attempts'][0]['detail']['error']),
+                         (200, 'saw [redacted]'))
+        self.assertNotIn(secret_a, json.dumps(body))
 
     def test_a_rotated_secret_stays_redacted_in_turns_after_another_route(self):
         secret_a = 'rotated-turn-secret-a-0123456789'
