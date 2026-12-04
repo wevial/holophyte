@@ -634,6 +634,18 @@ class RetireCheckTests(RetireFixture):
         self.assertNotIn("Build credit:",
                          self.git("log", "-1", "--format=%B", landed))
 
+    def test_local_gate_and_merge_resolve_refs_heads_over_a_same_named_tag(self):
+        self.git("tag", BRANCH, self.base)
+        self.configure(
+            UNTRIMMED
+            + check_table("lint", "implement", ["test -f app.txt"], "required"))
+        self.loop(Commit("work", path="app.txt", body="ok\n"), APPROVE)
+
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+        landed = self.git("rev-parse", "main^2").strip()
+        self.assertNotEqual(landed, self.base)
+        self.assertEqual((self.target / "app.txt").read_text(), "ok\n")
+
     def run_native(self, provider, *script):
         from fake_agent import FakeAgent, no_agent_processes
 
@@ -1107,7 +1119,7 @@ class PrGateCheckTests(MergeModeFixture):
         self.assertIsNone(self.pushed_branch_sha(bare))
         self.assertNotEqual(self.git("rev-parse", BRANCH).strip(), original)
 
-    def test_pinned_push_guards_inspect_the_exact_pushed_sha(self):
+    def test_pinned_push_private_history_guard_inspects_the_exact_pushed_sha(self):
         bare = Path(self.enterContext(tempfile.TemporaryDirectory())) / "origin.git"
         subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
         self.git("remote", "add", "origin", str(bare))
@@ -1141,6 +1153,41 @@ class PrGateCheckTests(MergeModeFixture):
             with self.assertRaises(leak_guard.PrivateMatch):
                 github.push_branch(self.project, BRANCH, sha=bad)
 
+        self.assertIsNone(self.pushed_branch_sha(bare))
+
+    def test_pinned_push_environment_guard_inspects_the_exact_pushed_sha(self):
+        bare = Path(self.enterContext(tempfile.TemporaryDirectory())) / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        self.git("remote", "add", "origin", str(bare))
+        source = self.target.parent / "source.env"
+        source.write_text("PUBLIC=ok\n")
+        self.configure(
+            UNTRIMMED
+            + f'[worktree]\nenv_source = "{source}"\nenv_allow = ["PUBLIC"]\n')
+        wt = self.worktrees / "pinned-env-guard"
+        self.git("worktree", "add", "-q", "-b", BRANCH, str(wt), "main")
+        (wt / "app.txt").write_text("clean\n")
+        self.git("add", "app.txt", cwd=wt)
+        self.git("commit", "-qm", "clean commit", cwd=wt)
+        clean = self.git("rev-parse", "HEAD", cwd=wt).strip()
+        (wt / ".env").write_text("SECRET=1\n")
+        self.git("add", "-f", ".env", cwd=wt)
+        self.git("commit", "-qm", "add env", cwd=wt)
+        bad = self.git("rev-parse", "HEAD", cwd=wt).strip()
+        real_env_check = environment_git.refuse_environment_history
+
+        def move_branch_before_env_check(target, branch, *, action, commit=None,
+                                         repo=None):
+            self.git("update-ref", f"refs/heads/{branch}", clean)
+            return real_env_check(target, branch, action=action, commit=commit,
+                                  repo=repo)
+
+        with patch.object(environment_git, "refuse_environment_history",
+                          move_branch_before_env_check):
+            with self.assertRaises(gates.InfraFailure) as raised:
+                github.push_branch(self.project, BRANCH, sha=bad)
+
+        self.assertIn(".env", str(raised.exception))
         self.assertIsNone(self.pushed_branch_sha(bare))
 
     def test_a_first_pr_push_refuses_a_ticket_edited_during_unchanged_head_checks(self):
@@ -1223,6 +1270,80 @@ class PrGateCheckTests(MergeModeFixture):
             self.read('SELECT source, "trigger" FROM interventions'
                       " WHERE action = 'abort'"),
             [("factory", "linear_cancelled")])
+
+    def test_approving_a_parked_pr_runs_required_checks_and_blocks_failure(self):
+        import holophyte.cli.operator
+
+        marker = self.db.parent / "gate-check-fail.flag"
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "human"\npr_quiet_sec = 0\n'
+            + check_table("gate_check", "implement",
+                          [f"test ! -e {shlex.quote(str(marker))}"],
+                          "required"))
+        self.fake_route(states=[self.pr_state()])
+        self.loop(Commit("work", path="app.txt"), APPROVE, Idle(""),
+                  provider=self.provider())
+        approved = self.git("rev-parse", f"refs/heads/{BRANCH}").strip()
+        marker.write_text("fail\n")
+        for path in self.api_dir.iterdir():
+            path.unlink()
+        self.serve(self.pr_state(head=approved, review="APPROVED"))
+        holophyte.cli.operator.approve(self.project, "KO-131", "looks fine",
+                                       out=io.StringIO())
+
+        self.loop(provider=self.provider())
+
+        self.assertEqual(
+            self.read("SELECT outcome, failureKind, mergeSha FROM runs"
+                      " WHERE id = 2"),
+            [("failed", "verify", None)])
+        self.assertEqual([v for kind, v in self.api_calls() if kind == "merge"],
+                         [])
+        run2_attempts = [
+            (sha, outcome, edge, json.loads(detail))
+            for sha, outcome, edge, detail in self.read(
+                "SELECT inputSha, outcome, edge, detail FROM stageAttempts"
+                " WHERE runId = 2 AND stageId = 'gate_check' ORDER BY id")]
+        self.assertEqual(len(run2_attempts), 1)
+        self.assertEqual(run2_attempts[0][:3], (approved, "fail", "on_fail"))
+        self.assertTrue(run2_attempts[0][3]["gate"])
+        [(failure_text,)] = self.read(
+            "SELECT text FROM ledger WHERE runId = 2 AND kind = 'failure'")
+        self.assertIn("gate_check", failure_text)
+
+    def test_approving_a_parked_pr_runs_required_checks_before_merging(self):
+        import holophyte.cli.operator
+
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "human"\npr_quiet_sec = 0\n'
+            + check_table("gate_check", "implement", ["true"], "required"))
+        self.fake_route(states=[self.pr_state()])
+        self.loop(Commit("work", path="app.txt"), APPROVE, Idle(""),
+                  provider=self.provider())
+        approved = self.git("rev-parse", f"refs/heads/{BRANCH}").strip()
+        for path in self.api_dir.iterdir():
+            path.unlink()
+        self.serve(self.pr_state(head=approved, review="APPROVED"))
+        holophyte.cli.operator.approve(self.project, "KO-131", "looks fine",
+                                       out=io.StringIO())
+
+        self.loop(provider=self.provider())
+
+        self.assertEqual(
+            self.read("SELECT outcome, mergeSha FROM runs WHERE id = 2"),
+            [("merged", self.MERGE_SHA)])
+        self.assertEqual([v["sha"] for kind, v in self.api_calls()
+                          if kind == "merge"], [approved])
+        run2_attempts = [
+            (sha, outcome, edge, json.loads(detail))
+            for sha, outcome, edge, detail in self.read(
+                "SELECT inputSha, outcome, edge, detail FROM stageAttempts"
+                " WHERE runId = 2 AND stageId = 'gate_check' ORDER BY id")]
+        self.assertEqual(len(run2_attempts), 1)
+        self.assertEqual(run2_attempts[0][:3], (approved, "pass", "next"))
+        self.assertTrue(run2_attempts[0][3]["gate"])
 
 
 if __name__ == "__main__":

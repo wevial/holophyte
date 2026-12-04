@@ -127,7 +127,7 @@ def _resume_at_merge_gate(run, carried, verify_cmd,
             url = _push_and_open(project, conn, run_id, branch, title, text,
                                  beat_s, _opens_draft(project, wt),
                                  notes=notes, regate=regate, sha=gated_sha)
-        sha = sh(["git", "rev-parse", branch], wt)
+        sha = sh(["git", "rev-parse", f"refs/heads/{branch}"], wt)
     else:
         with _gate_lock(project, conn, run_id, provider, task_id, branch, sha,
                         beat_s):
@@ -449,9 +449,9 @@ def _fail_gate_verify(conn, run_id, provider, task_id, branch, wt, synced,
 def _clean_local_head(project, conn, run_id, beat_s, wt, branch):
     with heartbeat_while(conn, run_id, beat_s):
         while True:
-            before = sh(["git", "rev-parse", branch], wt)
+            before = sh(["git", "rev-parse", f"refs/heads/{branch}"], wt)
             strip_attribution(project, wt, branch)
-            after = sh(["git", "rev-parse", branch], wt)
+            after = sh(["git", "rev-parse", f"refs/heads/{branch}"], wt)
             if after == before:
                 return after
 
@@ -459,11 +459,11 @@ def _clean_local_head(project, conn, run_id, beat_s, wt, branch):
 def _clean_pr_head(project, conn, run_id, beat_s, wt, branch, notes):
     with heartbeat_while(conn, run_id, beat_s):
         while True:
-            before = sh(["git", "rev-parse", branch], wt)
+            before = sh(["git", "rev-parse", f"refs/heads/{branch}"], wt)
             strip_attribution(project, project.path, branch)
             untrack_capture_files(project, branch)
             withhold_history(project.path, branch, notes)
-            after = sh(["git", "rev-parse", branch], wt)
+            after = sh(["git", "rev-parse", f"refs/heads/{branch}"], wt)
             if after == before:
                 return after
 
@@ -621,9 +621,9 @@ def _refuse_merge_drift(conn, run_id, provider, task_id, branch, wt, expected,
 
 def _merge(project, conn, run_id, provider, task_id, task, branch, wt, sha):
     _refuse_merge_drift(conn, run_id, provider, task_id, branch, wt, sha,
-                        sh(["git", "rev-parse", branch], wt))
+                        sh(["git", "rev-parse", f"refs/heads/{branch}"], wt))
     strip_attribution(project, wt, branch)
-    target = sh(["git", "rev-parse", branch], wt)
+    target = sh(["git", "rev-parse", f"refs/heads/{branch}"], wt)
     if _has_required_checks(project, conn, run_id):
         _refuse_merge_drift(conn, run_id, provider, task_id, branch, wt, sha,
                             target)

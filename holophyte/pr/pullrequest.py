@@ -469,7 +469,7 @@ def _push_and_open(project, conn, run_id, branch, title, text, beat_s,
     leak_guard.refuse_private_text(project, pull_request_title=title,
                                    pull_request_body=text)
     if sha is not None:
-        current = sh(["git", "rev-parse", branch], project.path)
+        current = sh(["git", "rev-parse", f"refs/heads/{branch}"], project.path)
         if current != sha:
             raise RunFailure(
                 f"{branch} moved from gated {sha[:12]} to {current[:12]}"

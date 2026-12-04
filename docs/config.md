@@ -2344,16 +2344,17 @@ candidate, the run stops at the cap and preserves the branch for the maintainer.
 
 Every required check whose `paths` match the diff, whatever its `after`, runs
 again at the merge gate on the head it merges into `main` (or, under `[merge]
-mode = "pr"`, on the head it pushes to open the pull request), after its verify
-passes, unless that check already passed at that head in this run. A required
-check with `paths` set that matches no file changed from the review base to
-that head does not run at the gate and records no `skipped` attempt there,
-unlike an ordinary stage run. A failure at the gate preserves the branch, parks
-the ticket and stops the run with failure kind `verify`, the way a red verify
-at the gate does. Later babysitter fix commits pushed after a pull request is
-open do not run these gate checks before merging; GitHub's required checks gate
-those. A retire commit that fails a required check is reverted, like one with
-red verify (and unmatched `paths` checks likewise do not run or record a
+mode = "pr"`, on the head it pushes to open the pull request and on the head a
+resumed pull-request run lands), after its verify passes, unless that check
+already passed at that head in this run. A required check with `paths` set that
+matches no file changed from the review base to that head does not run at the
+gate and records no `skipped` attempt there, unlike an ordinary stage run. A
+failure at the gate preserves the branch, parks the ticket and stops the run
+with failure kind `verify`, the way a red verify at the gate does. Post-open
+babysitter fix commits pushed in a run whose gate already checked the pull
+request do not rerun these gate checks before merging; GitHub's required checks
+gate those. A retire commit that fails a required check is reverted, like one
+with red verify (and unmatched `paths` checks likewise do not run or record a
 `skipped` attempt there).
 
 | Key | Default | Meaning |

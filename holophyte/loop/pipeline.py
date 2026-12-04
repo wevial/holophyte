@@ -241,7 +241,7 @@ def _merge_stage(run, beat_s, sha, rnd, ticket, verify_cmd, contracts, body,
             url = _push_and_open(project, conn, run_id, branch, title, text,
                                  beat_s, _opens_draft(project, wt),
                                  notes=notes, regate=regate, sha=gated_sha)
-        sha = sh(["git", "rev-parse", branch], wt)
+        sha = sh(["git", "rev-parse", f"refs/heads/{branch}"], wt)
     else:
         with _gate_lock(project, conn, run_id, provider, task_id, branch, sha,
                         beat_s):
