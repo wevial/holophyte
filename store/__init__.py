@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import socket
 import time
 
@@ -472,8 +473,62 @@ def _finding_keys(findings):
     return keys
 
 
-def _message_digest(finding):
-    return " ".join(str(finding.get("message", "")).split()).lower()
+_BULLET_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
+_SEVERITY_PREFIX_RE = re.compile(
+    r"^(?:\*\*)?(?:[\[(]\s*(?:p[0-3]|nit|blocker)\s*[\])]"
+    r"|(?:p[0-3]|nit|blocker)\s*[:\u2014\u2013-])(?:\*\*)?\s*",
+    re.I,
+)
+_CATEGORY_PREFIX_RE = re.compile(
+    r"^\[\s*(?:correctness|security|tests|performance|maintainability|docs)\s*\]\s*",
+    re.I,
+)
+_LEAD_SEP_RE = re.compile(r"^[:\u2014\u2013]\s+")
+_MD_LINK_RE = re.compile(r"(`[^`]*`)|\[([^\]\n]*)\]\(([^)\s]+)\)")
+
+
+def _strip_location(text, path, line):
+    if not path:
+        return None
+    targets = [f"{path}:{line}", path] if line is not None else [path]
+    labels = "|".join(re.escape(item) for item in targets)
+    for where in targets:
+        escaped = re.escape(where)
+        if matched := re.match(
+            rf"^(?:\[[`*\"']*(?:{labels})[`*\"']*\]\({escaped}\)"
+            rf"|[`*\"']*{escaped}[`*\"']*)"
+            r"(?:\s*[:,]\s+|\s+|$)",
+            text,
+        ):
+            return text[matched.end():]
+    return None
+
+
+def _legacy_body(finding, text):
+    body = _BULLET_RE.sub("", text, count=1)
+    for pattern in (_SEVERITY_PREFIX_RE, _CATEGORY_PREFIX_RE):
+        body = pattern.sub("", body, count=1)
+    keyed = finding.get("fingerprint", finding)
+    body = _strip_location(body, keyed.get("path", ""), keyed.get("line"))
+    if body is None:
+        return text
+    for pattern in (_SEVERITY_PREFIX_RE, _CATEGORY_PREFIX_RE, _LEAD_SEP_RE):
+        body = pattern.sub("", body, count=1)
+    return body or text
+
+
+def _message_digest(finding, *, normalize=False):
+    text = " ".join(str(finding.get("message") or "").split())
+    if normalize:
+        if finding.get("target") is None:
+            text = _legacy_body(finding, text)
+        text = _MD_LINK_RE.sub(
+            lambda link: link[1] or f"{link[2]} ({link[3]})", text)
+    return text.lower()
+
+
+def _has_structured(earlier, later):
+    return any(f.get("target") is not None for f in (*earlier, *later))
 
 
 def findings_fingerprint(findings):
@@ -484,27 +539,37 @@ def findings_fingerprint(findings):
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _non_code_finding(finding):
+    target = finding.get("target")
+    return finding.get("evidence_only") is not True and (
+        target == "description"
+        or (target is None
+            and finding.get("fingerprint", finding)["path"] == CRITERIA_PATH))
+
+
 def _code_finding(finding):
     return (finding.get("evidence_only") is not True
-            and finding.get("fingerprint", finding)["path"] != CRITERIA_PATH)
+            and not _non_code_finding(finding))
 
 
 def findings_overlap(earlier, later):
-    earlier_keys = _finding_keys(earlier)
-    later_keys = _finding_keys(later)
-    restated = any(path == CRITERIA_PATH
-                   for path, _line, _severity in earlier_keys | later_keys)
-    earlier_keys = {key for key in earlier_keys if key[0] != CRITERIA_PATH}
-    later_keys = {key for key in later_keys if key[0] != CRITERIA_PATH}
+    _finding_keys(earlier)
+    _finding_keys(later)
+    non_code = any(_non_code_finding(f) for f in (*earlier, *later))
     earlier = [f for f in earlier if _code_finding(f)]
     later = [f for f in later if _code_finding(f)]
+    earlier_keys = _finding_keys(earlier)
+    later_keys = _finding_keys(later)
     union = earlier_keys | later_keys
     if not union:
-        return None if restated else 1.0
+        return None if non_code else 1.0
     # One coarse key can stand for two different complaints; compare messages.
     if len(union) == 1 and earlier and later:
-        earlier_messages = {_message_digest(f) for f in earlier}
-        later_messages = {_message_digest(f) for f in later}
+        structured = _has_structured(earlier, later)
+        earlier_messages = {_message_digest(f, normalize=structured)
+                            for f in earlier}
+        later_messages = {_message_digest(f, normalize=structured)
+                          for f in later}
         return 1.0 if earlier_messages == later_messages else 0.0
     return len(earlier_keys & later_keys) / len(union)
 
