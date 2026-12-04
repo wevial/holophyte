@@ -1,4 +1,4 @@
-"""Merge-gate required-check recovery and babysitter queue-retry exemption.
+"""Merge-gate fail-closed pinning checks and babysitter queue-retry exemption.
 
 Run: python3 -m unittest discover -s tests -p 'test_merge_gate_checks.py' -v
 """
@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import sqlite3
 import sys
 import unittest
 from pathlib import Path
@@ -15,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 from babysit_fixture import ConflictingMainHelpers  # noqa: E402
-from fake_agent import APPROVE, REQUEST_CHANGES, Commit, Idle  # noqa: E402
+from fake_agent import APPROVE, Commit, Idle  # noqa: E402
 from loop_fixture import (  # noqa: E402
     UNTRIMMED,
     LoopFixture,
@@ -34,6 +35,7 @@ from test_retire_checks import LockDuringApprove  # noqa: E402
 
 import holophyte.pr.github  # noqa: E402
 import holophyte.pr.merge_queue  # noqa: E402
+import store.pipelines  # noqa: E402
 from holophyte.config import pipeline_settings  # noqa: E402
 from holophyte.loop import gates  # noqa: E402
 from holophyte.stages import record  # noqa: E402
@@ -46,10 +48,10 @@ class PinReadFailureGateTests(LoopFixture):
                     "SELECT inputSha, outcome, edge, detail FROM stageAttempts"
                     f" WHERE stageId = '{stage_id}' ORDER BY id")]
 
-    def test_a_transient_pin_read_failure_still_runs_required_checks_at_the_gate(self):
+    def test_a_transient_pin_read_failure_fails_closed_without_config_recovery(self):
         self.configure(
-            UNTRIMMED + check_table("lint", "trim", ["false"], "required",
-                                    paths=["late.txt"]))
+            UNTRIMMED + check_table("lint", "implement", ["true"], "required"))
+        self.project.config()
         real_pinned = record.pinned_checks
         calls = 0
 
@@ -61,28 +63,24 @@ class PinReadFailureGateTests(LoopFixture):
             return real_pinned(project)
 
         with patch.object(record, "pinned_checks", side_effect=fail_once):
-            self.loop(Commit("work", path="app.txt"), REQUEST_CHANGES,
-                      Commit("late", path="late.txt"), APPROVE)
+            self.loop(Commit("work", path="app.txt"), APPROVE)
 
         self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
                          [("failed", "verify")])
         self.assertEqual(self.git("rev-parse", "main").strip(), self.base)
-        attempts = [row for row in self.check_attempts("lint")
-                    if row[1] != "skipped"]
-        self.assertEqual(len(attempts), 1)
-        self.assertEqual(attempts[0][1:3], ("fail", "on_fail"))
-        self.assertTrue(attempts[0][3]["gate"])
+        self.assertEqual(self.check_attempts("lint"), [])
+        [(failure_text,)] = self.read(
+            "SELECT text FROM ledger WHERE kind = 'failure'")
+        self.assertIn("did not complete", failure_text)
+        self.assertIn("not pinned", failure_text)
 
-    def test_a_persistent_pin_read_failure_with_required_checks_fails_at_the_gate(self):
-        self.configure(
-            UNTRIMMED + check_table("lint", "trim", ["false"], "required",
-                                    paths=["late.txt"]))
+    def test_an_unreadable_config_after_empty_cache_fails_closed_at_the_gate(self):
+        self.configure(UNTRIMMED)
         self.project.config()
 
         with patch.object(pipeline_settings, "load_config",
                           side_effect=OSError("config unreadable")):
-            self.loop(Commit("work", path="app.txt"), REQUEST_CHANGES,
-                      Commit("late", path="late.txt"), APPROVE)
+            self.loop(Commit("work", path="app.txt"), APPROVE)
 
         self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
                          [("failed", "verify")])
@@ -90,6 +88,25 @@ class PinReadFailureGateTests(LoopFixture):
         [(failure_text,)] = self.read(
             "SELECT text FROM ledger WHERE kind = 'failure'")
         self.assertIn("did not complete", failure_text)
+        self.assertIn("not pinned", failure_text)
+
+    def test_a_refused_pipeline_pin_fails_closed_without_reusing_round_passes(self):
+        self.configure(
+            UNTRIMMED + check_table("lint", "implement", ["true"], "required"))
+
+        with patch.object(store.pipelines, "pin_pipeline",
+                          side_effect=sqlite3.OperationalError("database is locked")):
+            self.loop(Commit("work", path="app.txt"), APPROVE)
+
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertEqual(self.git("rev-parse", "main").strip(), self.base)
+        self.assertFalse(any(detail.get("gate")
+                             for *_, detail in self.check_attempts("lint")))
+        [(failure_text,)] = self.read(
+            "SELECT text FROM ledger WHERE kind = 'failure'")
+        self.assertIn("did not complete", failure_text)
+        self.assertIn("not pinned", failure_text)
 
 
 class RefreshedQueueRetryTests(ConflictingMainHelpers, MergeModeFixture):

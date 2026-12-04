@@ -8,7 +8,6 @@ from holophyte.babysit.babysitter import _babysit
 from holophyte.board.projection import block_ticket, ledger, merge_drift, mirror_task
 from holophyte.commit_hygiene import strip_attribution
 from holophyte.config.config_tables import merge_config, sweep_config, verify_config
-from holophyte.config.pipeline_settings import current_checks, pipeline_checks
 from holophyte.environment_git import refuse_environment_history
 from holophyte.isolation.launcher import SignalExit
 from holophyte.loop import run as run_state
@@ -395,8 +394,7 @@ def _gate(project, conn, run_id, provider, task_id, issue_id, branch, wt,
                                      budget_min)
         rerun_setup_after_merge(project, conn, run_id, beat_s, wt, reviewed, sha)
     synced = sha != reviewed
-    clean = sync_main and run_checks and _has_required_checks(
-        project, conn, run_id)
+    clean = sync_main and run_checks and _has_required_checks(conn, run_id)
     if clean and not shared:
         sha = _clean_local_head(project, conn, run_id, beat_s, wt, branch)
     ok, out = _verify_at_gate(project, conn, run_id, provider, task_id,
@@ -421,29 +419,21 @@ def _gate(project, conn, run_id, provider, task_id, issue_id, branch, wt,
     return ok, sha
 
 
-def _has_required_checks(project, conn, run_id):
+def _has_required_checks(conn, run_id):
+    if conn is None or run_id is None:
+        return True
     try:
-        pinned = (pipelines.run_pipelines(conn, [run_id]).get(run_id)
-                  if conn is not None and run_id is not None else None)
-        if pinned and not record.checks_unpinned(conn, run_id):
-            stages = pinned.get("stages", [])
-        else:
-            stages = _live_gate_checks(project, pinned is not None)
+        if record.checks_unpinned(conn, run_id):
+            return True
+        pinned = pipelines.run_pipelines(conn, [run_id]).get(run_id)
+        if pinned is None:
+            return True
     except SignalExit:
         raise
     except (Exception, SystemExit):
         return True
     return any("after" in stage and stage.get("mode") == "required"
-               for stage in stages)
-
-
-def _live_gate_checks(project, pinned):
-    try:
-        return current_checks(project)
-    except SystemExit as error:
-        if not pinned or "[[pipeline.check]]" in str(error):
-            raise
-        return pipeline_checks(project)
+               for stage in pinned.get("stages", []))
 
 
 def _fail_gate_verify(conn, run_id, provider, task_id, branch, wt, synced,
@@ -484,7 +474,7 @@ def _clean_pr_head(project, conn, run_id, beat_s, wt, branch, notes):
 def _gate_pr_under_lock(project, conn, run_id, provider, task_id, issue_id,
                         branch, wt, beat_s, sha, verify_cmd, contracts,
                         ticket, budget_min):
-    if not _has_required_checks(project, conn, run_id):
+    if not _has_required_checks(conn, run_id):
         return None, None, None
     gated, notes = None, private_texts(conn, run_id)
 
@@ -531,7 +521,7 @@ def _gate_check_notices(done, incomplete, moved):
 
 def _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
                  beat_s, synced, sha):
-    if not _has_required_checks(project, conn, run_id):
+    if not _has_required_checks(conn, run_id):
         return
     before = _require_gate_head(conn, run_id, provider, task_id, branch, wt,
                                 synced, sha, "required checks")
@@ -638,7 +628,7 @@ def _merge(project, conn, run_id, provider, task_id, task, branch, wt, sha):
                         sh(["git", "rev-parse", f"refs/heads/{branch}"], wt))
     strip_attribution(project, wt, branch)
     target = sh(["git", "rev-parse", f"refs/heads/{branch}"], wt)
-    if _has_required_checks(project, conn, run_id):
+    if _has_required_checks(conn, run_id):
         _refuse_merge_drift(conn, run_id, provider, task_id, branch, wt, sha,
                             target)
     checked = refuse_environment_history(project, branch, action="merge")

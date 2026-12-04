@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import store
 import store.board
+import store.pipelines
 import store.steer_notes
 import store.tickets
 from holophyte.loop import adjudicate, merge_gate, review_round, runs, steering
@@ -229,6 +230,9 @@ class SteerVerifyTests(unittest.TestCase):
 
     def test_merge_gate_verifies_with_the_adopted_block(self):
         self.steer()
+        store.pipelines.pin_pipeline(
+            self.conn, self.run_id, "Holophyte standard",
+            {"format": 1, "stages": []})
         for phase in ("verifying", "reviewing"):
             store.set_phase(self.conn, self.run_id, phase)
         merge_gate._merge_gate(

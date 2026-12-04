@@ -206,8 +206,9 @@ class PinnedPipelineTests(LoopFixture):
                           side_effect=refused):
             self.loop()
 
-        self.assertEqual(self.read("SELECT id, outcome FROM runs ORDER BY id"),
-                         [(1, "abandoned"), (2, "merged")])
+        self.assertEqual(
+            self.read("SELECT id, outcome, failureKind FROM runs ORDER BY id"),
+            [(1, "abandoned", None), (2, "failed", "verify")])
         self.assertEqual(self.pins(), [(1, 1), (2, None)])
         (summary, payload), = self.read(
             "SELECT summary, payload FROM runEvents"
@@ -262,9 +263,10 @@ class PinnedPipelineTests(LoopFixture):
 
         rc = self.worker(build=head, env={"HOLOPHYTE_GATE_RUN": "1"})
 
-        self.assertEqual(rc, holophyte.loop.pool.WORKER_MERGED)
-        self.assertEqual(self.read("SELECT pipelineId, outcome FROM runs"),
-                         [(None, "merged")])
+        self.assertEqual(rc, holophyte.loop.pool.WORKER_FAILED)
+        self.assertEqual(
+            self.read("SELECT pipelineId, outcome, failureKind FROM runs"),
+            [(None, "failed", "verify")])
         self.assertEqual(self.read("SELECT COUNT(*) FROM pipelines"), [(0,)])
 
 
@@ -279,11 +281,12 @@ class FailedPinTests(LoopFixture):
                   for kind, text in self.read(
                       "SELECT kind, text FROM ledger ORDER BY id")]
         return (phases, ledger,
-                self.read("SELECT outcome, pipelineId IS NOT NULL FROM runs"),
+                self.read("SELECT outcome, failureKind, pipelineId IS NOT NULL"
+                          " FROM runs"),
                 self.read("SELECT summary, payload FROM runEvents"
                           " WHERE kind = 'stage_record_failed'"))
 
-    def test_a_pin_the_store_refuses_leaves_the_run_unchanged(self):
+    def test_a_pin_the_store_refuses_fails_closed_at_the_merge_gate(self):
         phases, ledger, runs, failures = self.walked()
         self.doCleanups()
         self.setUp()
@@ -292,10 +295,12 @@ class FailedPinTests(LoopFixture):
                           side_effect=refused):
             broken = self.walked()
 
-        self.assertEqual((runs, failures), ([("merged", 1)], []))
+        self.assertEqual((runs, failures), ([("merged", None, 1)], []))
         self.assertTrue(any(kind == "merge" for kind, _ in ledger), ledger)
-        self.assertEqual(broken[:2], (phases, ledger))
-        self.assertEqual(broken[2], [("merged", 0)])
+        gate_at = next(i for i, (summary,) in enumerate(phases)
+                       if "-> merge_gate:" in summary)
+        self.assertEqual(broken[0][:gate_at + 1], phases[:gate_at + 1])
+        self.assertEqual(broken[2], [("failed", "verify", 0)])
         (summary, payload), = broken[3]
         self.assertIn("pin_pipeline", summary)
         self.assertEqual(json.loads(payload)["write"], "pin_pipeline")

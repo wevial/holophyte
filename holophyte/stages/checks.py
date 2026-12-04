@@ -16,7 +16,6 @@ from holophyte.config.pipeline_settings import (
     CHECK_AFTER,
     check_secrets,
     current_checks,
-    pipeline_checks,
 )
 from holophyte.isolation.isolation_git import git
 from holophyte.isolation.launcher import SignalExit
@@ -61,11 +60,12 @@ def run_required(project, conn, run_id, beat_s, wt, base_sha, sha, *,
                  incomplete=None, **detail):
     findings, entries = [], []
     missed = [] if incomplete is None else incomplete
+    if _pinned_for_required(conn, run_id) is None:
+        missed.append("checks were not pinned")
+        return findings
     for after in CHECK_AFTER:
-        if record.checks_guarded(
-                conn, run_id, lambda after=after: entries.extend(
-                    configured(project, conn, run_id, after,
-                               recover=True))) is record.REFUSED:
+        if record.checks_guarded(conn, run_id, lambda after=after: entries.extend(
+                configured(project, conn, run_id, after))) is record.REFUSED:
             missed.append(after)
     for check in entries:
         if check["mode"] != "required":
@@ -79,6 +79,15 @@ def run_required(project, conn, run_id, beat_s, wt, base_sha, sha, *,
                 current_only=True)) is record.REFUSED:
             missed.append(outbound(check["id"], check.get("secrets", ())))
     return findings
+
+
+def _pinned_for_required(conn, run_id):
+    if conn is None or run_id is None:
+        return None
+    pinned = record.checks_guarded(conn, run_id, lambda: (
+        None if record.checks_unpinned(conn, run_id)
+        else pipelines.run_pipelines(conn, [run_id]).get(run_id)))
+    return None if pinned is record.REFUSED else pinned
 
 
 def _prior(conn, run_id, stage_id, sha, *, current_only=False):
@@ -184,7 +193,7 @@ def _ran_bound(project, conn, run_id, check, wt, sha, *, current_only=False):
         return "error", {"error": scrubbed_output(str(error), check["secrets"])}
 
 
-def configured(project, conn, run_id, after, *, recover=False):
+def configured(project, conn, run_id, after):
     secrets = check_secrets(project)
     pinned = None
     if conn is not None and run_id is not None:
@@ -192,10 +201,6 @@ def configured(project, conn, run_id, after, *, recover=False):
     if not pinned:
         return [{**check, "secrets": secrets}
                 for check in current_checks(project) if check["after"] == after]
-    if record.checks_unpinned(conn, run_id):
-        return [{**check, "secrets": secrets}
-                for check in _unpinned_checks(project, recover)
-                if check["after"] == after]
     stages = [stage for stage in pinned.get("stages", []) if "after" in stage]
     raw, held = record.pinned_raw_checks(conn, run_id) or ((), frozenset())
     if len(raw) == len(stages):
@@ -203,17 +208,6 @@ def configured(project, conn, run_id, after, *, recover=False):
                 for stage, check in zip(stages, raw) if check["after"] == after]
     return [{**stage, "paths": stage.get("paths") or [], "secrets": secrets}
             for stage in stages if stage["after"] == after]
-
-
-def _unpinned_checks(project, recover):
-    if recover:
-        return current_checks(project)
-    try:
-        return current_checks(project)
-    except SignalExit:
-        raise
-    except (Exception, SystemExit):
-        return pipeline_checks(project)
 
 
 def skip_reason(check, wt, base_sha, sha):

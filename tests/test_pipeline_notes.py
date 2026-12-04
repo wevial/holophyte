@@ -189,8 +189,9 @@ class PinnedNotesTests(LoopFixture):
                   Commit("second"), APPROVE,
                   provider=StubProvider(a_task(1), a_task(2)))
 
-        self.assertEqual(self.read("SELECT outcome FROM runs ORDER BY id"),
-                         [("merged",)] * 2)
+        self.assertEqual(
+            self.read("SELECT outcome, failureKind FROM runs ORDER BY id"),
+            [("merged", None), ("failed", "verify")])
         self.assertEqual(self.pins(), [(1, 1, None), (2, 1, None)])
         writes = [json.loads(payload)["write"] for (payload,) in self.read(
             "SELECT payload FROM runEvents WHERE kind = 'stage_record_failed'")]

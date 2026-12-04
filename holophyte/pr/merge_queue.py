@@ -399,7 +399,7 @@ def verified_merge(project, conn, run_id, provider, task_id, issue_id, branch,
     from holophyte.pr.pullrequest import _merge_pr
     if sha != verified:
         run_checks = (verified is None
-                      and _has_required_checks(project, conn, run_id))
+                      and _has_required_checks(conn, run_id))
         lock = (_gate_lock(project, conn, run_id, provider, task_id, branch,
                            sha, beat_s)
                 if run_checks else contextlib.nullcontext())

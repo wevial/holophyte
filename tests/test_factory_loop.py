@@ -67,6 +67,7 @@ import holophyte.loop.review_round  # noqa: E402 - after the sys.path insert abo
 import holophyte.loop.runs  # noqa: E402 - after the sys.path insert above
 import holophyte.pr.github  # noqa: E402 - after the sys.path insert above
 import store  # noqa: E402 - after the sys.path insert above
+import store.pipelines  # noqa: E402 - after the sys.path insert above
 import store.tickets as tickets  # noqa: E402 - after the sys.path insert above
 
 
@@ -950,6 +951,8 @@ class GateConflictImplementerTests(LoopFixture):
                                        str(self.target))
         ticket = holophyte.board.projection.mirror_task(conn, project, a_task())
         run_id = store.claim(conn, project, ticket)
+        store.pipelines.pin_pipeline(
+            conn, run_id, "Holophyte standard", {"format": 1, "stages": []})
         tickets.transition(conn, ticket, "in_flight")
         store.set_branch(conn, run_id, branch)
         return conn, run_id, branch, wt, sha
