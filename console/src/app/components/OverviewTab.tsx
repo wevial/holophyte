@@ -11,14 +11,6 @@ const MERGED_ROWS: readonly (SegmentedOption<Choice> & { raw: MergedRows })[] = 
   { value: "all", raw: "all", label: "All" },
 ];
 
-function RowsGlyph() {
-  return (
-    <svg viewBox="0 0 16 16" width={16} height={16} fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="size-4 shrink-0">
-      <path d="M2.5 4h11M2.5 8h11M2.5 12h7" />
-    </svg>
-  );
-}
-
 /** Settings › Overview: how many merged rows the Overview lists at a time,
  *  saved at the origin daemon on each pick. */
 export function OverviewTab() {
@@ -35,7 +27,11 @@ export function OverviewTab() {
     <div className="grid gap-x-3 gap-y-3 py-4 min-[860px]:grid-cols-[128px_minmax(0,1fr)]">
       <div className="flex items-center gap-1 self-start pt-0.5">
         <h3 id="overview-merged-rows" className="flex min-h-7 items-center gap-2 font-sans text-[14px] font-semibold text-ink">
-          <span className="text-ink-2"><RowsGlyph /></span>Merged rows
+          <span className="text-ink-2">
+            <svg viewBox="0 0 16 16" width={16} height={16} fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="size-4 shrink-0">
+              <path d="M2.5 4h11M2.5 8h11M2.5 12h7" />
+            </svg>
+          </span>Merged rows
         </h3>
       </div>
       <div className="min-w-0">

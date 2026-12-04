@@ -49,10 +49,8 @@ function fleet(
       if (init?.method === "PUT") {
         puts.push({ body: JSON.parse(String(init.body)), authorization: new Headers(init.headers).get("authorization") });
         if (prefs.put) return prefs.put();
-      } else if (prefs.get) {
-        return prefs.get();
-      }
-      return Response.json({ day_log: dayLog, ...(prefs.mergedRows !== undefined ? { merged_rows: prefs.mergedRows } : {}), updated_ms: null });
+      } else if (prefs.get) return prefs.get();
+      return Response.json({ day_log: dayLog, merged_rows: prefs.mergedRows, updated_ms: null });
     }
     const ledger = Object.keys(LEDGERS).find((base) => url.startsWith(`${base}/ledger?`));
     if (ledger) return Response.json({ entries: LEDGERS[ledger], active_outages: [], since: 0, limit: 1000 });
@@ -728,10 +726,9 @@ const mergedRowsPressed = () => mergedRows().getAllByRole("button").map((button)
 
 test("Overview is in the You group after Today's log, defaults Merged rows to 10 when unset or unreadable, and presses the saved count", async () => {
   await mount("#/settings/overview");
-  const nav = screen.getByRole("navigation", { name: "Settings sections" });
-  const navLinks = within(nav).getAllByRole("link");
-  expect(navLinks.slice(0, 3).map((link) => link.textContent)).toEqual(["Appearance", "Today's log", "Overview"]);
-  expect(within(nav).getByRole("link", { name: "Overview" }).getAttribute("href")).toMatch(/#\/settings\/overview$/);
+  const nav = within(screen.getByRole("navigation", { name: "Settings sections" }));
+  expect(nav.getAllByRole("link").slice(0, 3).map((link) => link.textContent)).toEqual(["Appearance", "Today's log", "Overview"]);
+  expect(nav.getByRole("link", { name: "Overview" }).getAttribute("href")).toMatch(/#\/settings\/overview$/);
   expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Overview");
   expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "true"], ["20", "false"], ["All", "false"]]);
   cleanup();
