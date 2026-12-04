@@ -1361,6 +1361,18 @@ class HostSecretsTests(HostServeCase):
             self.assert_stage_error('beta', f'[redacted] ordinary {pattern}')
         self.assert_stage_error('beta', f'[redacted] ordinary {pattern}')
 
+    def test_a_run_detail_request_keeps_literal_private_patterns_project_local(self):
+        secret = 'alpha-sequential-pattern-0123456789'
+        self.set_config(
+            'alpha', f'\n[merge]\nprivate_patterns = ["{secret}"]\n',
+            api_key=secret)
+        self.seed_stage('alpha', f'saw {secret}')
+        self.seed_stage('beta', f'ordinary {secret}')
+        self.start()
+        self.assertEqual(self.request('GET', '/projects/alpha/runs/1')[0], 200)
+        self.assert_stage_error('beta', f'ordinary {secret}')
+        self.assert_stage_error('alpha', 'saw [redacted]', absent=secret)
+
     def test_a_run_detail_during_pipeline_does_not_leak_patterns(self):
         secret = 'alpha-run-detail-pattern-0123456789'
         self.set_config(
@@ -1398,6 +1410,39 @@ class HostSecretsTests(HostServeCase):
                 'GET', f'/projects/beta/runs/1/turns/{beta_turn}/transcript')
             self.assertEqual((code, beta_body['entries'][0]['text']),
                              (200, f'ordinary {pattern}'))
+
+    def test_a_transcript_masks_rotated_secret_and_pattern_during_pipeline(self):
+        secret_a = 'alpha-rotated-transcript-a-0123456789'
+        secret_b = 'alpha-rotated-transcript-b-9876543210-longer'
+        alpha_root = self.seed_transcript('alpha', 'sess-alpha', f'saw {secret_a}')
+        beta_root = self.seed_transcript('beta', 'sess-beta', f'ordinary {secret_a}')
+        self.set_config(
+            'alpha',
+            f'\n[serve]\ntranscripts = ["{alpha_root}"]\n'
+            f'[merge]\nprivate_patterns = ["{secret_a}"]\n',
+            api_key=secret_a)
+        self.set_config('beta', f'\n[serve]\ntranscripts = ["{beta_root}"]\n')
+        self.start()
+        _, alpha_turns = self.request('GET', '/projects/alpha/runs/1/turns')
+        _, beta_turns = self.request('GET', '/projects/beta/runs/1/turns')
+        alpha_turn = alpha_turns['turns'][0]['id']
+        beta_turn = beta_turns['turns'][0]['id']
+        with self.paused_pipeline('alpha'):
+            self.set_config(
+                'alpha',
+                f'\n[serve]\ntranscripts = ["{alpha_root}"]\n'
+                f'[merge]\nprivate_patterns = ["{secret_b}"]\n',
+                api_key=secret_b)
+            self.assertEqual(self.request('GET', '/status')[0], 200)
+            code, body = self.request(
+                'GET', f'/projects/alpha/runs/1/turns/{alpha_turn}/transcript')
+            self.assertEqual((code, body['entries'][0]['text']),
+                             (200, 'saw [redacted]'))
+            self.assertNotIn(secret_a, json.dumps(body))
+            code, beta_body = self.request(
+                'GET', f'/projects/beta/runs/1/turns/{beta_turn}/transcript')
+            self.assertEqual((code, beta_body['entries'][0]['text']),
+                             (200, f'ordinary {secret_a}'))
 
     def test_a_removed_pipeline_pattern_stays_redacted_for_that_project_only(self):
         pattern = 'alpha-removed-pattern-0123456789'

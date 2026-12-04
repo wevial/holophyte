@@ -342,6 +342,7 @@ PROSE_PAIR = re.compile(
 _environment_values = frozenset()
 _environment_lock = threading.Lock()
 _held_values = contextvars.ContextVar("held_values", default=frozenset())
+_project_scope = contextvars.ContextVar("project_scope", default=None)
 _held_counts = collections.Counter()
 _process_held_counts = collections.Counter()
 
@@ -368,13 +369,29 @@ def _document_private_patterns(document):
 def _active_values():
     with _environment_lock:
         shared = _environment_values | frozenset(_process_held_counts)
-    return shared | _held_values.get()
+    scope = _project_scope.get()
+    scoped = seen_secrets(scope) if scope is not None else frozenset()
+    return shared | _held_values.get() | scoped
+
+
+@contextlib.contextmanager
+def project_scope(config_path):
+    token = _project_scope.set(
+        None if config_path is None else str(config_path))
+    try:
+        yield
+    finally:
+        _project_scope.reset(token)
 
 
 def register_values(values):
     global _environment_values
     normalized = _normalized_values(values)
     if not normalized:
+        return
+    scope = _project_scope.get()
+    if scope is not None:
+        remember_secrets(scope, normalized)
         return
     with _environment_lock:
         new = (normalized - _held_values.get()

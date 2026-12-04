@@ -347,7 +347,9 @@ def chain_criteria(judgements):
 
 
 def run_rounds(conn, project, run_id, judgements=None):
-    merge = merge_config(project)
+    from holophyte.redact import project_scope
+    with project_scope(project.config_path):
+        merge = merge_config(project)
     bot_logins = merge.bot_authors + merge.bot_logins
     if judgements is None:
         judgements = store.read.criteria_events(conn, [run_id])
@@ -660,7 +662,7 @@ def run_turns(project, text):
 def run_transcript(project, segment):
     from holophyte.agents.transcripts import locate, render
     from holophyte.config.serve_settings import serve_config
-    from holophyte.redact import known_secrets, outbound
+    from holophyte.redact import known_secrets, outbound, seen_secrets
     roots = serve_config(project).transcripts
     missing = (404, {"error": "transcript unavailable"})
     if not roots:
@@ -672,7 +674,7 @@ def run_transcript(project, segment):
     turn = next((t for t in body['turns'] if str(t['id']) == turn_id), None)
     if turn is None:
         return missing
-    secrets = known_secrets(project.config())
+    secrets = known_secrets(project.config()) | seen_secrets(project.config_path)
     for root in roots:
         for kind in ('codex', 'devin', 'claude'):
             try:
