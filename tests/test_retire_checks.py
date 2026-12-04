@@ -29,6 +29,7 @@ from fake_agent import (  # noqa: E402 - after the sys.path insert
 from loop_fixture import (  # noqa: E402
     BRANCH,
     UNTRIMMED,
+    VALID_BODY,
     MergeModeFixture,
     StubProvider,
     a_task,
@@ -40,9 +41,12 @@ from retire_fixture import (  # noqa: E402
 )
 from test_pipeline_checks import PausingCommit, check_table  # noqa: E402
 
-from holophyte.loop import merge_gate, stop  # noqa: E402
+from holophyte.loop import gates, merge_gate, stop  # noqa: E402
 from holophyte.loop.retire import SUBJECT  # noqa: E402
 from holophyte.stages import record  # noqa: E402
+from store import board as store_board  # noqa: E402
+from store import stories as store_stories  # noqa: E402
+from store import tickets as store_tickets  # noqa: E402
 
 
 class MainMoves(type(APPROVE)):
@@ -54,6 +58,33 @@ class MainMoves(type(APPROVE)):
 
     def play(self, cwd, turn):
         self.test.on_main(self.path, self.body)
+        return super().play(cwd, turn)
+
+
+class VerbatimCommit(Commit):
+    """A commit whose message bytes (including CRLF) are written verbatim."""
+
+    def play(self, cwd, turn):
+        path = Path(cwd) / self.path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{self.message}\n" if self.body is None else self.body)
+        subprocess.run(["git", "add", self.path], cwd=cwd, check=True)
+        subprocess.run(
+            ["git", "commit", "-q", "--cleanup=verbatim", "-F", "-"],
+            cwd=cwd, input=self.message.encode("utf-8"), check=True)
+        return f"committed {self.path}"
+
+
+class LockDuringApprove(type(APPROVE)):
+    """An approval turn during which another run takes the merge lock."""
+
+    def __init__(self, lock_path):
+        super().__init__(APPROVE.text)
+        self.lock_path = lock_path
+
+    def play(self, cwd, turn):
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        self.lock_path.write_text("7 0\n")
         return super().play(cwd, turn)
 
 
@@ -210,6 +241,113 @@ class RetireCheckTests(RetireFixture):
                 sha, "verify", "verify diagnostic line")
         self.assertIn("verify diagnostic line", buf.getvalue())
 
+    def test_a_local_merge_lands_only_after_multi_pass_crlf_cleanup(self):
+        message = (
+            "work\n\n"
+            "Build credit: bot\r\n"
+            "Build credit: bot\n\n"
+            "Signed-off-by: Alice <alice@example.com>\n"
+        )
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nstrip_attribution = ["^Build credit: bot$"]\n'
+            + check_table(
+                "trailer", "implement",
+                ["git log -1 --format=%B | grep -q 'Build credit:'"],
+                "required"))
+        self.loop(VerbatimCommit(message, path="app.txt"), APPROVE)
+
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertEqual(self.git("rev-parse", "main").strip(), self.base)
+        cleaned = self.git("rev-parse", BRANCH).strip()
+        self.assertNotIn("Build credit:",
+                         self.git("log", "-1", "--format=%B", cleaned))
+        attempts = self.check_attempts("trailer")
+        self.assertEqual(attempts[-1][:3], (cleaned, "fail", "on_fail"))
+        self.assertTrue(attempts[-1][3]["gate"])
+
+    def test_story_drift_runs_required_checks_after_attribution_cleanup(self):
+        shared = "one\ntwo\nthree\nfour\nfive\n"
+        self.on_main("shared.txt", shared)
+        self.configure(
+            UNTRIMMED
+            + '[board]\nkind = "native"\nkey = "NAT"\n'
+            + '[merge]\nstrip_attribution = ["^Build credit:"]\n'
+            + check_table(
+                "no_credit", "trim",
+                ["! git log main..HEAD --format=%B | grep -q '^Build credit:'"],
+                "required"))
+        from holophyte.board.provider import board_for
+        from holophyte.loop.runs import open_store
+
+        provider = board_for(self.project)
+        conn = open_store(self.project)
+        self.addCleanup(conn.close)
+        project_id = store_tickets.ensure_project(
+            conn, provider.team, self.project.path)
+        parent = store_board.file_ticket(
+            conn, project_id, "NAT", VALID_BODY, column="backlog")
+        b_key = store_board.file_ticket(
+            conn, project_id, "NAT", VALID_BODY, column="ready")
+        a_key = store_board.file_ticket(
+            conn, project_id, "NAT", VALID_BODY, column="ready")
+        ids = dict(conn.execute(
+            "SELECT linearIdentifier, id FROM tickets").fetchall())
+        witness = {"key": "W1", "criterion": "the thing works",
+                   "file": "tests/test_thing.py",
+                   "command": "true", "source": "pass\n"}
+        store_stories.file_story(
+            conn, ids[parent], [witness],
+            [(ids[a_key], "advances", ("W1",)),
+             (ids[b_key], "completes", ("W1",))])
+        store_stories.approve_story(conn, ids[parent], 1, "operator", "go")
+
+        class SiblingAndFix(Commit):
+            def play(inner, cwd, turn):
+                self.on_main("shared.txt", shared.replace("one", "ONE"))
+                store_tickets.walk_ticket(conn, ids[a_key], "merged")
+                return super().play(cwd, turn)
+
+        with patch("holophyte.review.freshness.critic_admits", return_value=True):
+            self.run_native(
+                provider,
+                Commit("clean first", path="shared.txt",
+                       body=shared.replace("five", "FIVE")),
+                REQUEST_CHANGES,
+                SiblingAndFix(
+                    "fix\n\nBuild credit: bot\n", path="shared.txt",
+                    body=shared.replace("five", "FIVE_FIXED")),
+                APPROVE, APPROVE)
+
+        self.assertEqual(
+            self.read(f"SELECT status FROM tickets WHERE id = {ids[b_key]}"),
+            [("merged",)])
+        self.assertEqual(len(self.read("SELECT id FROM reviewRounds")), 3)
+        landed = self.git("rev-parse", "main^2").strip()
+        self.assertNotIn("Build credit:",
+                         self.git("log", f"{self.base}..{landed}", "--format=%B"))
+        attempts = self.check_attempts("no_credit")
+        self.assertEqual(attempts[-1][:3], (landed, "pass", "next"))
+        self.assertTrue(attempts[-1][3]["gate"])
+
+    def run_native(self, provider, *script):
+        from fake_agent import FakeAgent, no_agent_processes
+
+        import holophyte.cli.operator
+        import holophyte.loop.adjudicate
+        import holophyte.loop.implement
+        import holophyte.loop.review_round
+
+        fake = FakeAgent(*script)
+        buf = io.StringIO()
+        with no_agent_processes(), redirect_stdout(buf), \
+                patch.object(holophyte.loop.implement, "agent", fake), \
+                patch.object(holophyte.loop.review_round, "agent", fake), \
+                patch.object(holophyte.loop.adjudicate, "agent", fake):
+            holophyte.cli.operator.main(self.project, provider)
+        return fake, buf.getvalue()
+
 
 class PrGateCheckTests(MergeModeFixture):
     def bare_remote(self):
@@ -245,7 +383,7 @@ class PrGateCheckTests(MergeModeFixture):
 
         self.loop(
             Commit("work", path="KO-131.capture.ts", body="spec\n"),
-            APPROVE, provider=self.provider())
+            APPROVE, Idle(""), provider=self.provider())
 
         self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
                          [("failed", "verify")])
@@ -273,7 +411,7 @@ class PrGateCheckTests(MergeModeFixture):
 
         self.loop(
             Commit("work", path="KO-131.capture.ts", body="spec\n"),
-            APPROVE, provider=self.provider())
+            APPROVE, Idle(""), provider=self.provider())
 
         self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
                          [("failed", "verify")])
@@ -297,7 +435,7 @@ class PrGateCheckTests(MergeModeFixture):
 
         self.loop(
             Commit("work", path="KO-131.capture.ts", body="spec\n"),
-            APPROVE, provider=StubProvider(task))
+            APPROVE, Idle(""), provider=StubProvider(task))
 
         self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
                          [("failed", "verify")])
@@ -345,6 +483,85 @@ class PrGateCheckTests(MergeModeFixture):
                           if kind == "merge"], [pushed])
         attempts = self.stage_attempts("post_trim")
         self.assertFalse(any(sha == pushed for sha, *_ in attempts))
+
+    def test_a_first_pr_push_runs_crlf_cleanup_to_fixed_point_before_gating(self):
+        bare, push_sh = self.bare_remote()
+        message = (
+            "work\n\n"
+            + "Build credit: bot\r\n" * 8
+            + "Build credit: bot\n\n"
+            + "Signed-off-by: Alice <alice@example.com>\n"
+        )
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "human"\n'
+              'strip_attribution = ["^Build credit: bot$"]\n'
+            + check_table(
+                "trailer", "implement",
+                ["git log -1 --format=%B | grep -q 'Build credit:'"],
+                "required"))
+        self.fake_route(push_sh=push_sh, states=[self.pr_state()])
+
+        self.loop(
+            VerbatimCommit(message, path="app.txt"),
+            APPROVE, Idle(""), provider=self.provider())
+
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertIsNone(self.pushed_branch_sha(bare))
+        cleaned = self.git("rev-parse", BRANCH).strip()
+        self.assertNotIn("Build credit:",
+                         self.git("log", "-1", "--format=%B", cleaned))
+        attempts = self.stage_attempts("trailer")
+        self.assertEqual(attempts[-1][:3], (cleaned, "fail", "on_fail"))
+        self.assertTrue(attempts[-1][3]["gate"])
+
+    def test_a_first_pr_push_runs_required_checks_under_the_merge_lock(self):
+        bare, push_sh = self.bare_remote()
+        lock = gates.merge_lock_path(self.project)
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\nui_paths = ["ui/**"]\n'
+              'ui_capture = "true"\nui_capture_local = true\n'
+            + check_table(
+                "spec", "implement", ["test -f KO-131.capture.ts"], "required"))
+        self.fake_route(push_sh=push_sh, states=[self.pr_state()])
+
+        with patch.object(gates, "MERGE_LOCK_WAIT_SEC", 0):
+            self.loop(
+                Commit("work", path="KO-131.capture.ts", body="spec\n"),
+                LockDuringApprove(lock), Idle(""), provider=self.provider())
+
+        self.assertEqual(self.read("SELECT outcome, failureKind, parkKind FROM runs"),
+                         [("failed", "merge_lock", "merge_lock")])
+        self.assertIsNone(self.pushed_branch_sha(bare))
+        attempts = self.stage_attempts("spec")
+        self.assertFalse(any(detail.get("gate") for *_, detail in attempts))
+
+    def test_a_first_pr_push_holds_the_merge_lock_during_unchanged_head_checks(self):
+        bare, push_sh = self.bare_remote()
+        lock = gates.merge_lock_path(self.project)
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "human"\n'
+            + check_table(
+                "locked_gate", "trim",
+                [f"test -e {shlex.quote(str(lock))}"], "required",
+                paths=["late.txt"]))
+        self.fake_route(push_sh=push_sh, states=[self.pr_state()])
+
+        self.loop(
+            Commit("work", path="app.txt"), REQUEST_CHANGES,
+            Commit("add late file", path="late.txt"), APPROVE, Idle(""),
+            provider=self.provider())
+
+        self.assertEqual(self.read("SELECT phase, outcome, prUrl FROM runs"),
+                         [("awaiting_merge_approval", None, self.URL)])
+        pushed = self.pushed_branch_sha(bare)
+        self.assertEqual(pushed, self.git("rev-parse", BRANCH).strip())
+        attempts = self.stage_attempts("locked_gate")
+        self.assertEqual(attempts[-1][:3], (pushed, "pass", "next"))
+        self.assertTrue(attempts[-1][3]["gate"])
 
 
 if __name__ == "__main__":

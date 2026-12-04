@@ -111,23 +111,19 @@ def _resume_at_merge_gate(run, carried, verify_cmd,
     rerun_setup_after_merge(project, conn, run_id, beat_s, wt, carried.sha, sha)
     ticket = f"{task}\n\n{body}" if body else task
     if merge.mode == "pr":
-        sha, _ = _clean_pr_head(project, conn, run_id, beat_s, wt, branch)
         ok, sha = _merge_gate(project, conn, run_id, provider, task_id,
                               issue_id, branch, wt, beat_s, sha, verify_cmd,
-                              contracts, ticket, budget_min, sync_main=False)
+                              contracts, ticket, budget_min, sync_main=False,
+                              run_checks=False)
         title, text = _prepare_pr(project, conn, run_id, task_id, task, branch,
                                   body, beat_s, wt, started, budget_min,
                                   issue_url,
                                   lead=tests_only_line(conn, carried.run_id))
         with _gate_lock(project, conn, run_id, provider, task_id, branch, sha,
                         beat_s):
-            cleaned, notes = _clean_pr_head(project, conn, run_id, beat_s, wt,
-                                            branch)
-            if cleaned != sha:
-                ok, sha = _merge_gate(project, conn, run_id, provider, task_id,
-                                      issue_id, branch, wt, beat_s, cleaned,
-                                      verify_cmd, contracts, ticket, budget_min,
-                                      sync_main=False)
+            sha, notes = _gate_pr_under_lock(
+                project, conn, run_id, provider, task_id, issue_id, branch, wt,
+                beat_s, sha, verify_cmd, contracts, ticket, budget_min)
             url = _push_and_open(project, conn, run_id, branch, title, text,
                                  beat_s, _opens_draft(project, wt),
                                  notes=notes)
@@ -328,9 +324,6 @@ def _gate(project, conn, run_id, provider, task_id, issue_id, branch, wt,
                               branch, wt, beat_s, verify_cmd, contracts,
                               synced, sha)
     if shared:
-        if run_checks:
-            _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
-                         beat_s, synced, sha)
         review_refresh(project, conn, run_id, provider, task_id, branch, wt,
                        reviewed, sha, beat_s, ticket, verify_cmd, out, shared)
         cleaned = _clean_local_head(project, conn, run_id, beat_s, wt, branch)
@@ -398,21 +391,40 @@ def _fail_gate_verify(conn, run_id, provider, task_id, branch, wt, synced,
 
 def _clean_local_head(project, conn, run_id, beat_s, wt, branch):
     with heartbeat_while(conn, run_id, beat_s):
-        strip_attribution(project, wt, branch)
-    return sh(["git", "rev-parse", branch], wt)
+        while True:
+            before = sh(["git", "rev-parse", branch], wt)
+            strip_attribution(project, wt, branch)
+            after = sh(["git", "rev-parse", branch], wt)
+            if after == before:
+                return after
 
 
 def _clean_pr_head(project, conn, run_id, beat_s, wt, branch):
     notes = private_texts(conn, run_id)
     with heartbeat_while(conn, run_id, beat_s):
-        untrack_capture_files(project, branch)
-        for _ in range(4):
+        while True:
             before = sh(["git", "rev-parse", branch], wt)
             strip_attribution(project, project.path, branch)
+            untrack_capture_files(project, branch)
             withhold_history(project.path, branch, notes)
-            if sh(["git", "rev-parse", branch], wt) == before:
-                break
-    return sh(["git", "rev-parse", branch], wt), notes
+            after = sh(["git", "rev-parse", branch], wt)
+            if after == before:
+                return after, notes
+
+
+def _gate_pr_under_lock(project, conn, run_id, provider, task_id, issue_id,
+                        branch, wt, beat_s, sha, verify_cmd, contracts,
+                        ticket, budget_min):
+    cleaned, notes = _clean_pr_head(project, conn, run_id, beat_s, wt, branch)
+    if cleaned != sha:
+        _, sha = _merge_gate(project, conn, run_id, provider, task_id,
+                             issue_id, branch, wt, beat_s, cleaned,
+                             verify_cmd, contracts, ticket, budget_min,
+                             sync_main=False)
+    else:
+        _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
+                     beat_s, False, sha)
+    return sha, notes
 
 
 def _gate_checks(project, conn, run_id, provider, task_id, branch, wt,

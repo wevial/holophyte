@@ -35,8 +35,8 @@ from holophyte.loop.implement import _check_run_cap, _implement, _timed
 from holophyte.loop.implementer_profile import profiled_run
 from holophyte.loop.merge_gate import (
     DriftRequeued,
-    _clean_pr_head,
     _gate_lock,
+    _gate_pr_under_lock,
     _merge_gate,
     _park_for_approval,
     _resume_at_merge_gate,
@@ -224,25 +224,20 @@ def _merge_stage(run, beat_s, sha, rnd, ticket, verify_cmd, contracts, body,
     task_id, issue_id, started = run.task_id, run.issue_id, run.started
     task, branch, wt, budget_min = run.task, run.branch, run.wt, run.budget_min
     merge = merge_config(project)
-    # Under `mode = "pr"` the merge lock covers the push-and-open alone.
+    # Under `mode = "pr"` the merge lock covers cleanup, checks and push-and-open.
     if merge.mode == "pr":
-        sha, _ = _clean_pr_head(project, conn, run_id, beat_s, wt, branch)
         ok, sha = _merge_gate(project, conn, run_id, provider, task_id,
                               issue_id, branch, wt, beat_s, sha, verify_cmd,
                               contracts, ticket, budget_min,
-                              sync_main=False)
+                              sync_main=False, run_checks=False)
         title, text = _prepare_pr(project, conn, run_id, task_id, task, branch,
                                   body, beat_s, wt, started, budget_min,
                                   issue_url)
         with _gate_lock(project, conn, run_id, provider, task_id, branch, sha,
                         beat_s):
-            cleaned, notes = _clean_pr_head(project, conn, run_id, beat_s, wt,
-                                            branch)
-            if cleaned != sha:
-                ok, sha = _merge_gate(project, conn, run_id, provider, task_id,
-                                      issue_id, branch, wt, beat_s, cleaned,
-                                      verify_cmd, contracts, ticket,
-                                      budget_min, sync_main=False)
+            sha, notes = _gate_pr_under_lock(
+                project, conn, run_id, provider, task_id, issue_id, branch, wt,
+                beat_s, sha, verify_cmd, contracts, ticket, budget_min)
             url = _push_and_open(project, conn, run_id, branch, title, text,
                                  beat_s, _opens_draft(project, wt),
                                  notes=notes)
