@@ -94,7 +94,7 @@ def _resume_at_merge_gate(run, carried, verify_cmd,
         raise RunFailure(f"cannot reuse the approved candidate's worktree:"
                          f" {why}")
     sha = sh(["git", "rev-parse", "HEAD"], cwd=wt)
-    if sha == sh(["git", "rev-parse", "main"], project.path):
+    if sha == sh(["git", "rev-parse", "refs/heads/main"], project.path):
         ledger(conn, run_id, task_id, "failure",
                f"FAILED to merge the approved candidate"
                f" for: {task}\n{branch} holds nothing"
@@ -200,11 +200,14 @@ def _merge_ref(wt, ref):
 
 
 def _sync_main_into_branch(project, conn, run_id, provider, task_id, branch,
-                           wt, sha, beat_s, ticket, budget_min, ref="main"):
-    status, detail = _merge_ref(wt, ref)
+                           wt, sha, beat_s, ticket, budget_min,
+                           ref="refs/heads/main"):
+    target = "refs/heads/main" if ref == "main" else ref
+    label = target.removeprefix("refs/heads/")
+    status, detail = _merge_ref(wt, target)
     if status == "ancestor":
         return sha
-    print(f"[holo2] {ref} moved past {branch}; merging {ref} into the"
+    print(f"[holo2] {label} moved past {branch}; merging {label} into the"
           " branch before the gate's verify")
     if status == "conflicted":
         failure_kind = "unclassified"
@@ -229,16 +232,16 @@ def _sync_main_into_branch(project, conn, run_id, provider, task_id, branch,
         _park_at_gate(conn, run_id, provider, task_id, branch, sha,
                       f"{GATE_CONFLICT_QUESTION}{paths}; resolve it"
                       f" on {branch} and --requeue, or merge by hand",
-                      f"MERGE GATE: {ref} conflicts with {branch} on"
-                      f" {paths}; the merge of {ref} into the branch was"
+                      f"MERGE GATE: {label} conflicts with {branch} on"
+                      f" {paths}; the merge of {label} into the branch was"
                       " aborted.")
         raise RunFailure(why, failure_kind)
     merged = detail
     if conn is not None and run_id is not None:
         store.record_event(conn, run_id, "merge_gate",
-                           f"merged {ref} into {branch}: {sha[:12]} ->"
+                           f"merged {label} into {branch}: {sha[:12]} ->"
                            f" {merged[:12]}")
-    print(f"[holo2] {ref} merged into {branch}: {sha[:12]} -> {merged[:12]}")
+    print(f"[holo2] {label} merged into {branch}: {sha[:12]} -> {merged[:12]}")
     return merged
 
 
@@ -258,7 +261,7 @@ def _merged_tree(wt, synced):
     if not synced:
         return ""
     return (" on the candidate merged with main at"
-            f" {sh(['git', 'rev-parse', 'main'], wt)[:12]}")
+            f" {sh(['git', 'rev-parse', 'refs/heads/main'], wt)[:12]}")
 
 
 def merge_conflict_goal(branch, pull, conflicts):

@@ -2331,9 +2331,9 @@ after `implement` run there. An advisory check's output goes only into its
 attempt: no prompt, ledger entry or finding carries it, and the run goes on
 whatever it returns. Its output and errors are scrubbed of every
 credential either config file or the pin held, cut fragments of one
-included. A check whose read or run fails records
-`stage_record_failed` and never stops the run; a refused entry is named
-without its rejected values.
+included. In an ordinary stage run (during review rounds or after `trim`), a
+check whose read or run fails records `stage_record_failed` and never stops the
+run; a refused entry is named without its rejected values.
 
 With `mode = "required"`, a failed check contributes a blocking finding to
 the next review round, even if the reviewer approves. The fix turn receives
@@ -2349,13 +2349,16 @@ resumed pull-request run lands), after its verify passes, unless that check
 already passed at that head in this run. A required check with `paths` set that
 matches no file changed from the review base to that head does not run at the
 gate and records no `skipped` attempt there, unlike an ordinary stage run. A
-failure at the gate preserves the branch, parks the ticket and stops the run
-with failure kind `verify`, the way a red verify at the gate does. Post-open
-babysitter fix commits pushed in a run whose gate already checked the pull
-request do not rerun these gate checks before merging; GitHub's required checks
-gate those. A retire commit that fails a required check is reverted, like one
-with red verify (and unmatched `paths` checks likewise do not run or record a
-`skipped` attempt there).
+failure at the gate, or a read or execution failure that keeps required checks
+from completing there (which also records `stage_record_failed`), preserves the
+branch, parks the ticket and stops the run with failure kind `verify`, the way
+a red verify at the gate does. Post-open babysitter fix commits pushed in a run
+whose gate already checked the pull request do not rerun these gate checks
+before merging; GitHub's required checks gate those. A retire commit that fails
+a required check, or whose required checks cannot complete because of a read or
+execution failure (which also records `stage_record_failed`), is reverted, like
+one with red verify (and unmatched `paths` checks likewise do not run or record
+a `skipped` attempt there).
 
 | Key | Default | Meaning |
 | --- | --- | --- |

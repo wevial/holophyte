@@ -646,6 +646,42 @@ class RetireCheckTests(RetireFixture):
         self.assertNotEqual(landed, self.base)
         self.assertEqual((self.target / "app.txt").read_text(), "ok\n")
 
+    def test_local_gate_sync_resolves_refs_heads_main_over_a_main_tag(self):
+        self.git("tag", "main", self.base)
+        advanced = []
+
+        class AdvanceMainOnApprove:
+            role = "review"
+
+            @staticmethod
+            def play(cwd, turn):
+                (self.target / "other.txt").write_text("BROKEN\n")
+                self.git("add", "other.txt")
+                self.git("commit", "-qm", "advance main during review")
+                advanced.append(
+                    self.git("rev-parse", "refs/heads/main").strip())
+                return APPROVE.play(cwd, turn)
+
+        self.configure(
+            UNTRIMMED
+            + check_table(
+                "lint", "implement",
+                ["! (test -f app.txt && grep -q BROKEN other.txt)"],
+                "required"))
+        self.loop(
+            Commit("work", path="app.txt", body="ok\n"),
+            AdvanceMainOnApprove())
+
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertEqual(self.git("rev-parse", "refs/heads/main").strip(),
+                         advanced[0])
+        self.assertFalse((self.target / "app.txt").exists())
+        merged = self.git("rev-parse", f"refs/heads/{BRANCH}").strip()
+        attempts = self.check_attempts("lint")
+        self.assertEqual(attempts[-1][:3], (merged, "fail", "on_fail"))
+        self.assertTrue(attempts[-1][3]["gate"])
+
     def run_native(self, provider, *script):
         from fake_agent import FakeAgent, no_agent_processes
 
@@ -1341,6 +1377,46 @@ class PrGateCheckTests(MergeModeFixture):
             for sha, outcome, edge, detail in self.read(
                 "SELECT inputSha, outcome, edge, detail FROM stageAttempts"
                 " WHERE runId = 2 AND stageId = 'gate_check' ORDER BY id")]
+        self.assertEqual(len(run2_attempts), 1)
+        self.assertEqual(run2_attempts[0][:3], (approved, "pass", "next"))
+        self.assertTrue(run2_attempts[0][3]["gate"])
+
+    def test_approving_a_parked_pr_holds_the_merge_lock_during_required_checks(self):
+        import holophyte.cli.operator
+
+        lock = gates.merge_lock_path(self.project)
+        marker = self.db.parent / "approval-run.flag"
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "human"\npr_quiet_sec = 0\n'
+            + check_table(
+                "locked_gate", "implement",
+                [f"test ! -e {shlex.quote(str(marker))}"
+                 f" || test -e {shlex.quote(str(lock))}"],
+                "required"))
+        self.fake_route(states=[self.pr_state()])
+        self.loop(Commit("work", path="app.txt"), APPROVE, Idle(""),
+                  provider=self.provider())
+        approved = self.git("rev-parse", f"refs/heads/{BRANCH}").strip()
+        marker.write_text("require lock\n")
+        for path in self.api_dir.iterdir():
+            path.unlink()
+        self.serve(self.pr_state(head=approved, review="APPROVED"))
+        holophyte.cli.operator.approve(self.project, "KO-131", "looks fine",
+                                       out=io.StringIO())
+
+        self.loop(provider=self.provider())
+
+        self.assertEqual(
+            self.read("SELECT outcome, mergeSha FROM runs WHERE id = 2"),
+            [("merged", self.MERGE_SHA)])
+        self.assertEqual([v["sha"] for kind, v in self.api_calls()
+                          if kind == "merge"], [approved])
+        run2_attempts = [
+            (sha, outcome, edge, json.loads(detail))
+            for sha, outcome, edge, detail in self.read(
+                "SELECT inputSha, outcome, edge, detail FROM stageAttempts"
+                " WHERE runId = 2 AND stageId = 'locked_gate' ORDER BY id")]
         self.assertEqual(len(run2_attempts), 1)
         self.assertEqual(run2_attempts[0][:3], (approved, "pass", "next"))
         self.assertTrue(run2_attempts[0][3]["gate"])
