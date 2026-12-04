@@ -354,6 +354,51 @@ class PinnedPipelineTests(LoopFixture):
         self.assertEqual(self.pins(), [(1, 1), (2, 1)])
         self.assertEqual(self.git("rev-parse", "main").strip(), head)
 
+    def test_a_requeued_run_after_a_legacy_failed_check_pin_merges_with_empty_pin(
+            self):
+        self.configure(UNTRIMMED)
+        self.provider = StubProvider(a_task(1))
+        head = self.schema_head()
+        self.worker(Boom(), build=self.base)
+        with sqlite3.connect(self.db) as conn:
+            store.record_event(
+                conn, 1, record.FAILED,
+                "pipeline_checks not recorded: transient failure",
+                level="detail",
+                payload=json.dumps({"write": "pipeline_checks",
+                                    "error": "OSError('transient failure')"}))
+            store.requeue(conn, 1, "try again")
+        self.provider = StubProvider(a_task(1))
+
+        with patch.object(holophyte.loop.gate_build, "EXEC", lambda *a: None):
+            self.worker(Commit("the scripted work"), APPROVE, build=self.base)
+        with patch.dict(record.PINNED_CHECKS, clear=True):
+            rc = self.worker(build=head, env={"HOLOPHYTE_GATE_RUN": "2"})
+
+        self.assertEqual(rc, holophyte.loop.pool.WORKER_MERGED)
+        self.assertEqual(
+            self.read("SELECT id, outcome, failureKind FROM runs ORDER BY id"),
+            [(1, "failed", "unclassified"), (2, "merged", None)])
+        self.assertEqual(self.pins(), [(1, 1), (2, 1)])
+
+    def test_a_legacy_failed_check_pin_fails_closed_on_gate_reexec(self):
+        head = self.reexecuted(UNTRIMMED)
+        with sqlite3.connect(self.db) as conn:
+            store.record_event(
+                conn, 1, record.FAILED,
+                "pipeline_checks not recorded: config unreadable",
+                level="detail",
+                payload=json.dumps({"write": "pipeline_checks",
+                                    "error": "OSError('config unreadable')"}))
+
+        with patch.dict(record.PINNED_CHECKS, clear=True):
+            rc = self.worker(build=head, env={"HOLOPHYTE_GATE_RUN": "1"})
+
+        self.assertEqual(rc, holophyte.loop.pool.WORKER_FAILED)
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertEqual(self.git("rev-parse", "main").strip(), head)
+
 
 class FailedPinTests(LoopFixture):
     def walked(self):

@@ -4,6 +4,7 @@ Run: python3 -m unittest discover -s tests -p 'test_merge_gate_checks.py' -v
 """
 from __future__ import annotations
 
+import io
 import json
 import shlex
 import sqlite3
@@ -18,6 +19,7 @@ sys.path.insert(0, str(HERE))
 from babysit_fixture import ConflictingMainHelpers  # noqa: E402
 from fake_agent import APPROVE, Commit, Idle  # noqa: E402
 from loop_fixture import (  # noqa: E402
+    BRANCH,
     UNTRIMMED,
     LoopFixture,
     MergeModeFixture,
@@ -33,12 +35,14 @@ from test_merge_queue import (  # noqa: E402
 from test_pipeline_checks import check_table  # noqa: E402
 from test_retire_checks import LockDuringApprove  # noqa: E402
 
+import holophyte.cli.operator  # noqa: E402
 import holophyte.pr.github  # noqa: E402
 import holophyte.pr.merge_queue  # noqa: E402
+import store  # noqa: E402
 import store.pipelines  # noqa: E402
 from holophyte.config import pipeline_settings  # noqa: E402
 from holophyte.loop import gates  # noqa: E402
-from holophyte.stages import record  # noqa: E402
+from holophyte.stages import checks, record  # noqa: E402
 
 
 class PinReadFailureGateTests(LoopFixture):
@@ -108,6 +112,64 @@ class PinReadFailureGateTests(LoopFixture):
         self.assertIn("did not complete", failure_text)
         self.assertIn("not pinned", failure_text)
 
+    def test_run_required_resolves_stages_from_validated_pin_without_live_fallback(
+            self):
+        self.configure(
+            UNTRIMMED + check_table("post_trim", "trim",
+                                    ["! grep -q BROKEN sentinel.txt"],
+                                    "required"))
+        real_run_required = checks.run_required
+        real_run_pipelines = store.pipelines.run_pipelines
+        in_required = [False]
+        required_reads = [0]
+
+        class AdvanceMainAndRemoveLiveCheck(Idle):
+            role = "review"
+
+            def play(inner, cwd, turn):
+                (self.target / "sentinel.txt").write_text("BROKEN\n")
+                self.git("add", "sentinel.txt")
+                self.git("commit", "-q", "-m", "main adds BROKEN")
+                self.configure(UNTRIMMED)
+                return APPROVE.play(cwd, turn)
+
+        def tracked_run_required(*args, **kwargs):
+            in_required[0] = True
+            required_reads[0] = 0
+            try:
+                return real_run_required(*args, **kwargs)
+            finally:
+                in_required[0] = False
+
+        def drop_after_validation(conn, run_ids):
+            if in_required[0]:
+                required_reads[0] += 1
+                if required_reads[0] > 1:
+                    return {}
+            return real_run_pipelines(conn, run_ids)
+
+        with patch.object(checks, "run_required",
+                          side_effect=tracked_run_required), \
+                patch.object(store.pipelines, "run_pipelines",
+                             side_effect=drop_after_validation):
+            self.loop(
+                Commit("work", path="app.txt"),
+                AdvanceMainAndRemoveLiveCheck(""))
+
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertFalse((self.target / "app.txt").exists())
+        self.assertEqual(required_reads[0], 1)
+        merged_head = self.git("rev-parse", BRANCH).strip()
+        attempts = self.check_attempts("post_trim")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0][1:3], ("pass", "next"))
+        self.assertEqual(attempts[1][:3], (merged_head, "fail", "on_fail"))
+        self.assertTrue(attempts[1][3]["gate"])
+        [(failure_text,)] = self.read(
+            "SELECT text FROM ledger WHERE kind = 'failure'")
+        self.assertIn("post_trim", failure_text)
+
 
 class RefreshedQueueRetryTests(ConflictingMainHelpers, MergeModeFixture):
     def move_remote_main(self, path, body):
@@ -174,6 +236,44 @@ class RefreshedQueueRetryTests(ConflictingMainHelpers, MergeModeFixture):
         self.assertTrue(attempts[-1][3]["gate"])
         self.assertFalse(any(sha == fixed for sha, *_ in attempts))
         self.assertEqual(gates.read_merge_lock(lock)[0], 7)
+
+    def test_approving_a_parked_pr_with_a_legacy_failed_pin_fails_closed(self):
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "human"\npr_quiet_sec = 0\n')
+        self.fake_route(states=[self.pr_state()])
+        self.loop(Commit("work", path="app.txt"), APPROVE, Idle(""),
+                  provider=self.provider())
+        approved = self.git("rev-parse", f"refs/heads/{BRANCH}").strip()
+        with sqlite3.connect(self.db) as conn:
+            store.record_event(
+                conn, 1, record.FAILED,
+                "pipeline_checks not recorded: config unreadable",
+                level="detail",
+                payload=json.dumps({"write": "pipeline_checks",
+                                    "error": "OSError('config unreadable')"}))
+        for path in self.api_dir.iterdir():
+            path.unlink()
+        self.serve(self.pr_state(head=approved, review="APPROVED"))
+        holophyte.cli.operator.approve(self.project, "KO-131", "looks fine",
+                                       out=io.StringIO())
+
+        with patch.dict(record.PINNED_CHECKS, clear=True):
+            self.loop(provider=self.provider())
+
+        self.assertEqual(
+            self.read("SELECT outcome, failureKind, mergeSha FROM runs"
+                      " WHERE id = 2"),
+            [("failed", "verify", None)])
+        self.assertEqual([v for kind, v in self.api_calls() if kind == "merge"],
+                         [])
+        [(failure_text,)] = self.read(
+            "SELECT text FROM ledger WHERE runId = 2 AND kind = 'failure'")
+        self.assertIn("did not complete", failure_text)
+        self.assertIn("not pinned", failure_text)
+        with sqlite3.connect(self.db) as conn:
+            pinned = store.pipelines.run_pipelines(conn, [2])[2]
+        self.assertTrue(pinned.get("checks_unpinned"))
 
 
 if __name__ == "__main__":

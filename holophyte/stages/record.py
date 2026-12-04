@@ -65,14 +65,29 @@ def pin(run):
         guarded(conn, run_id, "pin_pipeline", lambda: _resolved(run))
     elif resumed is True:
         inherited = guarded(conn, run_id, "inherit_pipeline",
-                            lambda: pipelines.inherit_pipeline(
-                                conn, run_id, predecessor(conn, run_id)))
+                            lambda: _inherit_pipeline(conn, run_id))
         if inherited not in (None, REFUSED):
             guarded(conn, run_id, "inherit_pipeline",
                     lambda: _carried(conn, run_id))
 
 
+def _inherit_pipeline(conn, run_id):
+    prev = predecessor(conn, run_id)
+    pinned = pipelines.run_pipelines(conn, [prev]).get(prev)
+    if (pinned is not None and not pinned.get("checks_unpinned")
+            and checks_unpinned(conn, prev, pinned)):
+        document = {key: value for key, value in pinned.items()
+                    if key not in ("id", "revision")}
+        document["checks_unpinned"] = True
+        return pipelines.pin_pipeline(
+            conn, run_id, document.get("name", standard.NAME), document)
+    return pipelines.inherit_pipeline(conn, run_id, prev)
+
+
 def _carried(conn, run_id):
+    pinned = pipelines.run_pipelines(conn, [run_id]).get(run_id)
+    if pinned is None or pinned.get("checks_unpinned"):
+        return
     held = PINNED_CHECKS.get(_store_run(conn, predecessor(conn, run_id)))
     if held is not None:
         PINNED_CHECKS[_store_run(conn, run_id)] = held
@@ -106,6 +121,61 @@ def _store_run(conn, run_id):
 
 def pinned_raw_checks(conn, run_id):
     return PINNED_CHECKS.get(_store_run(conn, run_id))
+
+
+def checks_unpinned(conn, run_id, pinned):
+    if pinned is None or pinned.get("checks_unpinned"):
+        return True
+    if any("after" in stage for stage in pinned.get("stages", [])):
+        return False
+    return _legacy_checks_unpinned(conn, run_id, pinned.get("id"))
+
+
+def _legacy_checks_unpinned(conn, run_id, pipeline_id):
+    if conn is None or run_id is None or pipeline_id is None:
+        return False
+    row = conn.execute(
+        "SELECT ticketId, pipelineId, attempt FROM runs WHERE id = ?",
+        (run_id,)).fetchone()
+    if row is None or row[1] != pipeline_id:
+        return False
+    ticket_id, _, attempt = row
+    current = run_id
+    while current is not None:
+        if _pin_checks_failed(conn, current):
+            return True
+        current, attempt = _inherited_predecessor(
+            conn, ticket_id, pipeline_id, attempt, current)
+    return False
+
+
+def _pin_checks_failed(conn, run_id):
+    return conn.execute(
+        "SELECT 1 FROM runEvents WHERE runId = ? AND kind = ?"
+        " AND json_extract(payload, '$.write') = 'pipeline_checks' LIMIT 1",
+        (run_id, FAILED)).fetchone() is not None
+
+
+def _inherited_predecessor(conn, ticket_id, pipeline_id, attempt, current):
+    prev = conn.execute(
+        "SELECT id, attempt, outcome, resumePhase, pipelineId FROM runs"
+        " WHERE ticketId = ? AND attempt < ? ORDER BY attempt DESC LIMIT 1",
+        (ticket_id, attempt)).fetchone()
+    if prev is None or prev[4] != pipeline_id:
+        return None, None
+    prev_id, prev_attempt, outcome, resume_phase, _ = prev
+    if outcome == "paused" and resume_phase in store.RESUMABLE_WORK_PHASES:
+        return prev_id, prev_attempt
+    if resume_phase in ("merge_gate", "merging") and not _started_fresh(
+            conn, current):
+        return prev_id, prev_attempt
+    return None, None
+
+
+def _started_fresh(conn, run_id):
+    return conn.execute(
+        "SELECT 1 FROM stageAttempts WHERE runId = ? AND stageId = 'implement'"
+        " LIMIT 1", (run_id,)).fetchone() is not None
 
 
 def notes_block(project, conn, run_id, target):

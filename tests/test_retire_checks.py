@@ -219,10 +219,10 @@ class RetireCheckTests(RetireFixture):
                 fail_config = True
                 return super().play(cwd, turn)
 
-        def broken_at_gate(project, conn, run_id, after):
+        def broken_at_gate(project, conn, run_id, after, **kwargs):
             if fail_config:
                 raise RuntimeError("config unreadable")
-            return real_configured(project, conn, run_id, after)
+            return real_configured(project, conn, run_id, after, **kwargs)
 
         self.configure(UNTRIMMED + check_table(
             "post_trim", "trim", ["true"], "required"))
