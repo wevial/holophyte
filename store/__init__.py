@@ -535,28 +535,23 @@ def findings_fingerprint(findings):
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _criteria_finding(finding):
-    return (finding.get("evidence_only") is not True
-            and finding.get("target") is None
-            and finding.get("fingerprint", finding)["path"] == CRITERIA_PATH)
-
-
-def _description_finding(finding):
-    return (finding.get("evidence_only") is not True
-            and finding.get("target") == "description")
+def _non_code_finding(finding):
+    target = finding.get("target")
+    return finding.get("evidence_only") is not True and (
+        target == "description"
+        or (target is None
+            and finding.get("fingerprint", finding)["path"] == CRITERIA_PATH))
 
 
 def _code_finding(finding):
     return (finding.get("evidence_only") is not True
-            and not _criteria_finding(finding)
-            and not _description_finding(finding))
+            and not _non_code_finding(finding))
 
 
 def findings_overlap(earlier, later):
     _finding_keys(earlier)
     _finding_keys(later)
-    non_code = any(_criteria_finding(f) or _description_finding(f)
-                   for f in (*earlier, *later))
+    non_code = any(_non_code_finding(f) for f in (*earlier, *later))
     earlier = [f for f in earlier if _code_finding(f)]
     later = [f for f in later if _code_finding(f)]
     earlier_keys = _finding_keys(earlier)

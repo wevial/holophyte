@@ -25,13 +25,36 @@ RULED = Reply("THREAD 1: FIX -- load() still breaks the criterion\n"
               "THREAD 2: DROP -- warming the cache is out of scope")
 
 
+def json_asked(kept_message):
+    return Reply(json.dumps({
+        "verdict": "REQUEST_CHANGES",
+        "criteria": [
+            {"id": "C1", "status": "met", "reason": "covered",
+             "witness": "tests/test_thing.py::test_it_works"},
+        ],
+        "findings": [
+            {"path": "src/app.py", "line": 3, "severity": "p1",
+             "category": "correctness", "target": "code",
+             "message": kept_message},
+            {"path": "src/db.py", "line": 7, "severity": "p1",
+             "category": "performance", "target": "code",
+             "message": "the cache is never warmed"},
+        ],
+        "follow_ups": [],
+        "scope": [{"path": "poetry.lock", "status": "needed",
+                   "reason": "the scripted change"}],
+        "refuted": [],
+    }))
+
+
 class DroppedFindingTests(ConsolidationFixture):
-    def run_repeated_review(self):
+    def run_repeated_review(self, review=None):
         self.configure(ON)
+        review = review or asked(KEPT, DROPPED)
         fake, _ = self.loop(
-            Change("poetry.lock"), asked(KEPT, DROPPED), attack(),
+            Change("poetry.lock"), review, attack(),
             Consolidate(), Change("poetry.lock", "relocked\n"),
-            asked(KEPT, DROPPED), attack(FRESH), RULED, Consolidate(),
+            review, attack(FRESH), RULED, Consolidate(),
             Change("src/app.py"), PASS)
         return fake
 
@@ -58,31 +81,7 @@ class DroppedFindingTests(ConsolidationFixture):
         self.assertNotIn("the cache is never warmed", goal)
 
     def test_a_json_dropped_finding_is_kept_from_the_consolidated_fix_turn(self):
-        self.configure(ON)
-        reply = Reply(json.dumps({
-            "verdict": "REQUEST_CHANGES",
-            "criteria": [
-                {"id": "C1", "status": "met", "reason": "covered",
-                 "witness": "tests/test_thing.py::test_it_works"},
-            ],
-            "findings": [
-                {"path": "src/app.py", "line": 3, "severity": "p1",
-                 "category": "correctness", "target": "code",
-                 "message": "load() returns None"},
-                {"path": "src/db.py", "line": 7, "severity": "p1",
-                 "category": "performance", "target": "code",
-                 "message": "the cache is never warmed"},
-            ],
-            "follow_ups": [],
-            "scope": [{"path": "poetry.lock", "status": "needed",
-                       "reason": "the scripted change"}],
-            "refuted": [],
-        }))
-        fake, _ = self.loop(
-            Change("poetry.lock"), reply, attack(),
-            Consolidate(), Change("poetry.lock", "relocked\n"),
-            reply, attack(FRESH), RULED, Consolidate(),
-            Change("src/app.py"), PASS)
+        fake = self.run_repeated_review(json_asked("load() returns None"))
         goal = [turn for turn in fake.turns if turn.role == IMPLEMENT][2].goal
         for sent in ("load() returns None",
                      "load() still breaks the criterion",
@@ -91,32 +90,8 @@ class DroppedFindingTests(ConsolidationFixture):
         self.assertNotIn("the cache is never warmed", goal)
 
     def test_a_retained_json_message_starting_with_its_path_stays_intact(self):
-        self.configure(ON)
         kept_message = "src/app.py.bak overwrites the application on startup"
-        reply = Reply(json.dumps({
-            "verdict": "REQUEST_CHANGES",
-            "criteria": [
-                {"id": "C1", "status": "met", "reason": "covered",
-                 "witness": "tests/test_thing.py::test_it_works"},
-            ],
-            "findings": [
-                {"path": "src/app.py", "line": 3, "severity": "p1",
-                 "category": "correctness", "target": "code",
-                 "message": kept_message},
-                {"path": "src/db.py", "line": 7, "severity": "p1",
-                 "category": "performance", "target": "code",
-                 "message": "the cache is never warmed"},
-            ],
-            "follow_ups": [],
-            "scope": [{"path": "poetry.lock", "status": "needed",
-                       "reason": "the scripted change"}],
-            "refuted": [],
-        }))
-        fake, _ = self.loop(
-            Change("poetry.lock"), reply, attack(),
-            Consolidate(), Change("poetry.lock", "relocked\n"),
-            reply, attack(FRESH), RULED, Consolidate(),
-            Change("src/app.py"), PASS)
+        fake = self.run_repeated_review(json_asked(kept_message))
         goals = [turn.goal for turn in fake.turns if turn.role == IMPLEMENT]
         self.assertIn(kept_message, goals[1])
         self.assertIn(kept_message, goals[2])

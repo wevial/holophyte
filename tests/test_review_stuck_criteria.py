@@ -47,9 +47,9 @@ def restated_with(reason):
     return criteria_findings(reply, CRITERIA)
 
 
-def code(path, line, severity="p1"):
+def code(path, line, severity="p1", **extra):
     return {"path": path, "line": line, "severity": severity,
-            "message": f"something at {path}:{line}"}
+            "message": f"something at {path}:{line}", **extra}
 
 
 SCHEMA_ROUND = [code("store/schema.py", 19)] + restated(1, 3)
@@ -108,15 +108,10 @@ class CodeFindingOverlapTests(StuckCriteriaTestCase):
         self.assertEqual(self.sweep(run_id).trips, [])
 
     def test_a_json_code_finding_on_a_criteria_file_is_not_a_restatement(self):
-        earlier = [{"path": "criteria", "line": 12, "severity": "p1",
-                    "category": "correctness", "target": "code",
-                    "message": "writes tabs instead of spaces in header"}]
-        later = [{"path": "criteria", "line": 12, "severity": "p1",
-                  "category": "correctness", "target": "code",
-                  "message": "writes tabs instead of spaces in body"}]
-        third = [{"path": "criteria", "line": 12, "severity": "p1",
-                  "category": "correctness", "target": "code",
-                  "message": "writes tabs instead of spaces in footer"}]
+        earlier, later, third = [
+            [code("criteria", 12, target="code",
+                  message=f"writes tabs instead of spaces in {part}")]
+            for part in ("header", "body", "footer")]
         self.assertEqual(store.findings_overlap(earlier, later), 0.0)
         self.assertEqual(store.findings_overlap(earlier, earlier), 1.0)
         run_id = self.a_run(phase="addressing")
@@ -124,38 +119,32 @@ class CodeFindingOverlapTests(StuckCriteriaTestCase):
         self.assertEqual(self.sweep(run_id).trips, [])
 
     def test_distinct_json_description_complaints_do_not_trip_review_stuck(self):
+        def desc(severity, message):
+            return {"path": "PR description", "severity": severity,
+                    "target": "description", "message": message}
+
         first = [
-            {"path": "src/a.py", "line": 4, "severity": "p1",
-             "category": "correctness", "target": "code",
-             "message": "drops the empty-input default"},
-            {"path": "PR description", "severity": "p1", "category": "docs",
-             "target": "description", "message": "omits the contract route"},
-            {"path": "PR description", "severity": "p2", "category": "docs",
-             "target": "description", "message": "lists the old flag name"},
+            code("src/a.py", 4, target="code",
+                 message="drops the empty-input default"),
+            desc("p1", "omits the contract route"),
+            desc("p2", "lists the old flag name"),
         ]
         second = [
-            {"path": "src/b.py", "line": 9, "severity": "p1",
-             "category": "correctness", "target": "code",
-             "message": "reads past the buffer end"},
-            {"path": "PR description", "severity": "p1", "category": "docs",
-             "target": "description", "message": "claims a retry that is absent"},
-            {"path": "PR description", "severity": "p2", "category": "docs",
-             "target": "description", "message": "misstates the verify command"},
+            code("src/b.py", 9, target="code",
+                 message="reads past the buffer end"),
+            desc("p1", "claims a retry that is absent"),
+            desc("p2", "misstates the verify command"),
         ]
         self.assertEqual(store.findings_overlap(first, second), 0.0)
         self.assertIsNone(store.findings_overlap(first[1:], second[1:]))
-        code_named_desc = [{"path": "PR description", "line": 3, "severity": "p1",
-                            "category": "correctness", "target": "code",
-                            "message": "leaks a socket"}]
+        code_named_desc = [code("PR description", 3, target="code",
+                                message="leaks a socket")]
         self.assertEqual(store.findings_overlap(code_named_desc, code_named_desc),
                          1.0)
-        run_id = self.a_run(phase="reviewing")
-        self.rounds(run_id, first, second)
-        self.assertEqual(self.sweep(run_id).trips, [])
-
-        desc_only = self.a_run(phase="reviewing")
-        self.rounds(desc_only, first[1:], second[1:])
-        self.assertEqual(self.sweep(desc_only).trips, [])
+        for findings in ((first, second), (first[1:], second[1:])):
+            run_id = self.a_run(phase="reviewing")
+            self.rounds(run_id, *findings)
+            self.assertEqual(self.sweep(run_id).trips, [])
 
 
 class PersistentCriterionTests(StuckCriteriaTestCase):

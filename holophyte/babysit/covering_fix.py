@@ -183,10 +183,9 @@ def _change(finding):
         return (f"Keep {path} to what the ticket needs, or take its change"
                 " off this branch.")
     rest = LEAD_RE.sub("", message, count=1)
-    if not path or path.startswith(UNPARSED_PATH):
-        return f"Fix \u2014 {rest}"
-    rest = re.sub(rf"^[`*\"']*{re.escape(path)}(?::\d+)?[`*\"']*\s*[:,\u2014-]?\s*",
-                  "", rest, count=1)
+    if path and not path.startswith(UNPARSED_PATH):
+        rest = re.sub(rf"^[`*\"']*{re.escape(path)}(?::\d+)?[`*\"']*\s*[:,\u2014-]?\s*",
+                      "", rest, count=1)
     return _fixed(path, line, rest)
 
 

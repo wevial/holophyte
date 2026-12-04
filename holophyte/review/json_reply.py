@@ -206,7 +206,7 @@ def place(path, line):
 def finding_line(finding):
     severity, message = finding["severity"], message_line(finding["message"])
     if finding[TARGET_FIELD] == "description":
-        tagged = f'- path: "PR description" [{severity}]'
+        tagged = f'- path: "{DESCRIBED}" [{severity}]'
         rendered_line = f"{tagged} {message}"
         if parsed_place(rendered_line)[0].startswith(f"{UNPARSED_PATH}:"):
             return rendered_line

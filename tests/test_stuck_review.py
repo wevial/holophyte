@@ -29,6 +29,7 @@ from holophyte.loop import (
     stuck_review,
 )
 from holophyte.loop.gates import InfraFailure
+from holophyte.review.json_reply import read_reply
 from holophyte.serve.serve_findings import stop_kind
 from tests.test_store_board import body
 
@@ -54,6 +55,16 @@ FIX_DROP = ("THREAD 1: FIX -- alpha blocks the criterion\n"
 
 def review(*findings):
     return "\n".join(findings) + "\nVERDICT: REQUEST_CHANGES"
+
+
+def json_finding(path, line, message):
+    return {"path": path, "line": line, "severity": "p1",
+            "category": "correctness", "target": "code", "message": message}
+
+
+JSON_ALPHA = json_finding("orders/export.py", 1, "alpha drops the last order")
+JSON_BETA = json_finding("orders/legacy.py", 2, "beta breaks the legacy path")
+JSON_DELTA = json_finding("orders/export.py", 4, "delta misnames a column")
 
 
 def json_review(*findings):
@@ -443,22 +454,12 @@ class StuckReviewTests(unittest.TestCase):
         self.assertEqual(self.roles().count("adjudicate"), 1)
 
     def test_json_drop_ruling_omits_dropped_finding_when_another_stays(self):
-        alpha = {"path": "orders/export.py", "line": 1, "severity": "p1",
-                 "category": "correctness", "target": "code",
-                 "message": "alpha drops the last order"}
-        beta = {"path": "orders/legacy.py", "line": 2, "severity": "p1",
-                "category": "correctness", "target": "code",
-                "message": "beta breaks the legacy path"}
-        gamma = {"path": "app/(client)/contracts/[id]/page.tsx", "line": 12,
-                 "severity": "p1", "category": "correctness", "target": "code",
-                 "message": "gamma skips the contract guard"}
-        delta = {"path": "orders/export.py", "line": 4, "severity": "p1",
-                 "category": "correctness", "target": "code",
-                 "message": "delta misnames a column"}
+        gamma = json_finding("app/(client)/contracts/[id]/page.tsx", 12,
+                             "gamma skips the contract guard")
 
-        self.drive([json_review(alpha, beta),
-                    json_review(alpha, beta, gamma),
-                    json_review(delta)],
+        self.drive([json_review(JSON_ALPHA, JSON_BETA),
+                    json_review(JSON_ALPHA, JSON_BETA, gamma),
+                    json_review(JSON_DELTA)],
                    FIX_DROP, cap=3, criteria=[])
 
         handed = self.fixes[1]
@@ -473,18 +474,11 @@ class StuckReviewTests(unittest.TestCase):
         self.assertNotIn("beta breaks the legacy path", handed)
 
     def test_json_file_wide_retained_finding_keeps_location_and_severity(self):
-        alpha = {"path": "orders/export.py", "line": None, "severity": "p1",
-                 "category": "correctness", "target": "code",
-                 "message": "orders/export.py.bak overwrites the live export"}
-        beta = {"path": "orders/legacy.py", "line": 2, "severity": "p1",
-                "category": "correctness", "target": "code",
-                "message": "beta breaks the legacy path"}
-        delta = {"path": "orders/export.py", "line": 4, "severity": "p1",
-                 "category": "correctness", "target": "code",
-                 "message": "delta misnames a column"}
+        alpha = json_finding("orders/export.py", None,
+                             "orders/export.py.bak overwrites the live export")
 
-        self.drive([json_review(alpha, beta), json_review(alpha, beta),
-                    json_review(delta)],
+        self.drive([json_review(alpha, JSON_BETA), json_review(alpha, JSON_BETA),
+                    json_review(JSON_DELTA)],
                    FIX_DROP, cap=3, criteria=[])
 
         handed = self.fixes[1]
@@ -494,15 +488,10 @@ class StuckReviewTests(unittest.TestCase):
         self.assertNotIn("beta breaks the legacy path", handed)
 
     def test_json_repeated_finding_on_criteria_file_is_adjudicated(self):
-        criteria_file = {"path": "criteria", "line": 12, "severity": "p1",
-                         "category": "correctness", "target": "code",
-                         "message": "drops the trailing newline"}
-        delta = {"path": "orders/export.py", "line": 4, "severity": "p1",
-                 "category": "correctness", "target": "code",
-                 "message": "delta misnames a column"}
+        criteria_file = json_finding("criteria", 12, "drops the trailing newline")
 
         self.drive([json_review(criteria_file), json_review(criteria_file),
-                    json_review(delta)],
+                    json_review(JSON_DELTA)],
                    "THREAD 1: DROP -- trailing newline is out of scope",
                    cap=3, criteria=[])
 
@@ -512,18 +501,12 @@ class StuckReviewTests(unittest.TestCase):
 
     def test_json_sole_finding_repeating_a_legacy_parsed_round_is_adjudicated(
             self):
-        from holophyte.review.json_reply import read_reply
-
-        loader = {"path": "src/loader.py", "line": 4, "severity": "p1",
-                  "category": "correctness", "target": "code",
-                  "message": "drops the empty-input default."}
-        delta = {"path": "orders/export.py", "line": 4, "severity": "p1",
-                 "category": "correctness", "target": "code",
-                 "message": "delta misnames a column"}
+        loader = json_finding("src/loader.py", 4,
+                              "drops the empty-input default.")
         raw = json_review(loader)
         legacy_rendered, _ = read_reply(raw)
 
-        self.drive([str(legacy_rendered), raw, json_review(delta)],
+        self.drive([str(legacy_rendered), raw, json_review(JSON_DELTA)],
                    "THREAD 1: DROP -- loader default is out of scope",
                    cap=3, criteria=[])
 
@@ -533,25 +516,15 @@ class StuckReviewTests(unittest.TestCase):
 
     def test_json_round_pairs_repeated_legacy_finding_ahead_of_new_same_key_finding(
             self):
-        from holophyte.review.json_reply import read_reply
-
-        alpha = {"path": "orders/export.py", "line": 1, "severity": "p1",
-                 "category": "correctness", "target": "code",
-                 "message": "alpha drops the last order"}
-        repeated = {"path": "src/loader.py", "line": 4, "severity": "p1",
-                    "category": "correctness", "target": "code",
-                    "message": "drops the empty-input default."}
-        fresh = {"path": "src/loader.py", "line": 4, "severity": "p1",
-                 "category": "correctness", "target": "code",
-                 "message": "raises KeyError on missing header."}
-        delta = {"path": "orders/export.py", "line": 4, "severity": "p1",
-                 "category": "correctness", "target": "code",
-                 "message": "delta misnames a column"}
-        legacy_rendered, _ = read_reply(json_review(alpha, repeated))
+        repeated = json_finding("src/loader.py", 4,
+                                "drops the empty-input default.")
+        fresh = json_finding("src/loader.py", 4,
+                             "raises KeyError on missing header.")
+        legacy_rendered, _ = read_reply(json_review(JSON_ALPHA, repeated))
 
         self.drive([str(legacy_rendered),
-                    json_review(alpha, fresh, repeated),
-                    json_review(delta)],
+                    json_review(JSON_ALPHA, fresh, repeated),
+                    json_review(JSON_DELTA)],
                    FIX_DROP, cap=3, criteria=[])
 
         (brief,) = self.goals("adjudicate")
