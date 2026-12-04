@@ -210,6 +210,19 @@ class OverlapTests(unittest.TestCase):
         self.assertEqual(store.findings_overlap([first], [second]), 0.0)
         self.assertEqual(store.findings_overlap([first], [first]), 1.0)
 
+    def test_one_key_markdown_findings_preserve_body_link_syntax(self):
+        first = finding(
+            "src/docs.py", "p1", line=10,
+            message=("- src/docs.py:10 [p1] Emit "
+                     "[Settings](https://help.example.test/settings)."))
+        second = finding(
+            "src/docs.py", "p1", line=10,
+            message=("- src/docs.py:10 [p1] Emit "
+                     "Settings (https://help.example.test/settings)."))
+
+        self.assertEqual(store.findings_overlap([first], [second]), 0.0)
+        self.assertEqual(store.findings_overlap([first], [first]), 1.0)
+
     def test_repeated_round_overlaps_completely(self):
         """The same findings twice is total overlap — §6's stuck review."""
         self.assertEqual(store.findings_overlap(ROUND, list(reversed(ROUND))), 1.0)

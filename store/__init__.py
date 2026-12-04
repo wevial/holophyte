@@ -517,13 +517,18 @@ def _legacy_body(finding, text):
     return body or text
 
 
-def _message_digest(finding):
+def _message_digest(finding, *, normalize=False):
     text = " ".join(str(finding.get("message") or "").split())
-    if finding.get("target") is None:
-        text = _legacy_body(finding, text)
-    text = _MD_LINK_RE.sub(
-        lambda link: link[1] or f"{link[2]} ({link[3]})", text)
+    if normalize:
+        if finding.get("target") is None:
+            text = _legacy_body(finding, text)
+        text = _MD_LINK_RE.sub(
+            lambda link: link[1] or f"{link[2]} ({link[3]})", text)
     return text.lower()
+
+
+def _has_structured(earlier, later):
+    return any(f.get("target") is not None for f in (*earlier, *later))
 
 
 def findings_fingerprint(findings):
@@ -560,8 +565,11 @@ def findings_overlap(earlier, later):
         return None if non_code else 1.0
     # One coarse key can stand for two different complaints; compare messages.
     if len(union) == 1 and earlier and later:
-        earlier_messages = {_message_digest(f) for f in earlier}
-        later_messages = {_message_digest(f) for f in later}
+        structured = _has_structured(earlier, later)
+        earlier_messages = {_message_digest(f, normalize=structured)
+                            for f in earlier}
+        later_messages = {_message_digest(f, normalize=structured)
+                          for f in later}
         return 1.0 if earlier_messages == later_messages else 0.0
     return len(earlier_keys & later_keys) / len(union)
 

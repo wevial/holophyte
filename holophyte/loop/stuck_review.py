@@ -49,8 +49,13 @@ def _identity(finding):
     return (*_key(finding), said(finding.get("message") or ""))
 
 
-def _pair_identity(finding):
-    return (*_key(finding), store._message_digest(finding))
+def _same_complaint(earlier, later):
+    if _key(earlier) != _key(later):
+        return False
+    structured = (earlier.get("target") is not None
+                  or later.get("target") is not None)
+    return (store._message_digest(earlier, normalize=structured)
+            == store._message_digest(later, normalize=structured))
 
 
 def _factory_gate(finding):
@@ -68,11 +73,16 @@ def _newest_rounds(conn, run_id):
     runs = continued_runs(conn, run_id)
     marks = ", ".join("?" * len(runs))
     newest = {}
-    for number, findings in conn.execute(
-            "SELECT round, findings FROM reviewRounds WHERE endedAt IS NOT NULL"
-            f" AND runId IN ({marks}) ORDER BY round DESC, runId DESC", runs):
-        newest.setdefault(number, store.read.EndedRound(round=number,
-                                                        findings=findings))
+    for number, findings, council in conn.execute(
+            "SELECT r.round, r.findings, EXISTS ("
+            "SELECT 1 FROM councilSeats cs WHERE cs.runId = r.runId"
+            " AND cs.round = r.round) FROM reviewRounds r"
+            f" WHERE r.endedAt IS NOT NULL AND r.runId IN ({marks})"
+            " ORDER BY r.round DESC, r.runId DESC", runs):
+        newest.setdefault(
+            number,
+            (store.read.EndedRound(round=number, findings=findings),
+             bool(council)))
     return list(newest.values())[:2]
 
 
@@ -84,25 +94,25 @@ def _pop_match(pool, predicate):
     return False
 
 
-def _single_description(finding):
-    return finding.get("target") == "description" and "raised_by" not in finding
+def _single_description(finding, is_council=False):
+    return (not is_council and finding.get("target") == "description"
+            and "raised_by" not in finding)
 
 
-def _paired(later, earlier):
+def _paired(later, earlier, *, later_council=False, earlier_council=False):
     """The later findings that repeat an earlier one, paired one to one."""
-    left = [(_pair_identity(finding), _single_description(finding))
+    left = [(finding, _single_description(finding, earlier_council))
             for finding in earlier if _code(finding)]
     codes = [finding for finding in later if _code(finding)]
     paired = set()
     for n, finding in enumerate(codes):
-        identity = _pair_identity(finding)
-        if _pop_match(left, lambda each: each[0] == identity):
+        if _pop_match(left, lambda each, item=finding: _same_complaint(each[0], item)):
             paired.add(n)
     for n, finding in enumerate(codes):
-        if n in paired or _single_description(finding):
+        if n in paired or _single_description(finding, later_council):
             continue
         key = _key(finding)
-        if _pop_match(left, lambda each: not each[1] and each[0][:3] == key):
+        if _pop_match(left, lambda each, k=key: not each[1] and _key(each[0]) == k):
             paired.add(n)
     return [finding for n, finding in enumerate(codes) if n in paired]
 
@@ -110,11 +120,14 @@ def _paired(later, earlier):
 def repeats(conn, run_id, threshold):
     """The overlap, the newest round's findings and those it repeats, or None."""
     rows = _newest_rounds(conn, run_id)
-    overlap = overlap_of(rows)
+    overlap = overlap_of([row for row, _ in rows])
     if overlap is None or overlap[2] < threshold:
         return None
-    later, earlier = (decode_findings(row.findings) or [] for row in rows)
-    repeated = _paired(later, earlier)
+    (later_row, later_council), (earlier_row, earlier_council) = rows
+    later = decode_findings(later_row.findings) or []
+    earlier = decode_findings(earlier_row.findings) or []
+    repeated = _paired(later, earlier, later_council=later_council,
+                       earlier_council=earlier_council)
     return (overlap, later, repeated) if repeated else None
 
 

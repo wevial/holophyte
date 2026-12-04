@@ -1095,6 +1095,34 @@ class DescriptionFindingTests(MergeModeFixture, Consolidated):
         self.assertNotIn(DESCRIBED[2], writer)
         self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
 
+    def test_unconsolidated_council_rounds_adjudicate_reworded_description(self):
+        reworded = "the PR summary does not mention the new behaviour"
+        fake = self.run_panel(
+            "[loop]\nreview_rounds = 3\n" + council(ASTRA, OPUS),
+            Commit("work"), Commit("fix"),
+            Reply("THREAD 1: FIX -- the base line is still never read\n"
+                  "THREAD 2: DROP -- the PR summary already covers it"),
+            Commit("fix again"),
+            seats={"gpt-6-astra": [
+                Describing(Answer("REQUEST_CHANGES", 4, (SHARED,))),
+                Describing(Answer("REQUEST_CHANGES", 4, (SHARED,)),
+                           message=reworded),
+                Answer("APPROVE", 9)],
+                   "opus": [Answer("APPROVE", 8)] * 3},
+            rulings=[RouteDown(), RouteDown(), RouteDown()])
+
+        self.assertEqual([row[2] for row in self.round_rows()[:2]],
+                         [None, None])
+        [adjudicate] = [turn.goal for turn in fake.turns
+                        if turn.role == "adjudicate"]
+        self.assertIn(f"THREAD 1 -- {SHARED[0]}:{SHARED[1]}", adjudicate)
+        self.assertIn(f"THREAD 2 -- PR description [p1]\n{reworded}",
+                      adjudicate)
+        fixes = [turn.goal for turn in fake.turns if turn.role == IMPLEMENT]
+        self.assertIn(SHARED[2], fixes[2])
+        self.assertNotIn(reworded, fixes[2])
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
     def test_a_restored_description_finding_the_adjudicator_drops_skips_it(self):
         self.fake_route(states=[self.pr_state()])
         fake = self.run_panel(
