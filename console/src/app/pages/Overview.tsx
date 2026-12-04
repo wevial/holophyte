@@ -193,7 +193,7 @@ export function Overview() {
               empty={picked.empty}
               aside={(
                 <>
-                  {more > 0 && (
+                  {mergedReady && more > 0 && (
                     <Link to="/runs" search={(previous: ScopeSearch) => ({ ...keepScope(previous), state: "merged", range })} className="inline-flex items-center gap-1.5 whitespace-nowrap font-sans text-[13px] text-ink-2 hover:text-ink">
                       {more} more <span aria-hidden="true">→</span>
                     </Link>

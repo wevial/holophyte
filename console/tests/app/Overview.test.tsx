@@ -626,7 +626,7 @@ test("picking 2d keeps Today's rows listed until the 2d fetch answers, hiding th
   expect(mergedTickets()).toEqual(["HOLO-30"]);
   expect(within(mergedRegion()).queryByText("Nothing merged in the last 2 days.")).toBeNull();
   expect(mergedRegion().querySelector("[data-count]")).toBeNull();
-  expect(within(mergedRegion()).queryByRole("link", { name: /more$/ })).toBeNull();
+  expect(within(mergedRegion()).queryByRole("link", { name: /more$/ })?.textContent ?? null).toBeNull();
 
   await gate.release();
   expect(mergedTickets()).toEqual(["HOLO-30", "CROTON-19", "CROTON-18"]);
