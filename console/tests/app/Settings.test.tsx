@@ -32,7 +32,7 @@ function fleet(
   configFetch: Fetch = async () => config(),
   dayLog: DayLogPrefs | null = null,
   configEdit = false,
-  prefs: { mergedRows?: MergedRows; get?: () => Response; put?: () => Response } = {},
+  prefs: { mergedRows?: MergedRows | null; get?: () => Response; put?: () => Response } = {},
 ) {
   const puts: { body: unknown; authorization: string | null }[] = [];
   const status = (project: string, host: string): Status => ({ ...working, runs: [], project: `/srv/${project}`, host, config_edit: configEdit, admission: project === "relos" ? "held" : "enabled" });
@@ -733,18 +733,15 @@ test("Overview is in the You group after Today's log, defaults Merged rows to 10
   expect(nav.getByRole("link", { name: "Overview" }).getAttribute("href")).toMatch(/#\/settings\/overview$/);
   expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Overview");
   expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "true"], ["20", "false"], ["All", "false"]]);
-  cleanup();
-
-  await mount("#/settings/overview", fleet(undefined, null, false, { get: () => Response.json({ day_log: null, merged_rows: null, updated_ms: null }) }));
-  expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "true"], ["20", "false"], ["All", "false"]]);
-  cleanup();
-
-  await mount("#/settings/overview", fleet(undefined, null, false, { get: () => new Response("not found", { status: 404 }) }));
-  expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "true"], ["20", "false"], ["All", "false"]]);
-  cleanup();
-
-  await mount("#/settings/overview", fleet(undefined, null, false, { mergedRows: 20 }));
-  expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "true"], ["All", "false"]]);
+  for (const [prefs, pressed] of [
+    [{ mergedRows: null }, "10"],
+    [{ get: () => new Response("not found", { status: 404 }) }, "10"],
+    [{ mergedRows: 20 }, "20"],
+  ] as const) {
+    cleanup();
+    await mount("#/settings/overview", fleet(undefined, null, false, prefs));
+    expect(mergedRowsPressed()).toEqual(["5", "10", "20", "All"].map((label) => [label, String(label === pressed)]));
+  }
 });
 
 test("pressing All on Overview sends PUT /prefs with merged_rows all and a refused write reports the failure in a toast", async () => {
