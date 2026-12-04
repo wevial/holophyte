@@ -69,7 +69,7 @@ def run_required(project, conn, run_id, beat_s, wt, base_sha, sha, **detail):
             continue
         record.checks_guarded(conn, run_id, lambda check=check: _run_one(
             project, conn, run_id, beat_s, wt, base_sha, sha, check,
-            detail, findings, record_skip=False))
+            detail, findings, record_skip=False, current_only=True))
     return findings
 
 
@@ -99,7 +99,7 @@ def _after_trim(conn, run_id, wt):
 
 
 def _run_one(project, conn, run_id, beat_s, wt, base_sha, sha, check, detail,
-             findings, *, record_skip=True):
+             findings, *, record_skip=True, current_only=False):
     reason = skip_reason(check, wt, base_sha, sha)
     if reason:
         if record_skip:
@@ -109,7 +109,8 @@ def _run_one(project, conn, run_id, beat_s, wt, base_sha, sha, check, detail,
                         {**detail, "mode": check["mode"]},
                         wt=wt, verbatim=("mode",)) as attempt, \
             heartbeat_while(conn, run_id, beat_s):
-        outcome, found = _ran_bound(project, conn, run_id, check, wt, sha)
+        outcome, found = _ran_bound(project, conn, run_id, check, wt, sha,
+                                    current_only=current_only)
         blocking = check["mode"] == "required" and outcome != "pass"
         if blocking:
             finding = _finding(check, found)
@@ -158,10 +159,11 @@ def _prior_result(conn, run_id, stage_id, sha, *, current_only=False):
     return None
 
 
-def _ran_bound(project, conn, run_id, check, wt, sha):
+def _ran_bound(project, conn, run_id, check, wt, sha, *, current_only=False):
     if check.get("redacted"):
         if check["mode"] == "required" and (
-                previous := _prior(conn, run_id, check["id"], sha)):
+                previous := _prior(conn, run_id, check["id"], sha,
+                                   current_only=current_only)):
             return previous
         return "error", {"error": UNBOUND}
     try:

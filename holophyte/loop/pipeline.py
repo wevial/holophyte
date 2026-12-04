@@ -35,10 +35,10 @@ from holophyte.loop.implement import _check_run_cap, _implement, _timed
 from holophyte.loop.implementer_profile import profiled_run
 from holophyte.loop.merge_gate import (
     DriftRequeued,
+    _clean_pr_head,
     _gate_lock,
     _merge_gate,
     _park_for_approval,
-    _prepare_push_gate,
     _resume_at_merge_gate,
 )
 from holophyte.loop.retire import retire
@@ -226,6 +226,7 @@ def _merge_stage(run, beat_s, sha, rnd, ticket, verify_cmd, contracts, body,
     merge = merge_config(project)
     # Under `mode = "pr"` the merge lock covers the push-and-open alone.
     if merge.mode == "pr":
+        sha, _ = _clean_pr_head(project, conn, run_id, beat_s, wt, branch)
         ok, sha = _merge_gate(project, conn, run_id, provider, task_id,
                               issue_id, branch, wt, beat_s, sha, verify_cmd,
                               contracts, ticket, budget_min,
@@ -235,10 +236,16 @@ def _merge_stage(run, beat_s, sha, rnd, ticket, verify_cmd, contracts, body,
                                   issue_url)
         with _gate_lock(project, conn, run_id, provider, task_id, branch, sha,
                         beat_s):
-            sha = _prepare_push_gate(project, conn, run_id, provider, task_id,
-                                     branch, wt, beat_s, sha)
+            cleaned, notes = _clean_pr_head(project, conn, run_id, beat_s, wt,
+                                            branch)
+            if cleaned != sha:
+                ok, sha = _merge_gate(project, conn, run_id, provider, task_id,
+                                      issue_id, branch, wt, beat_s, cleaned,
+                                      verify_cmd, contracts, ticket,
+                                      budget_min, sync_main=False)
             url = _push_and_open(project, conn, run_id, branch, title, text,
-                                 beat_s, _opens_draft(project, wt))
+                                 beat_s, _opens_draft(project, wt),
+                                 notes=notes)
         sha = sh(["git", "rev-parse", branch], wt)
     else:
         with _gate_lock(project, conn, run_id, provider, task_id, branch, sha,

@@ -404,14 +404,14 @@ def _opens_draft(project, wt):
 
 
 def _push_and_open(project, conn, run_id, branch, title, text, beat_s,
-                   draft=False):
+                   draft=False, notes=None):
     """The caller holds the merge lock a claim's fetch of these refs takes."""
     if conn is not None and run_id is not None:
         store.record_event(conn, run_id, "pull_request",
                            f"pushing {branch} to {github.REMOTE} and opening its"
                            " pull request")
     adopted = False
-    notes = note_privacy.private_texts(conn, run_id)
+    notes = note_privacy.private_texts(conn, run_id) if notes is None else notes
     title = note_privacy.withhold(title, notes)
     text = note_privacy.withhold(text, notes)
     leak_guard.refuse_private_text(project, pull_request_title=title,
