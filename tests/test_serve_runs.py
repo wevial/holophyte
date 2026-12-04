@@ -1,6 +1,7 @@
 """HTTP run, shipped and startup-outage read regressions."""
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import socket
@@ -1207,27 +1208,64 @@ class TurnTests(TranscriptCase):
 
 
 class HostSecretsTests(HostServeCase):
+    def setUp(self):
+        super().setUp()
+        self.base_configs = {
+            name: Project.locate(path).config_path.read_text()
+            for name, path in self.paths.items()}
+
+    def set_config(self, name, extra='', *, api_key=None):
+        if api_key is not None:
+            extra += f"\n[extra]\napi_key = '{api_key}'\n"
+        Project.locate(self.paths[name]).config_path.write_text(
+            self.base_configs[name] + extra)
+
+    def seed_stage(self, name, error):
+        with store.open(str(Project.locate(self.paths[name]).store_path)) as conn:
+            store.stages.open_stage(conn, 1, 'implement', detail={'error': error})
+
+    def assert_stage_error(self, name, expected, *, absent=None):
+        code, body = self.request('GET', f'/projects/{name}/runs/1/stages')
+        self.assertEqual((code, body['attempts'][0]['detail']['error']),
+                         (200, expected))
+        if absent is not None:
+            self.assertNotIn(absent, json.dumps(body))
+
+    @contextlib.contextmanager
+    def paused_get(self, path, entered, release):
+        results = []
+
+        def run():
+            try:
+                results.append(self.request('GET', path)[0])
+            except Exception as error:
+                results.append(error)
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(timeout=5))
+            yield
+        finally:
+            release.set()
+            worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(results, [200])
+
     def test_one_projects_secret_is_not_redacted_in_another_projects_attempt(self):
         secret = 'alpha-only-secret-0123456789'
-        self.config('alpha', f"\n[extra]\napi_key = '{secret}'\n")
-        for name, error in (('alpha', f'saw {secret}'),
-                            ('beta', f'ordinary {secret}')):
-            with store.open(str(Project.locate(self.paths[name]).store_path)) as conn:
-                store.stages.open_stage(conn, 1, 'implement', detail={'error': error})
+        self.set_config('alpha', api_key=secret)
+        self.seed_stage('alpha', f'saw {secret}')
+        self.seed_stage('beta', f'ordinary {secret}')
         self.start()
-        code, body = self.request('GET', '/projects/alpha/runs/1/stages')
-        self.assertEqual((code, body['attempts'][0]['detail']['error']),
-                         (200, 'saw [redacted]'))
-        self.assertNotIn(secret, json.dumps(body))
-        code, body = self.request('GET', '/projects/beta/runs/1/stages')
-        self.assertEqual((code, body['attempts'][0]['detail']['error']),
-                         (200, f'ordinary {secret}'))
+        self.assert_stage_error('alpha', 'saw [redacted]', absent=secret)
+        self.assert_stage_error('beta', f'ordinary {secret}')
 
     def test_an_unreadable_project_config_adds_no_secrets_and_keeps_its_error(self):
         from holophyte.redact import seen_secrets
         secret = 'healthy-alpha-secret-0123456789'
-        self.config('alpha', f"\n[extra]\napi_key = '{secret}'\n")
-        self.config('beta', "\n[extra]\napi_key = 'broken-secret'\n[[\n")
+        self.set_config('alpha', api_key=secret)
+        self.set_config('beta', "\n[extra]\napi_key = 'broken-secret'\n[[\n")
         alpha, beta = Host.locate().projects()
         self.assertIsNone(alpha.error)
         self.assertIn(secret, seen_secrets(alpha.target.config_path))
@@ -1237,26 +1275,17 @@ class HostSecretsTests(HostServeCase):
     def test_a_rotated_secret_stays_redacted_in_stages_after_another_route(self):
         secret_a = 'rotated-stage-secret-a-0123456789'
         secret_b = 'rotated-stage-secret-b-9876543210-longer'
-        alpha_config = Project.locate(self.paths['alpha']).config_path
-        base = alpha_config.read_text()
-        alpha_config.write_text(base + f"\n[extra]\napi_key = '{secret_a}'\n")
-        with store.open(str(Project.locate(self.paths['alpha']).store_path)) as conn:
-            store.stages.open_stage(conn, 1, 'implement',
-                                    detail={'error': f'saw {secret_a}'})
+        self.set_config('alpha', api_key=secret_a)
+        self.seed_stage('alpha', f'saw {secret_a}')
         self.start()
-        alpha_config.write_text(base + f"\n[extra]\napi_key = '{secret_b}'\n")
+        self.set_config('alpha', api_key=secret_b)
         self.assertEqual(self.request('GET', '/status')[0], 200)
-        code, body = self.request('GET', '/projects/alpha/runs/1/stages')
-        self.assertEqual((code, body['attempts'][0]['detail']['error']),
-                         (200, 'saw [redacted]'))
-        self.assertNotIn(secret_a, json.dumps(body))
+        self.assert_stage_error('alpha', 'saw [redacted]', absent=secret_a)
 
     def test_a_rotated_secret_stays_redacted_in_turns_after_another_route(self):
         secret_a = 'rotated-turn-secret-a-0123456789'
         secret_b = 'rotated-turn-secret-b-9876543210-longer'
-        alpha_config = Project.locate(self.paths['alpha']).config_path
-        base = alpha_config.read_text()
-        alpha_config.write_text(base + f"\n[extra]\napi_key = '{secret_a}'\n")
+        self.set_config('alpha', api_key=secret_a)
         with store.open(str(Project.locate(self.paths['alpha']).store_path)) as conn:
             store.record_agent_session(
                 conn, 1, f'sess-{secret_a}', 'implement', 'primary')
@@ -1265,7 +1294,7 @@ class HostSecretsTests(HostServeCase):
                 payload=json.dumps(dict(role='implement', route='primary',
                                         label=f'claude {secret_a}')))
         self.start()
-        alpha_config.write_text(base + f"\n[extra]\napi_key = '{secret_b}'\n")
+        self.set_config('alpha', api_key=secret_b)
         self.assertEqual(self.request('GET', '/status')[0], 200)
         code, body = self.request('GET', '/projects/alpha/runs/1/turns')
         self.assertEqual(code, 200)
@@ -1277,13 +1306,8 @@ class HostSecretsTests(HostServeCase):
     def test_a_serve_validation_error_still_remembers_parsed_secrets(self):
         secret_a = 'serve-error-secret-a-0123456789'
         secret_b = 'serve-error-secret-b-9876543210-longer'
-        alpha_config = Project.locate(self.paths['alpha']).config_path
-        base = alpha_config.read_text()
-        with store.open(str(Project.locate(self.paths['alpha']).store_path)) as conn:
-            store.stages.open_stage(conn, 1, 'implement',
-                                    detail={'error': f'saw {secret_a}'})
-        alpha_config.write_text(
-            base + f"\n[serve]\nactions = 'false'\n[extra]\napi_key = '{secret_a}'\n")
+        self.seed_stage('alpha', f'saw {secret_a}')
+        self.set_config('alpha', "\n[serve]\nactions = 'false'", api_key=secret_a)
         self.start()
         code, status = self.request('GET', '/status')
         self.assertEqual(code, 200)
@@ -1291,132 +1315,65 @@ class HostSecretsTests(HostServeCase):
                          if p['path'] == str(self.paths['alpha']))
         self.assertIsNone(alpha_row['name'])
         self.assertIn('[serve] actions', alpha_row['error'])
-        alpha_config.write_text(
-            base + f"\n[serve]\nactions = false\n[extra]\napi_key = '{secret_b}'\n")
-        code, body = self.request('GET', '/projects/alpha/runs/1/stages')
-        self.assertEqual((code, body['attempts'][0]['detail']['error']),
-                         (200, 'saw [redacted]'))
-        self.assertNotIn(secret_a, json.dumps(body))
+        self.set_config('alpha', '\n[serve]\nactions = false', api_key=secret_b)
+        self.assert_stage_error('alpha', 'saw [redacted]', absent=secret_a)
 
     def test_a_reload_remembers_each_projects_secrets_before_the_next_loads(self):
         secret_a = 'concurrent-secret-a-0123456789'
         secret_b = 'concurrent-secret-b-9876543210-longer'
-        alpha_config = Project.locate(self.paths['alpha']).config_path
         beta_config = Project.locate(self.paths['beta']).config_path
-        base = alpha_config.read_text()
-        with store.open(str(Project.locate(self.paths['alpha']).store_path)) as conn:
-            store.stages.open_stage(conn, 1, 'implement',
-                                    detail={'error': f'saw {secret_a}'})
+        self.seed_stage('alpha', f'saw {secret_a}')
         self.start()
-        alpha_config.write_text(base + f"\n[extra]\napi_key = '{secret_a}'\n")
-        beta_entered = threading.Event()
-        release_beta = threading.Event()
+        self.set_config('alpha', api_key=secret_a)
+        entered, release = threading.Event(), threading.Event()
         real_load = holophyte.config.project.load_config
+
         def slow_beta_load(path):
-            if Path(path) == beta_config and not beta_entered.is_set():
-                beta_entered.set()
-                release_beta.wait(timeout=5)
+            if Path(path) == beta_config and not entered.is_set():
+                entered.set()
+                release.wait(timeout=5)
             return real_load(path)
 
-        first_results = []
-
-        def first_reload():
-            try:
-                first_results.append(self.request('GET', '/status')[0])
-            except Exception as error:
-                first_results.append(error)
-
         with patch.object(holophyte.config.project, 'load_config',
-                          side_effect=slow_beta_load):
-            first = threading.Thread(target=first_reload)
-            first.start()
-            try:
-                self.assertTrue(beta_entered.wait(timeout=5))
-                alpha_config.write_text(
-                    base + f"\n[extra]\napi_key = '{secret_b}'\n")
-                code, body = self.request('GET', '/projects/alpha/runs/1/stages')
-            finally:
-                release_beta.set()
-                first.join(timeout=5)
-        self.assertFalse(first.is_alive())
-        self.assertEqual(first_results, [200])
-        self.assertEqual((code, body['attempts'][0]['detail']['error']),
-                         (200, 'saw [redacted]'))
-        self.assertNotIn(secret_a, json.dumps(body))
+                          side_effect=slow_beta_load), \
+             self.paused_get('/status', entered, release):
+            self.set_config('alpha', api_key=secret_b)
+            self.assert_stage_error('alpha', 'saw [redacted]', absent=secret_a)
 
     def test_a_reload_during_anothers_pipeline_request_does_not_leak_patterns(self):
         pattern = 'alpha-pipeline-pattern-0123456789'
         beta_secret = 'beta-reloaded-secret-0123456789'
-        self.config('alpha', f"\n[extra]\napi_key = '{pattern}'\n"
-                    f'[merge]\nprivate_patterns = ["{pattern}"]\n')
-        beta_config = Project.locate(self.paths['beta']).config_path
-        beta_base = beta_config.read_text()
-        with store.open(str(Project.locate(self.paths['beta']).store_path)) as conn:
-            store.stages.open_stage(
-                conn, 1, 'implement',
-                detail={'error': f'{beta_secret} ordinary {pattern}'})
+        self.set_config(
+            'alpha', f'\n[merge]\nprivate_patterns = ["{pattern}"]\n',
+            api_key=pattern)
+        self.seed_stage('beta', f'{beta_secret} ordinary {pattern}')
         self.start()
-        held = threading.Event()
-        release = threading.Event()
+        entered, release = threading.Event(), threading.Event()
         real_answered = holophyte.serve.serve_pipeline.answered
 
         def pause_while_held(*args, **kwargs):
             result = real_answered(*args, **kwargs)
-            held.set()
+            entered.set()
             release.wait(timeout=5)
             return result
 
-        alpha_results = []
-
-        def fetch_pipeline():
-            try:
-                alpha_results.append(
-                    self.request('GET', '/projects/alpha/pipeline')[0])
-            except Exception as error:
-                alpha_results.append(error)
-
         with patch.object(holophyte.serve.serve_pipeline, 'answered',
-                          side_effect=pause_while_held):
-            alpha_req = threading.Thread(target=fetch_pipeline)
-            alpha_req.start()
-            try:
-                self.assertTrue(held.wait(timeout=5))
-                beta_config.write_text(
-                    beta_base + f"\n[extra]\napi_key = '{beta_secret}'\n")
-                self.assertEqual(self.request('GET', '/status')[0], 200)
-                beta_config.write_text(beta_base + '\n# rotated\n')
-                during_code, during_body = self.request(
-                    'GET', '/projects/beta/runs/1/stages')
-            finally:
-                release.set()
-                alpha_req.join(timeout=5)
-        self.assertFalse(alpha_req.is_alive())
-        self.assertEqual(alpha_results, [200])
-        self.assertEqual(
-            (during_code, during_body['attempts'][0]['detail']['error']),
-            (200, f'[redacted] ordinary {pattern}'))
-        code, body = self.request('GET', '/projects/beta/runs/1/stages')
-        self.assertEqual((code, body['attempts'][0]['detail']['error']),
-                         (200, f'[redacted] ordinary {pattern}'))
+                          side_effect=pause_while_held), \
+             self.paused_get('/projects/alpha/pipeline', entered, release):
+            self.set_config('beta', api_key=beta_secret)
+            self.assertEqual(self.request('GET', '/status')[0], 200)
+            self.set_config('beta', '\n# rotated\n')
+            self.assert_stage_error('beta', f'[redacted] ordinary {pattern}')
+        self.assert_stage_error('beta', f'[redacted] ordinary {pattern}')
 
     def test_a_removed_pipeline_pattern_stays_redacted_for_that_project_only(self):
         pattern = 'alpha-removed-pattern-0123456789'
-        alpha_config = Project.locate(self.paths['alpha']).config_path
-        alpha_base = alpha_config.read_text()
-        alpha_config.write_text(
-            alpha_base + f'\n[merge]\nprivate_patterns = ["{pattern}"]\n')
-        for name, error in (('alpha', f'saw {pattern}'),
-                            ('beta', f'ordinary {pattern}')):
-            with store.open(str(Project.locate(self.paths[name]).store_path)) as conn:
-                store.stages.open_stage(conn, 1, 'implement', detail={'error': error})
+        self.set_config('alpha', f'\n[merge]\nprivate_patterns = ["{pattern}"]\n')
+        self.seed_stage('alpha', f'saw {pattern}')
+        self.seed_stage('beta', f'ordinary {pattern}')
         self.start()
         self.assertEqual(self.request('GET', '/projects/alpha/pipeline')[0], 200)
-        alpha_config.write_text(alpha_base + '\n# pattern removed\n')
+        self.set_config('alpha', '\n# pattern removed\n')
         self.assertEqual(self.request('GET', '/status')[0], 200)
-        code, body = self.request('GET', '/projects/alpha/runs/1/stages')
-        self.assertEqual((code, body['attempts'][0]['detail']['error']),
-                         (200, 'saw [redacted]'))
-        self.assertNotIn(pattern, json.dumps(body))
-        code, body = self.request('GET', '/projects/beta/runs/1/stages')
-        self.assertEqual((code, body['attempts'][0]['detail']['error']),
-                         (200, f'ordinary {pattern}'))
+        self.assert_stage_error('alpha', 'saw [redacted]', absent=pattern)
+        self.assert_stage_error('beta', f'ordinary {pattern}')
