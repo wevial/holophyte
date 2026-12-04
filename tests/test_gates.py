@@ -1023,6 +1023,56 @@ class ImportingTestsTests(unittest.TestCase):
         self.assertEqual(set(self.ran()), {"test_a", "test_unrelated"})
         self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
 
+    def test_unclosed_multiline_imports_ignore_continuations_and_keep_header_matches(
+            self):
+        (self.wt / "tests/test_a.py").unlink()
+        for name, source in (
+            ("test_00_unclosed_assign", "from pkg import (\n    b,\n\na = 42\n"),
+            ("test_00_unclosed_call", "from pkg import (\n    b,\n\na = foo()\n"),
+            ("test_00_unclosed_before_other",
+             "from pkg import (\n    b,\nfrom other import (\n    a,\n)\n"),
+        ):
+            self.write(f"tests/{name}.py", source)
+        self.onto_main()
+        self.change_a("1  # touched")
+        ok, out = self.gate()
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), ["test_unrelated"])
+
+        for stale in ("test_00_unclosed_assign", "test_00_unclosed_call",
+                      "test_00_unclosed_before_other"):
+            (self.wt / f"tests/{stale}.py").unlink()
+        for index, (label, source, changed_path) in enumerate((
+            ("module_in_header",
+             "from pkg.a import (\n    VALUE,\n\nc = 42\n", "pkg/a.py"),
+            ("name_in_header",
+             "from pkg import (a,\n    b,\n\nc = 42\n", "pkg/a.py"),
+            ("package_in_header",
+             "from pkg import (\n    b,\n\na = 42\n", "pkg/__init__.py"),
+        ), 1):
+            with self.subTest(case=label):
+                self.write("tests/test_a.py", source)
+                self.onto_main()
+                self.write(changed_path, f"VALUE = {index}  # touch\n")
+                self.git("commit", "-q", "-am", f"change {changed_path}")
+                ok, out = self.gate()
+                self.assertFalse(ok, out)
+                self.assertIn(
+                    "FAILED: tests/test_a.py imports a changed module", out)
+                self.assertIn("SyntaxError", out)
+
+    def test_many_unfinished_multiline_headers_scan_without_quadratic_slowdown(self):
+        (self.wt / "tests/test_a.py").unlink()
+        self.write("tests/test_unfinished.py", "from pkg import (\n" * 8000)
+        self.onto_main()
+        self.change_a("1  # touched")
+        started = time.monotonic()
+        ok, out = self.gate()
+        elapsed = time.monotonic() - started
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), ["test_unrelated"])
+        self.assertLess(elapsed, 2.0)
+
 
 class MergeLockTests(unittest.TestCase):
     def setUp(self):

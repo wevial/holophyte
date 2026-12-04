@@ -3,6 +3,7 @@ import codecs
 import fnmatch
 import io
 import json
+import keyword
 import os
 import re
 import subprocess
@@ -199,17 +200,31 @@ def _source_lines(pieces):
     return lines, lf_start
 
 
-def _statement(lines, lineno):
-    parts = []
-    for index in range(lineno - 1, len(lines)):
+def _valid_import_chunk(text):
+    return all(
+        word.isidentifier() and (word == "as" or not keyword.iskeyword(word))
+        for word in text.replace(",", " ").replace("\\", " ").split()
+    )
+
+
+def _statement(lines, lineno, limit=None):
+    header = lines[lineno - 1].rstrip("\n")
+    parsed = _open_from_parts(header)
+    if not parsed:
+        return header
+    head_tail = parsed[1][1:].split("#", 1)[0]
+    if not _valid_import_chunk(head_tail):
+        return header
+    parts = [f"from {parsed[0]} import ({head_tail}"]
+    end = len(lines) if limit is None else limit
+    for index in range(lineno, end):
         before, close, _ = lines[index].rstrip("\n").split("#", 1)[0].partition(")")
+        if not _valid_import_chunk(before):
+            return header
         parts.append(before + close)
         if close:
-            break
-    stmt = " ".join(parts)
-    if parsed := _open_from_parts(stmt):
-        return f"from {parsed[0]} import {parsed[1]}"
-    return stmt.replace("(", " (", 1)
+            return " ".join(parts)
+    return header
 
 
 def _fstring_quote(text):
@@ -436,9 +451,11 @@ def importers(root, sha, modules):
     for source, pieces in _read_blobs(root, rev, pending):
         lines, lf_start = _source_lines(pieces)
         found_lines, reached = _import_lines(lines)
-        for lineno in found_lines:
+        ordered = sorted(found_lines)
+        for lineno, next_lineno in zip(ordered, (*ordered[1:], len(lines) + 1)):
             line = lines[lineno - 1].rstrip("\n")
-            stmt = _statement(lines, lineno) if _open_from_module(line) else line
+            stmt = (_statement(lines, lineno, next_lineno - 1)
+                    if _open_from_module(line) else line)
             _record_imports(found, modules, imported(stmt, source), source)
         for lf_lineno, names in pending[source].items():
             pos = lf_start.get(lf_lineno)
