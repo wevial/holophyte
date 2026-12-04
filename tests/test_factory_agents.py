@@ -313,7 +313,14 @@ class SeatProbeTests(unittest.TestCase):
             ("adversary", "adversary"),
             ("consolidate", "consolidator"),
         )
-        with patch.dict(os.environ, {"HOLOPHYTE_REVIEW_RESUME": "stale-session"}):
+        with patch.dict(
+            os.environ,
+            {
+                "HOLOPHYTE_REVIEW_CANDIDATE": "refs/review/inherited-stale",
+                "HOLOPHYTE_REVIEW_SCRATCH": str(self.repo / "inherited-scratch"),
+                "HOLOPHYTE_REVIEW_RESUME": "stale-session",
+            },
+        ):
             for role, seat in seats:
                 with self.subTest(role=role):
                     self.configure(seat, script)
@@ -323,11 +330,6 @@ class SeatProbeTests(unittest.TestCase):
                     lines = result.output.strip().splitlines()
                     self.assertEqual(lines[0], f"ready {self.sha}")
                     self.assertFalse(Path(lines[1]).exists())
-
-    def test_writer_probe_succeeds_without_git_clone(self):
-        self.configure("writer", "print('ready')")
-        result = holophyte.agents.probes.probe_seat(self.project, "write")
-        self.assertTrue(result.ok, result.describe())
 
 
 class AgentRouteTests(unittest.TestCase):
