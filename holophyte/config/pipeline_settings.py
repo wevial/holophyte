@@ -83,7 +83,11 @@ def pinned_checks(project):
 def pipeline_checks(project, config=None):
     config = project.config() if config is None else config
     table = config.get("pipeline", {})
-    entries = table.get("check", []) if isinstance(table, dict) else []
+    if not isinstance(table, dict):
+        raise SystemExit(
+            f"[holo2] {project.config_path}: [pipeline] must be a table, got "
+            f"{type(table).__name__}")
+    entries = table.get("check", [])
     if not isinstance(entries, list):
         raise SystemExit(
             f"[holo2] {project.config_path}: [[pipeline.check]] must be an "
@@ -137,3 +141,44 @@ def _settings_problem(entry):
         return ("paths must be a list of non-empty repository-relative globs "
                 "without `..`")
     return None
+
+
+def pinned_checks_problem(pinned):
+    if not isinstance(pinned, dict):
+        return f"pipeline document must be a table, got {type(pinned).__name__}"
+    stages = pinned.get("stages")
+    if not isinstance(stages, list):
+        return "pipeline stages must be a list"
+    seen = set()
+    for at, stage in enumerate(stages, 1):
+        problem = _pinned_stage_problem(stage, seen)
+        if problem:
+            name = (stage.get("id") if isinstance(stage, dict)
+                    and isinstance(stage.get("id"), str) and stage["id"].strip()
+                    else f"stage {at}")
+            return f"pinned check {name}: {problem}"
+        if _is_pinned_check(stage):
+            seen.add(stage["id"])
+    return None
+
+
+def _is_pinned_check(stage):
+    return ("after" in stage or "mode" in stage
+            or isinstance(stage.get("commands"), list))
+
+
+def _pinned_stage_problem(stage, earlier):
+    if not isinstance(stage, dict):
+        return f"must be a table, got {type(stage).__name__}"
+    stage_id = stage.get("id")
+    if not isinstance(stage_id, str) or not stage_id.strip():
+        return "id must be a non-empty string"
+    if not _is_pinned_check(stage):
+        return None
+    if stage_id in STANDARD_STAGES:
+        return f"id {stage_id} is a standard stage's id"
+    if stage_id in earlier:
+        return "id repeats an earlier [[pipeline.check]]"
+    if "redacted" in stage and not isinstance(stage["redacted"], bool):
+        return "redacted must be a boolean"
+    return _settings_problem(stage)

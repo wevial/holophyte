@@ -20,6 +20,7 @@ ACTIVITY_FIELDS = '\n'.join(
     for name, fields in FIELDS.items())
 HEADER = re.compile(r'^---- Comment by [^\n]+', re.MULTILINE)
 WAKE_NOTE = 'new review activity on '
+CHECKS_GATE_EVENT = 'pr_checks_gate'
 
 
 def _pages(target, pull, page, field, fields, read, *, thread=None):
@@ -98,6 +99,23 @@ def latest(conn, run_id, kind):
         'AND r.prUrl IS current.prUrl AND e.kind = ? ORDER BY e.id DESC LIMIT 1',
         (run_id, kind)).fetchone()
     return row[0] if row else None
+
+
+def record_checks_gate(conn, run_id, state, sha=None):
+    if conn is None or run_id is None:
+        return
+    payload = json.dumps({'sha': sha}) if sha else None
+    store.record_event(conn, run_id, CHECKS_GATE_EVENT, state,
+                       level='detail', payload=payload)
+
+
+def mark_checks_pending(conn, run_id, before, after):
+    if after != before:
+        record_checks_gate(conn, run_id, 'pending', after)
+
+
+def checks_pending(conn, run_id):
+    return latest(conn, run_id, CHECKS_GATE_EVENT) != 'clear'
 
 
 def record_pass(conn, run_id, status):

@@ -12,7 +12,12 @@ from pathlib import Path
 
 from holophyte.agents.review_workspace import review_base
 from holophyte.config.config_tables import verify_config
-from holophyte.config.pipeline_settings import check_secrets, current_checks
+from holophyte.config.pipeline_settings import (
+    CHECK_AFTER,
+    check_secrets,
+    current_checks,
+    pinned_checks_problem,
+)
 from holophyte.isolation.isolation_git import git
 from holophyte.isolation.launcher import SignalExit
 from holophyte.loop.gates import _verify_command
@@ -52,6 +57,64 @@ def run(project, conn, run_id, beat_s, wt, base_sha, sha, after, *,
     return findings
 
 
+def run_required(project, conn, run_id, beat_s, wt, base_sha, sha, *,
+                 incomplete=None, **detail):
+    findings, entries = [], []
+    missed = [] if incomplete is None else incomplete
+    pinned, problem = pin_for_required(conn, run_id)
+    if pinned is None:
+        missed.append(problem)
+        return findings
+    for after in CHECK_AFTER:
+        if record.checks_guarded(conn, run_id, lambda after=after: entries.extend(
+                configured(project, conn, run_id, after,
+                           pinned=pinned))) is record.REFUSED:
+            missed.append(after)
+    for check in entries:
+        if check["mode"] != "required":
+            continue
+        prior = _prior(conn, run_id, check["id"], sha, current_only=True)
+        if prior and prior[0] == "pass":
+            continue
+        if record.checks_guarded(conn, run_id, lambda check=check: _run_one(
+                project, conn, run_id, beat_s, wt, base_sha, sha, check,
+                detail, findings, record_skip=False,
+                current_only=True)) is record.REFUSED:
+            missed.append(outbound(check["id"], check.get("secrets", ())))
+    return findings
+
+
+def pinned_for_required(conn, run_id):
+    return pin_for_required(conn, run_id)[0]
+
+
+def pin_for_required(conn, run_id):
+    if conn is None or run_id is None:
+        return None, "checks were not pinned"
+    result = record.checks_guarded(conn, run_id, lambda: _validated_pin(
+        conn, run_id))
+    if result is record.REFUSED:
+        return None, "checks were not pinned"
+    return result
+
+
+def _validated_pin(conn, run_id):
+    pinned = pipelines.run_pipelines(conn, [run_id]).get(run_id)
+    if record.checks_unpinned(conn, run_id, pinned):
+        return None, "checks were not pinned"
+    if problem := pinned_checks_problem(pinned):
+        return None, problem
+    return pinned, None
+
+
+def _prior(conn, run_id, stage_id, sha, *, current_only=False):
+    if conn is None or run_id is None:
+        return None
+    previous = record.guarded(conn, run_id, "stage_read", lambda: _prior_result(
+        conn, run_id, stage_id, sha, current_only=current_only))
+    return None if previous is record.REFUSED else previous
+
+
 def _after_trim(conn, run_id, wt):
     held = _trim_findings.get()
     if held and held[:3] == (wt, conn, run_id):
@@ -70,16 +133,18 @@ def _after_trim(conn, run_id, wt):
 
 
 def _run_one(project, conn, run_id, beat_s, wt, base_sha, sha, check, detail,
-             findings):
+             findings, *, record_skip=True, current_only=False):
     reason = skip_reason(check, wt, base_sha, sha)
     if reason:
-        record.skip(conn, run_id, check["id"], reason, sha, verbatim=True)
+        if record_skip:
+            record.skip(conn, run_id, check["id"], reason, sha, verbatim=True)
         return
     with record.Attempt(conn, run_id, check["id"], sha,
                         {**detail, "mode": check["mode"]},
                         wt=wt, verbatim=("mode",)) as attempt, \
             heartbeat_while(conn, run_id, beat_s):
-        outcome, found = _ran_bound(project, conn, run_id, check, wt, sha)
+        outcome, found = _ran_bound(project, conn, run_id, check, wt, sha,
+                                    current_only=current_only)
         blocking = check["mode"] == "required" and outcome != "pass"
         if blocking:
             finding = _finding(check, found)
@@ -103,8 +168,9 @@ def _finding(check, result):
             "message": f"{title}\n{tail}" if tail else title}
 
 
-def _prior_result(conn, run_id, stage_id, sha):
-    for previous in reversed(continued_runs(conn, run_id)):
+def _prior_result(conn, run_id, stage_id, sha, *, current_only=False):
+    runs = (run_id,) if current_only else reversed(continued_runs(conn, run_id))
+    for previous in runs:
         row = conn.execute(
             "SELECT s.id, s.outcome, s.detail FROM stageAttempts s"
             " JOIN runs r ON r.id = s.runId"
@@ -127,13 +193,12 @@ def _prior_result(conn, run_id, stage_id, sha):
     return None
 
 
-def _ran_bound(project, conn, run_id, check, wt, sha):
+def _ran_bound(project, conn, run_id, check, wt, sha, *, current_only=False):
     if check.get("redacted"):
-        if check["mode"] == "required":
-            previous = record.guarded(conn, run_id, "stage_read", lambda: _prior_result(
-                conn, run_id, check["id"], sha))
-            if previous is not None and previous is not record.REFUSED:
-                return previous
+        if check["mode"] == "required" and (
+                previous := _prior(conn, run_id, check["id"], sha,
+                                   current_only=current_only)):
+            return previous
         return "error", {"error": UNBOUND}
     try:
         return ran(project, check, wt, sha)
@@ -145,14 +210,14 @@ def _ran_bound(project, conn, run_id, check, wt, sha):
         return "error", {"error": scrubbed_output(str(error), check["secrets"])}
 
 
-def configured(project, conn, run_id, after):
+def configured(project, conn, run_id, after, *, pinned=None):
     secrets = check_secrets(project)
-    pinned = None
-    if conn is not None and run_id is not None:
-        pinned = pipelines.run_pipelines(conn, [run_id]).get(run_id)
-    if not pinned:
-        return [{**check, "secrets": secrets}
-                for check in current_checks(project) if check["after"] == after]
+    if pinned is None:
+        if conn is not None and run_id is not None:
+            pinned = pipelines.run_pipelines(conn, [run_id]).get(run_id)
+        if not pinned:
+            return [{**check, "secrets": secrets}
+                    for check in current_checks(project) if check["after"] == after]
     stages = [stage for stage in pinned.get("stages", []) if "after" in stage]
     raw, held = record.pinned_raw_checks(conn, run_id) or ((), frozenset())
     if len(raw) == len(stages):

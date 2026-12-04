@@ -5,6 +5,7 @@ from contextlib import ExitStack, nullcontext
 from unittest.mock import patch
 
 import store
+import store.pipelines
 import store.read
 from holophyte.agents import agent_output, review_workspace, roles
 from holophyte.babysit import babysitter
@@ -296,6 +297,9 @@ class WorkingTimeTests(SweepTestCase):
                 with self.subTest(controller=function.__name__):
                     # These are independent controller calls, not one loop path.
                     run = self.a_run(phase=phase)
+                    store.pipelines.pin_pipeline(
+                        self.conn, run, 'Holophyte standard',
+                        {'format': 1, 'stages': []})
                     values['run_id'] = run
                     responses[:] = outputs
                     before = len(calls)

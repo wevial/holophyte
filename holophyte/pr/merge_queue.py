@@ -1,3 +1,4 @@
+import contextlib
 from time import monotonic
 from urllib.parse import quote
 
@@ -5,7 +6,7 @@ import store
 from holophyte.config.config_tables import merge_config
 from holophyte.loop.gates import InfraFailure
 from holophyte.loop.stop import stop_if_requested
-from holophyte.pr import github, pr_status
+from holophyte.pr import github, pr_activity, pr_status
 from holophyte.redact import safe_print as print
 
 ENQUEUE_MUTATION = """
@@ -389,12 +390,27 @@ def land_through_queue(target, conn, run_id, pull, sha):
 
 def verified_merge(project, conn, run_id, provider, task_id, issue_id, branch,
                    wt, sha, beat_s, pull, reviewed, verified, verify_cmd,
-                   contracts, ticket, budget_min, retry_conflicts):
-    from holophyte.loop.merge_gate import _merge_gate
+                   contracts, ticket, budget_min, retry_conflicts,
+                   exempt_checks=False):
+    from holophyte.loop.merge_gate import (
+        _gate_lock,
+        _merge_gate,
+        _pinned_has_required_checks,
+        _require_checks_pin,
+    )
     from holophyte.pr.pullrequest import _merge_pr
+    pinned = _require_checks_pin(
+        conn, run_id, provider, task_id, branch, wt, sha)
     if sha != verified:
-        _merge_gate(project, conn, run_id, provider, task_id, issue_id, branch,
-                    wt, beat_s, sha, verify_cmd, contracts, ticket, budget_min,
-                    sync_main=False)
+        run_checks = not exempt_checks and _pinned_has_required_checks(pinned)
+        lock = (_gate_lock(project, conn, run_id, provider, task_id, branch,
+                           sha, beat_s)
+                if run_checks else contextlib.nullcontext())
+        with lock:
+            _merge_gate(project, conn, run_id, provider, task_id, issue_id,
+                        branch, wt, beat_s, sha, verify_cmd, contracts, ticket,
+                        budget_min, sync_main=False, run_checks=run_checks)
+        if not exempt_checks:
+            pr_activity.record_checks_gate(conn, run_id, "clear", sha)
     return _merge_pr(project, conn, run_id, provider, task_id, branch, wt, sha,
                      beat_s, pull, reviewed=reviewed, retry_conflicts=retry_conflicts)

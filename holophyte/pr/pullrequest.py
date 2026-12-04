@@ -59,13 +59,17 @@ def _resume_on_pr(run, carried, verify_cmd, contracts, body, criteria=()):
                          f" not babysitting {url}")
     sha = _sync_branch_from_origin(project, conn, run_id, provider, task_id,
                                    branch, wt, url, reviewed)
+    synced_moved = sha != carried.sha
     with store.transaction(conn):
         store.set_pull_request(conn, run_id, url, carried.sha)
+        if synced_moved:
+            pr_activity.record_checks_gate(conn, run_id, "pending", sha)
         store.record_event(conn, run_id, "pull_request",
                            f"resuming run {carried.run_id}'s candidate {branch}"
                            f" at {sha[:12]} on {url}"
                            + (" after an approval" if carried.approved
                               else " for another babysit pass"))
+    needs_checks = synced_moved or pr_activity.checks_pending(conn, run_id)
     print(f"[holo2] {task_id}: candidate {branch} is open as {url};"
           " babysitting it")
     beat_s = sweep_config(project).heartbeat_stale_ms / 2000
@@ -82,6 +86,7 @@ def _resume_on_pr(run, carried, verify_cmd, contracts, body, criteria=()):
         run, beat_s, ticket,
         verify_cmd, contracts, criteria, approved=carried.approved,
         reviewed=reviewed, verified=None, just_pushed=pushed,
+        needs_checks=needs_checks,
         fix_note=None if not note or note.startswith(pr_activity.WAKE_NOTE)
         else note)
     return run_state.land(run, True)
@@ -403,21 +408,82 @@ def _opens_draft(project, wt):
     return merge.pr_draft is True
 
 
+def _expect_branch_sha(target, branch, expected, when):
+    current = sh(["git", "rev-parse", "--verify",
+                  f"refs/heads/{branch}^{{commit}}"], target.path)
+    if current != expected:
+        raise RunFailure(
+            f"{branch} moved from {expected[:12]} to {current[:12]} {when};"
+            " branch preserved, nothing pushed", "verify")
+
+
+def _prepare_push(target, branch, notes, sha):
+    from holophyte.commit_hygiene import strip_attribution
+    from holophyte.environment_git import refuse_environment_history
+    from holophyte.pr.capture_files import untrack_capture_files
+
+    expected = None
+    if sha is not None:
+        expected = sh(["git", "rev-parse", "--verify", f"{sha}^{{commit}}"],
+                      target.path)
+        _expect_branch_sha(target, branch, expected, "before push")
+    strip_attribution(target, target.path, branch)
+    untrack_capture_files(target, branch)
+    note_privacy.withhold_history(target.path, branch, notes)
+    if expected is not None:
+        _expect_branch_sha(target, branch, expected, "during push cleanup")
+        refuse_environment_history(target, branch, action="push",
+                                   commit=expected)
+        if leaks := leak_guard.branch_leaks(target, target.path, expected):
+            raise leak_guard.PrivateMatch(
+                f"branch {branch}", leaks, "branch preserved, nothing pushed")
+        return expected
+    checked = refuse_environment_history(target, branch, action="push")
+    if checked != branch:
+        if leaks := leak_guard.branch_leaks(target, target.path, checked):
+            raise leak_guard.PrivateMatch(
+                f"branch {branch}", leaks, "branch preserved, nothing pushed")
+    else:
+        leak_guard.refuse_private_history(target, branch)
+    return checked
+
+
+def _push_notes(conn, run_id, notes, regate=None, sha=None):
+    fresh = note_privacy.private_texts(conn, run_id)
+    if notes is None:
+        return fresh, sha
+    merged = tuple(dict.fromkeys((*notes, *fresh)))
+    if merged == notes:
+        return notes, sha
+    if regate is not None:
+        return regate(merged)
+    return merged, sha
+
+
 def _push_and_open(project, conn, run_id, branch, title, text, beat_s,
-                   draft=False):
+                   draft=False, notes=None, regate=None, sha=None):
     """The caller holds the merge lock a claim's fetch of these refs takes."""
     if conn is not None and run_id is not None:
         store.record_event(conn, run_id, "pull_request",
                            f"pushing {branch} to {github.REMOTE} and opening its"
                            " pull request")
     adopted = False
-    notes = note_privacy.private_texts(conn, run_id)
+    notes, sha = _push_notes(conn, run_id, notes, regate, sha)
     title = note_privacy.withhold(title, notes)
     text = note_privacy.withhold(text, notes)
     leak_guard.refuse_private_text(project, pull_request_title=title,
                                    pull_request_body=text)
+    if sha is not None:
+        current = sh(["git", "rev-parse", f"refs/heads/{branch}"], project.path)
+        if current != sha:
+            raise RunFailure(
+                f"{branch} moved from gated {sha[:12]} to {current[:12]}"
+                " before push", "verify")
     with heartbeat_while(conn, run_id, beat_s):
-        github.push_branch(project, branch, notes=notes)
+        if sha is None:
+            github.push_branch(project, branch, notes=notes)
+        else:
+            github.push_branch(project, branch, notes=notes, sha=sha)
         print(f"[holo2] pushed {branch} to {github.REMOTE}")
         # `gh pr create` refuses a branch already open as a PR: adopt it.
         url = github.open_pull_request(project, branch)
@@ -437,6 +503,7 @@ def _push_and_open(project, conn, run_id, branch, title, text, beat_s,
                 if adopted else f"pull request open: {url}")
             # The PR is the run's `prUrl` from now, even for a run that never parks.
             store.set_pull_request(conn, run_id, url)
+            pr_activity.record_checks_gate(conn, run_id, "clear", sha)
     with heartbeat_while(conn, run_id, beat_s):
         written = _adopt_evidence(project, url, text, notes) if adopted else text
         pull = pr_status.parse_pr_url(url)

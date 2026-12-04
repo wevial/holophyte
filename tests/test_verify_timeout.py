@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import store
+import store.pipelines
 import store.tickets
 from holophyte.babysit import babysitter
 from holophyte.config.project import Project
@@ -96,6 +97,8 @@ class TicketVerifyTimeoutTests(unittest.TestCase):
         project, conn, run_id = (self.open_project_after_reproduction
                                  if after_reproduction
                                  else self.open_project)(timeout_sec)
+        store.pipelines.pin_pipeline(
+            conn, run_id, "Holophyte standard", {"format": 1, "stages": []})
         for phase in ("verifying", "reviewing"):
             store.set_phase(conn, run_id, phase)
         out = io.StringIO()
