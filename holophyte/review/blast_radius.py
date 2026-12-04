@@ -33,9 +33,17 @@ DECLARED_RE = re.compile(
     r"(?:[—–:-]+[ \t]*)?(.*?)[*`_ \t]*$", re.IGNORECASE | re.MULTILINE)
 IMPORT_RE = re.compile(r"^\s*import\s+(.+)$")
 FROM_RE = re.compile(r"^\s*from\s+([\w.]+)\s+import\s+(.+)$")
-OPEN_FROM_RE = re.compile(r"^\s*from\s+([^\s#]+)\s+import\s*(\(.*)$")
+OPEN_FROM_RE = re.compile(
+    r"^\s*from(?:"
+    r"\s*((?:\.\s*)+(?:[^\s.#]+(?:\s*\.\s*[^\s.#]+)*\s+)?)"
+    r"|\s+([^\s.#]+(?:\s*\.\s*[^\s.#]+)*)\s+"
+    r")import\s*(\(.*)$"
+)
 ASCII_MODULE_RE = re.compile(r"[A-Za-z0-9_.]+")
-IMPORT_LINE = b"(^(\xef\xbb\xbf)?|\r)[[:space:]]*(import|from)[[:space:]]"
+IMPORT_LINE = (
+    b"(^(\xef\xbb\xbf)?|\r)[[:space:]]*"
+    b"(import[[:space:]]|from([[:space:]]|\\.))"
+)
 _INTERP_START = {tok for name in ("FSTRING_START", "TSTRING_START")
                  if (tok := getattr(tokenize, name, None)) is not None}
 _INTERP_END = {tok for name in ("FSTRING_END", "TSTRING_END")
@@ -116,11 +124,16 @@ def imported(line, source):
     return _names(found.group(1)) if found else set()
 
 
-def _open_from_module(line):
+def _open_from_parts(line):
     if not (found := OPEN_FROM_RE.match(line)):
         return None
-    head = found.group(2).split("#", 1)[0]
-    return found.group(1) if ")" not in head else None
+    return re.sub(r"\s+", "", found.group(1) or found.group(2)), found.group(3)
+
+
+def _open_from_module(line):
+    if not (parts := _open_from_parts(line)):
+        return None
+    return parts[0] if ")" not in parts[1].split("#", 1)[0] else None
 
 
 def _decode_blob(data):
@@ -153,11 +166,12 @@ def _read_blobs(root, sha, paths):
 
 
 def _source_lines(text):
-    lines, lf_lines = [], {}
-    for raw_line in io.StringIO(text.replace("\x00", " "), newline="\n"):
-        lf_lines[len(lines) + 1] = raw_line.rstrip("\n")
+    lines, lf_start = [], {}
+    for lf_lineno, raw_line in enumerate(
+            io.StringIO(text.replace("\x00", " "), newline="\n"), 1):
+        lf_start[lf_lineno] = len(lines) + 1
         lines.extend(io.StringIO(raw_line, newline=None))
-    return lines, lf_lines
+    return lines, lf_start
 
 
 def _statement(lines, lineno):
@@ -167,7 +181,10 @@ def _statement(lines, lineno):
         parts.append(before + close)
         if close:
             break
-    return " ".join(parts).replace("(", " (", 1)
+    stmt = " ".join(parts)
+    if parsed := _open_from_parts(stmt):
+        return f"from {parsed[0]} import {parsed[1]}"
+    return stmt.replace("(", " (", 1)
 
 
 def _fstring_quote(text):
@@ -337,21 +354,32 @@ def _record_imports(found, modules, names, source):
             found[modules[module]].add(source)
 
 
+def _queue_open_from(module, line, lineno, index, had_bom, source, modules,
+                     targets, pending):
+    names = (imported(line, source) & modules.keys()
+             if index == 0 and not had_bom else set())
+    if (names or not ASCII_MODULE_RE.fullmatch(module)
+            or _absolute(module, source) in targets):
+        fallback = pending.setdefault(source, {})
+        if names:
+            fallback[int(lineno)] = names
+
+
 def _scan_grep_record(record, modules, targets, found, pending):
     name, _, rest = record.partition(b"\0")
     lineno, _, raw = rest.partition(b"\0")
     source = os.fsdecode(name.partition(b":")[2])
-    if lineno == b"1":
+    had_bom = lineno == b"1" and raw.startswith(b"\xef\xbb\xbf")
+    if had_bom:
         raw = raw.removeprefix(b"\xef\xbb\xbf")
     for index, line in enumerate(raw.decode("utf-8", "replace").split("\r")):
         if lineno.isdigit() and (module := _open_from_module(line)):
-            if (not ASCII_MODULE_RE.fullmatch(module)
-                    or _absolute(module, source) in targets):
-                pending[source] = None
+            _queue_open_from(module, line, lineno, index, had_bom, source,
+                             modules, targets, pending)
         elif index == 0:
             _record_imports(found, modules, imported(line, source), source)
         elif imported(line, source) & modules.keys():
-            pending[source] = None
+            pending.setdefault(source, {})
 
 
 def importers(root, sha, modules):
@@ -368,15 +396,15 @@ def importers(root, sha, modules):
     for record in run.stdout.split(b"\n"):
         _scan_grep_record(record, modules, targets, found, pending)
     for source, text in _read_blobs(root, sha, pending):
-        lines, lf_lines = _source_lines(text)
+        lines, lf_start = _source_lines(text)
         found_lines, reached = _import_lines(lines)
         for lineno in found_lines:
             line = lines[lineno - 1].rstrip("\n")
             stmt = _statement(lines, lineno) if _open_from_module(line) else line
             _record_imports(found, modules, imported(stmt, source), source)
-        for lineno, raw_line in lf_lines.items():
-            if lineno not in reached:
-                _record_imports(found, modules, imported(raw_line, source), source)
+        for lf_lineno, names in pending[source].items():
+            if lf_start.get(lf_lineno) not in reached:
+                _record_imports(found, modules, names, source)
     return found
 
 

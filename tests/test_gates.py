@@ -816,10 +816,12 @@ class ImportingTestsTests(unittest.TestCase):
              'DOC = """\nfrom pkg.a import (\n    VALUE,\n)\n'),
             ("unclosed_fstring_closed_later_before_from_pkg_a",
              'X = f"{1\nfrom pkg.a import (\n    VALUE,\n)\nY = 1}"\n'),
+            ("cr_before_unterminated_triple_and_from_pkg_a",
+             'X = 1\rY = 2\nDOC = """\nfrom pkg.a import (\n    VALUE,\n)\n'),
         )
         for index, (label, source) in enumerate(cases, 1):
             with self.subTest(case=label):
-                self.write("tests/test_a.py", source)
+                (self.wt / "tests/test_a.py").write_bytes(source.encode("utf-8"))
                 self.onto_main()
                 self.change_a(f"1  # touch {index}")
                 ok, out = self.gate()
@@ -827,6 +829,53 @@ class ImportingTestsTests(unittest.TestCase):
                 self.assertIn(
                     "FAILED: tests/test_a.py imports a changed module", out)
                 self.assertIn("SyntaxError", out)
+
+    def test_unterminated_string_with_cr_prefixed_import_keeps_the_gate_green(self):
+        (self.wt / "tests/test_a.py").unlink()
+        for name, content in (
+            ("test_00_unterminated_cr_import",
+             b'DOC = """hello\n\rimport pkg.a\r\n'),
+            ("test_00_unterminated_cr_from",
+             b'DOC = """hello\n\rfrom pkg import a\r\n'),
+            ("test_00_unterminated_cr_open_from",
+             b'DOC = """hello\n\rfrom pkg.a import (\r\n    VALUE,\n)\n'),
+        ):
+            (self.wt / f"tests/{name}.py").write_bytes(content)
+        self.onto_main()
+        self.change_a("1  # touched")
+        ok, out = self.gate()
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), ["test_unrelated"])
+
+    def test_a_relative_multiline_importer_without_space_before_import_fails_the_gate(
+            self):
+        (self.wt / "tests/test_a.py").unlink()
+        self.write("pkg/sub/__init__.py", "")
+        cases = (
+            ("dot_import_space_paren", "pkg/test_relative.py",
+             "from .import (\n    a,\n)"),
+            ("dot_import_paren", "pkg/test_relative.py",
+             "from .import(\n    a,\n)"),
+            ("from_dot_import", "pkg/test_relative.py",
+             "from.import (\n    a,\n)"),
+            ("double_dot_import", "pkg/sub/test_relative.py",
+             "from ..import (\n    a,\n)"),
+        )
+        for index, (label, path, import_stmt) in enumerate(cases, 2):
+            with self.subTest(case=label):
+                for stale in ("pkg/test_relative.py", "pkg/sub/test_relative.py"):
+                    (self.wt / stale).unlink(missing_ok=True)
+                self.write(path, (
+                    f"import unittest\n{import_stmt}\n\n\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_value(self):\n"
+                    "        self.assertEqual(a.VALUE, 1)\n"))
+                self.onto_main()
+                self.change_a(index)
+                ok, out = self.gate()
+                self.assertFalse(ok, out)
+                self.assertIn(f"FAILED: {path} imports a changed module", out)
+                self.assertIn("FAIL: test_value", out)
 
 
 class MergeLockTests(unittest.TestCase):
