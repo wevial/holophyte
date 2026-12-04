@@ -1,4 +1,5 @@
 """A review round's blast-radius tier: set from the diff, raised, never lowered."""
+import bisect
 import codecs
 import fnmatch
 import io
@@ -46,6 +47,7 @@ ASCII_MODULE_RE = re.compile(r"[A-Za-z0-9_.]+")
 _PAREN_TOKEN_RE = re.compile(
     r"[ \t\f]+|#[^\n]*|\\(?:\n)?|[(),;\n]|[^ \t\f\n#(),;\\]+"
 )
+_LEADING_WS_RE = re.compile(r"\s*")
 IMPORT_LINE = (
     b"(^(\xef\xbb\xbf)?|\r)[[:space:]]*"
     b"(import[[:space:]]|from([[:space:]]|\\.))"
@@ -401,29 +403,34 @@ def _recover_scan(lines, offset, col, prefix_len, cursor, last_end, err, fstring
     return max(cursor, offset + 1), 0, _unterminated_prefix(fstrings)
 
 
-def _record_reached(reached, offset, col, prefix, token, fstrings):
-    if (token.start >= token.end
-            or token.type in (tokenize.DEDENT, tokenize.ENDMARKER,
-                              tokenize.ERRORTOKEN)
-            or (fstrings and token.type not in _STRING_TOKENS)):
+def _record_string(spans, offset, col, prefix_len, token):
+    if token.type not in _STRING_TOKENS or token.start >= token.end:
         return
-    start_line = offset + token.start[0]
-    trailing = token.end[1] == 0 and token.end[0] > token.start[0]
-    end_line = offset + token.end[0] - trailing
-    if (col or prefix) and token.start[0] == 1:
-        start_line += 1
-    if start_line > end_line:
-        return
-    for lineno in range(start_line, end_line):
-        reached[lineno] = float("inf")
-    end_col = (float("inf") if trailing
-               else _file_pos(offset, col, len(prefix), *token.end)[1])
-    reached[end_line] = max(reached.get(end_line, 0), end_col)
+    start_idx, start_col = _file_pos(offset, col, prefix_len, *token.start)
+    end_idx, end_col = _file_pos(offset, col, prefix_len, *token.end)
+    start, end = (start_idx + 1, start_col), (end_idx + 1, end_col)
+    if start < end:
+        spans.append((start, end))
 
 
-def _scan_imports(lines, offset, col, prefix, found, reached):
+def _merge_spans(spans):
+    merged = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _covered_by_string(pos, spans):
+    index = bisect.bisect_right(spans, pos, key=lambda span: span[0]) - 1
+    return index >= 0 and spans[index][0] <= pos < spans[index][1]
+
+
+def _scan_imports(lines, offset, col, prefix, found, string_spans):
     cursor, fstrings, last_end = offset, [], (offset, col)
-    prefix_len = len(prefix)
+    prefix_len, checked_line, first_col = len(prefix), 0, -1
 
     def readline():
         nonlocal cursor
@@ -440,15 +447,18 @@ def _scan_imports(lines, offset, col, prefix, found, reached):
         for token in tokenize.generate_tokens(readline):
             last_end = _file_pos(offset, col, prefix_len, *token.end)
             _track_fstring(fstrings, token)
-            _record_reached(reached, offset, col, prefix, token, fstrings)
+            _record_string(string_spans, offset, col, prefix_len, token)
             if (token.type == tokenize.NAME
                     and token.string in ("from", "import")
                     and not fstrings
-                    and not ((col or prefix) and token.start[0] == 1)
-                    and not token.line[:token.start[1]].strip()
-                    and token.line[token.end[1]:token.end[1] + 1]
-                    in (" ", "\t", "\f", "\\", ".")):
-                found.add(offset + token.start[0])
+                    and not ((col or prefix) and token.start[0] == 1)):
+                if token.start[0] != checked_line:
+                    checked_line = token.start[0]
+                    first_col = _LEADING_WS_RE.match(token.line).end()
+                if (token.start[1] == first_col
+                        and token.line[token.end[1]:token.end[1] + 1]
+                        in (" ", "\t", "\f", "\\", ".")):
+                    found[offset + token.start[0]] = token.start[1]
     except (tokenize.TokenError, SyntaxError) as err:
         return _recover_scan(
             lines, offset, col, prefix_len, cursor, last_end, err, fstrings)
@@ -456,11 +466,11 @@ def _scan_imports(lines, offset, col, prefix, found, reached):
 
 
 def _import_lines(lines):
-    found, reached, offset, col, prefix = set(), {}, 0, 0, ""
+    found, string_spans, offset, col, prefix = {}, [], 0, 0, ""
     while offset < len(lines):
         offset, col, prefix = _scan_imports(
-            lines, offset, col, prefix, found, reached)
-    return found, reached
+            lines, offset, col, prefix, found, string_spans)
+    return found, string_spans
 
 
 def _record_imports(found, modules, names, source):
@@ -505,16 +515,21 @@ def _pin_revision(root, sha):
 
 def _scan_blob(source, pieces, modules, fallback, found):
     lines, lf_start = _source_lines(pieces)
-    found_lines, reached = _import_lines(lines)
+    found_lines, string_spans = _import_lines(lines)
     ordered = sorted(found_lines)
     for lineno, next_lineno in zip(ordered, (*ordered[1:], len(lines) + 1)):
         line = lines[lineno - 1].rstrip("\n")
         names = (_statement_imports(lines, lineno, source, next_lineno - 1)
                  if _open_from_module(line) else imported(line, source))
         _record_imports(found, modules, names, source)
+    if not fallback:
+        return
+    covered = _merge_spans(string_spans)
     for lf_lineno, names in fallback.items():
         pos = lf_start.get(lf_lineno)
-        if pos is None or reached.get(pos[0], 0) <= pos[1]:
+        if (pos is None
+                or not (pos[1] <= found_lines.get(pos[0], -1)
+                        or _covered_by_string(pos, covered))):
             _record_imports(found, modules, names, source)
 
 

@@ -851,6 +851,8 @@ class ImportingTestsTests(unittest.TestCase):
              'X = f"{1\nfrom pkg.a import (\n    VALUE,\n)\nY = 1}"\n'),
             ("cr_before_unterminated_triple_and_from_pkg_a",
              'X = 1\rY = 2\nDOC = """\nfrom pkg.a import (\n    VALUE,\n)\n'),
+            ("indent_and_vtab_before_from_pkg_a",
+             'if True:\n \x0bfrom pkg.a import (\n    VALUE,\n)\n'),
         )
         for index, (label, source) in enumerate(cases, 1):
             with self.subTest(case=label):
