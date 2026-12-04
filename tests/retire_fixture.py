@@ -19,12 +19,10 @@ from holophyte.loop.retire import SUBJECT  # noqa: E402
 TRIMMED = "[trim]\nbudget_min = 1\n"
 
 
-def unittest_module(cls, *names, helper=False):
-    head = "import unittest\n\n\n" + ("def value():\n    return 1\n\n\n"
-                                       if helper else "")
-    body = "".join(f"    def {name}(self):\n        self.assertTrue("
-                   f"{'value()' if helper else 'True'})\n\n" for name in names)
-    return f"{head}class {cls}(unittest.TestCase):\n{body}"
+def unittest_module(cls, *names):
+    body = "".join(f"    def {name}(self):\n        self.assertTrue(True)\n\n"
+                   for name in names)
+    return f"import unittest\n\n\nclass {cls}(unittest.TestCase):\n{body}"
 
 
 class Files:

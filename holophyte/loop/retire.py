@@ -37,8 +37,7 @@ from holophyte.review.reply_parsing import (
     _JS_TITLE,
     test_references,
 )
-from holophyte.stages import checks
-from holophyte.stages import record as stage_record
+from holophyte.stages import checks, record
 
 SUBJECT = "retire: run-added tests"
 NO_CANDIDATE = "no run-added test outside the protected set"
@@ -253,7 +252,7 @@ def _retire_green(project, conn, run_id, beat_s, wt, base_sha, verify_cmd,
     if not _green(project, conn, run_id, beat_s, wt, verify_cmd, contracts):
         return "verify was red at the retire commit"
     findings = []
-    stage_record.checks_guarded(conn, run_id, lambda: findings.extend(
+    record.checks_guarded(conn, run_id, lambda: findings.extend(
         checks.run_required(project, conn, run_id, beat_s, wt, base_sha,
                             _head(wt), retire=True)))
     if not findings:
