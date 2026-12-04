@@ -115,9 +115,7 @@ export function Overview() {
   const hostBases = new Set(view.hosts.map((host) => host.base));
   const kept = !loaded || mergedReady || since == null
     ? []
-    : lastMerged.current
-        .filter((row) => row.ended_ms >= since && (row.daemon == null || hostBases.has(row.daemon)))
-        .slice(0, mergedLimit);
+    : lastMerged.current.filter((row) => row.ended_ms >= since && (row.daemon == null || hostBases.has(row.daemon))).slice(0, mergedLimit);
   const visibleMerged = loaded ? (mergedReady ? displayed : kept) : [];
   useLayoutEffect(() => {
     lastMerged.current = visibleMerged;
@@ -211,11 +209,7 @@ export function Overview() {
             >
               <MergedRows rows={visibleMerged} colours={colours} now={view.now} />
               {mergedReady && more > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setMergedPage({ key: scopeKey, limit: mergedLimit + MERGED_PAGE_SIZE })}
-                  className="self-start cursor-pointer px-2.5 py-2.5 font-sans text-[13px] text-ink-2 hover:text-ink"
-                >
+                <button type="button" onClick={() => setMergedPage({ key: scopeKey, limit: mergedLimit + MERGED_PAGE_SIZE })} className="self-start cursor-pointer px-2.5 py-2.5 font-sans text-[13px] text-ink-2 hover:text-ink">
                   Show more
                 </button>
               )}

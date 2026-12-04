@@ -826,28 +826,22 @@ test("pointing at or focusing an unpicked range prefetches its /shipped queries 
 });
 
 test("with fourteen merges today, Merged lists the ten newest with a 4 more link and Show more button, and pressing Show more lists all fourteen newest first and removes both", async () => {
-  const order = [4, 11, 1, 14, 7, 2, 13, 9, 5, 12, 3, 10, 6, 8];
-  const merges = order.map((n) => merged(100 + n, `DEMO-${100 + n}`, NOW - (15 - n) * 10 * MINUTE));
+  const merges = [4, 11, 1, 14, 7, 2, 13, 9, 5, 12, 3, 10, 6, 8].map((n) => merged(100 + n, `DEMO-${100 + n}`, NOW - (15 - n) * 10 * MINUTE));
   await mount("#/", fleet({ items: [], shipped: merges }, { items: [] }));
 
-  const region = mergedRegion();
-  const list = within(region).getByRole("list", { name: "Merged runs" });
-  const showMore = within(region).getByRole("button", { name: "Show more" });
+  const region = within(mergedRegion());
   expect(mergedTickets()).toEqual(ticketSeq("DEMO", 114, 10, -1));
-  expect(within(region).getByRole("link", { name: "4 more" })).toBeTruthy();
-  expect(list.compareDocumentPosition(showMore) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(region.getByRole("link", { name: "4 more" })).toBeTruthy();
+  expect(region.getByRole("list", { name: "Merged runs" }).compareDocumentPosition(region.getByRole("button", { name: "Show more" })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
   await clickShowMore();
   expect(mergedTickets()).toEqual(ticketSeq("DEMO", 114, 14, -1));
-  expect(within(region).queryByRole("button", { name: "Show more" })).toBeNull();
-  expect(within(region).queryByRole("link", { name: /more$/ })).toBeNull();
+  expect(region.queryByRole("button", { name: "Show more" })).toBeNull();
+  expect(region.queryByRole("link", { name: /more$/ })).toBeNull();
 });
 
 test("with twenty-five merges in 7d, Show more reveals ten at a time, and picking Today or another project resets Merged to ten rows", async () => {
-  const todayHolo = mergesOn(101, "HOLO", 12, on(14, 14, 40));
-  const earlierCroton = mergesOn(201, "CROTON", 8, on(12, 16, 0));
-  const earlierHolo = mergesOn(120, "HOLO", 5, on(11, 15, 0));
-  await mountWeek("#/", weekFleet({ [DEMO]: [[...todayHolo, ...earlierHolo]], [WRITER]: [earlierCroton] }));
+  await mountWeek("#/", weekFleet({ [DEMO]: [[...mergesOn(101, "HOLO", 12, on(14, 14, 40)), ...mergesOn(120, "HOLO", 5, on(11, 15, 0))]], [WRITER]: [mergesOn(201, "CROTON", 8, on(12, 16, 0))] }));
 
   const firstTen = ticketSeq("HOLO", 101, 10);
   await pickMergedRange("7d");
