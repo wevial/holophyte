@@ -347,9 +347,7 @@ def chain_criteria(judgements):
 
 
 def run_rounds(conn, project, run_id, judgements=None):
-    from holophyte.redact import project_scope
-    with project_scope(project.config_path):
-        merge = merge_config(project)
+    merge = merge_config(project)
     bot_logins = merge.bot_authors + merge.bot_logins
     if judgements is None:
         judgements = store.read.criteria_events(conn, [run_id])
