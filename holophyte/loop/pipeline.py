@@ -235,12 +235,12 @@ def _merge_stage(run, beat_s, sha, rnd, ticket, verify_cmd, contracts, body,
                                   issue_url)
         with _gate_lock(project, conn, run_id, provider, task_id, branch, sha,
                         beat_s):
-            sha, notes = _gate_pr_under_lock(
+            sha, notes, regate = _gate_pr_under_lock(
                 project, conn, run_id, provider, task_id, issue_id, branch, wt,
                 beat_s, sha, verify_cmd, contracts, ticket, budget_min)
             url = _push_and_open(project, conn, run_id, branch, title, text,
                                  beat_s, _opens_draft(project, wt),
-                                 notes=notes)
+                                 notes=notes, regate=regate)
         sha = sh(["git", "rev-parse", branch], wt)
     else:
         with _gate_lock(project, conn, run_id, provider, task_id, branch, sha,

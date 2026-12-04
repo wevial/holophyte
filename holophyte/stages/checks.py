@@ -74,7 +74,7 @@ def run_required(project, conn, run_id, beat_s, wt, base_sha, sha, *,
                 project, conn, run_id, beat_s, wt, base_sha, sha, check,
                 detail, findings, record_skip=False,
                 current_only=True)) is record.REFUSED:
-            missed.append(check["id"])
+            missed.append(outbound(check["id"], check.get("secrets", ())))
     return findings
 
 

@@ -121,12 +121,12 @@ def _resume_at_merge_gate(run, carried, verify_cmd,
                                   lead=tests_only_line(conn, carried.run_id))
         with _gate_lock(project, conn, run_id, provider, task_id, branch, sha,
                         beat_s):
-            sha, notes = _gate_pr_under_lock(
+            sha, notes, regate = _gate_pr_under_lock(
                 project, conn, run_id, provider, task_id, issue_id, branch, wt,
                 beat_s, sha, verify_cmd, contracts, ticket, budget_min)
             url = _push_and_open(project, conn, run_id, branch, title, text,
                                  beat_s, _opens_draft(project, wt),
-                                 notes=notes)
+                                 notes=notes, regate=regate)
         sha = sh(["git", "rev-parse", branch], wt)
     else:
         with _gate_lock(project, conn, run_id, provider, task_id, branch, sha,
@@ -415,41 +415,59 @@ def _gate_pr_under_lock(project, conn, run_id, provider, task_id, issue_id,
                         branch, wt, beat_s, sha, verify_cmd, contracts,
                         ticket, budget_min):
     gated, notes = None, private_texts(conn, run_id)
-    while True:
-        cleaned = _clean_pr_head(project, conn, run_id, beat_s, wt, branch,
-                                 notes)
-        if cleaned != sha:
-            _, sha = _merge_gate(project, conn, run_id, provider, task_id,
-                                 issue_id, branch, wt, beat_s, cleaned,
-                                 verify_cmd, contracts, ticket, budget_min,
-                                 sync_main=False)
-            gated = sha
-        elif gated != sha:
-            _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
-                         beat_s, False, sha)
-            gated = sha
-        fresh = private_texts(conn, run_id)
-        if fresh == notes:
-            return sha, notes
-        notes = fresh
+
+    def stabilize(current):
+        nonlocal sha, gated, notes
+        notes = current
+        while True:
+            cleaned = _clean_pr_head(project, conn, run_id, beat_s, wt, branch,
+                                     notes)
+            if cleaned != sha:
+                _, sha = _merge_gate(project, conn, run_id, provider, task_id,
+                                     issue_id, branch, wt, beat_s, cleaned,
+                                     verify_cmd, contracts, ticket, budget_min,
+                                     sync_main=False)
+                gated = sha
+            elif gated != sha:
+                _gate_checks(project, conn, run_id, provider, task_id, branch,
+                             wt, beat_s, False, sha)
+                gated = sha
+            fresh = tuple(dict.fromkeys((*notes, *private_texts(conn, run_id))))
+            if fresh == notes:
+                return notes
+            notes = fresh
+
+    stabilize(notes)
+    return sha, notes, stabilize
 
 
 def _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
                  beat_s, synced, sha):
     if not _has_required_checks(project, conn, run_id):
         return
-    findings = []
-    record.checks_guarded(conn, run_id, lambda: findings.extend(
+    findings, incomplete = [], []
+    done = record.checks_guarded(conn, run_id, lambda: findings.extend(
         checks.run_required(project, conn, run_id, beat_s, wt,
-                            cut_base(wt), sha, gate=True)))
+                            cut_base(wt), sha, incomplete=incomplete,
+                            gate=True)))
     stop_if_requested(conn, run_id, "merge_gate")
-    if not findings:
+    if not findings and done is not record.REFUSED and not incomplete:
         return
-    names = ", ".join(finding["path"] for finding in findings)
-    report = "\n\n".join(finding["message"] for finding in findings)
+    incomplete_note = None
+    if done is record.REFUSED or incomplete:
+        missing = f" ({', '.join(incomplete)})" if incomplete else ""
+        incomplete_note = f"required checks did not complete{missing}"
+    if findings:
+        names = ", ".join(finding["path"] for finding in findings)
+        parts = [finding["message"] for finding in findings]
+        if incomplete_note:
+            parts.append(incomplete_note)
+        _fail_gate_verify(conn, run_id, provider, task_id, branch, wt, synced,
+                          sha, f"required check {names}", "\n\n".join(parts),
+                          f"; {findings[0]['title']}")
     _fail_gate_verify(conn, run_id, provider, task_id, branch, wt, synced,
-                      sha, f"required check {names}", report,
-                      f"; {findings[0]['title']}")
+                      sha, "required checks", incomplete_note,
+                      f"; {incomplete_note}")
 
 
 def _end_if_canceled(conn, run_id, provider, task_id):

@@ -255,12 +255,15 @@ def _retire_green(project, conn, run_id, beat_s, wt, base_sha, verify_cmd,
     done = record.checks_guarded(conn, run_id, lambda: findings.extend(
         checks.run_required(project, conn, run_id, beat_s, wt, base_sha,
                             _head(wt), incomplete=incomplete, retire=True)))
+    reasons = []
+    if findings:
+        names = ", ".join(finding["path"] for finding in findings)
+        reasons.append(f"required check {names} failed at the retire commit")
     if done is record.REFUSED or incomplete:
-        return "required checks did not complete at the retire commit"
-    if not findings:
-        return None
-    names = ", ".join(finding["path"] for finding in findings)
-    return f"required check {names} failed at the retire commit"
+        missing = f" ({', '.join(incomplete)})" if incomplete else ""
+        reasons.append(
+            f"required checks did not complete{missing} at the retire commit")
+    return "; ".join(reasons) or None
 
 
 def _shape(wt, sha):

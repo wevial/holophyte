@@ -41,9 +41,11 @@ from retire_fixture import (  # noqa: E402
 )
 from test_pipeline_checks import PausingCommit, check_table  # noqa: E402
 
-from holophyte.loop import gates, merge_gate, stop  # noqa: E402
+import store  # noqa: E402
+from holophyte.loop import gates, merge_gate, pipeline, stop  # noqa: E402
 from holophyte.loop.retire import SUBJECT  # noqa: E402
 from holophyte.note_privacy import WITHHELD  # noqa: E402
+from holophyte.pr import pullrequest  # noqa: E402
 from holophyte.stages import checks, record  # noqa: E402
 from store import board as store_board  # noqa: E402
 from store import stories as store_stories  # noqa: E402
@@ -127,8 +129,14 @@ class RetireCheckTests(RetireFixture):
         self.assertTrue(attempts[1][3]["retire"])
 
     def test_a_retire_commit_reverts_when_required_checks_raise(self):
-        with patch.object(checks, "run_required",
-                          side_effect=RuntimeError("checks broken")):
+        real_run_required = checks.run_required
+
+        def fail_at_retire(*args, **kwargs):
+            if kwargs.get("retire"):
+                raise RuntimeError("checks broken")
+            return real_run_required(*args, **kwargs)
+
+        with patch.object(checks, "run_required", side_effect=fail_at_retire):
             self.retired(
                 SOUND_RETIRE,
                 config=TRIMMED + check_table("lint", "implement", ["true"],
@@ -140,8 +148,14 @@ class RetireCheckTests(RetireFixture):
             "SELECT id FROM runEvents WHERE kind = 'stage_record_failed'"))
 
     def test_a_retire_commit_reverts_when_check_configuration_raises(self):
-        with patch.object(checks, "configured",
-                          side_effect=RuntimeError("config unreadable")):
+        real_configured = checks.configured
+
+        def fail_at_retire(*args, **kwargs):
+            if self.git("log", "-1", "--format=%s", BRANCH).strip() == SUBJECT:
+                raise RuntimeError("config unreadable")
+            return real_configured(*args, **kwargs)
+
+        with patch.object(checks, "configured", side_effect=fail_at_retire):
             self.retired(
                 SOUND_RETIRE,
                 config=TRIMMED + check_table("lint", "implement", ["true"],
@@ -149,6 +163,63 @@ class RetireCheckTests(RetireFixture):
 
         self.assert_reverted("did not complete")
         self.assertEqual(self.git("rev-parse", "main^2").strip(), self.approved)
+
+    def test_a_retire_commit_names_failing_check_when_another_check_is_incomplete(self):
+        real_skip_reason = checks.skip_reason
+
+        def fail_second(check, wt, base_sha, sha):
+            if (check["id"] == "other"
+                    and self.git("log", "-1", "--format=%s", sha).strip() == SUBJECT):
+                raise RuntimeError("other check broken")
+            return real_skip_reason(check, wt, base_sha, sha)
+
+        with patch.object(checks, "skip_reason", side_effect=fail_second):
+            self.retired(
+                SOUND_RETIRE,
+                config=(TRIMMED
+                        + check_table(
+                            "lint", "implement",
+                            ["grep -q test_dropped tests/test_copy.py"],
+                            "required")
+                        + check_table("other", "implement", ["true"],
+                                      "required")))
+
+        self.assert_reverted("lint")
+        self.assert_reverted("did not complete")
+        self.assertEqual(self.git("rev-parse", "main^2").strip(), self.approved)
+        attempts = self.check_attempts("lint")
+        self.assertEqual([(sha == self.approved, outcome, edge)
+                          for sha, outcome, edge, _ in attempts],
+                         [(True, "pass", "next"), (False, "fail", "on_fail")])
+        self.assertTrue(attempts[1][3]["retire"])
+
+    def test_a_local_merge_fails_when_gate_check_configuration_raises(self):
+        real_configured = checks.configured
+        fail_config = False
+
+        class AdvanceAndBreakConfig(MainMoves):
+            def play(inner, cwd, turn):
+                nonlocal fail_config
+                fail_config = True
+                return super().play(cwd, turn)
+
+        def broken_at_gate(project, conn, run_id, after):
+            if fail_config:
+                raise RuntimeError("config unreadable")
+            return real_configured(project, conn, run_id, after)
+
+        self.configure(UNTRIMMED + check_table(
+            "post_trim", "trim", ["true"], "required"))
+        with patch.object(checks, "configured", side_effect=broken_at_gate):
+            self.loop(Commit("work", path="app.txt"),
+                      AdvanceAndBreakConfig(self, "sentinel.txt", "ok\n"))
+
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertFalse((self.target / "app.txt").exists())
+        [(failure_text,)] = self.read(
+            "SELECT text FROM ledger WHERE kind = 'failure'")
+        self.assertIn("did not complete", failure_text)
 
     def test_a_trim_required_check_runs_at_the_merge_gate_after_main_sync(self):
         self.configure(UNTRIMMED + check_table(
@@ -633,6 +704,103 @@ class PrGateCheckTests(MergeModeFixture):
         self.assertNotIn(note, pushed_msg)
         attempts = self.stage_attempts("gate_note")
         self.assertEqual(attempts[-1][:3], (pushed, "pass", "next"))
+        self.assertTrue(attempts[-1][3]["gate"])
+
+    def test_a_first_pr_push_fails_when_gate_required_checks_raise(self):
+        bare, push_sh = self.bare_remote()
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "human"\n'
+            + check_table("gate_check", "trim", ["true"], "required",
+                          paths=["late.txt"]))
+        self.fake_route(push_sh=push_sh, states=[self.pr_state()])
+
+        with patch.object(checks, "run_required",
+                          side_effect=RuntimeError("checks broken")):
+            self.loop(
+                Commit("work", path="app.txt"), REQUEST_CHANGES,
+                Commit("add late file", path="late.txt"), APPROVE, Idle(""),
+                provider=self.provider())
+
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertIsNone(self.pushed_branch_sha(bare))
+        [(failure_text,)] = self.read(
+            "SELECT text FROM ledger WHERE kind = 'failure'")
+        self.assertIn("did not complete", failure_text)
+
+    def test_a_note_added_between_gate_and_push_is_withheld_and_re_gated(self):
+        bare, push_sh = self.bare_remote()
+        note = "abort reason carrying private operator guidance at handoff"
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "human"\n'
+            + check_table("gate_check", "trim", ["true"], "required",
+                          paths=["late.txt"]))
+        self.fake_route(push_sh=push_sh, states=[self.pr_state()])
+        before_handoff = []
+
+        def record_abort_at_handoff(project, conn, run_id, branch, *args, **kwargs):
+            before_handoff.append(self.git("rev-parse", branch).strip())
+            store.record_intervention(conn, run_id, "abort", note,
+                                      source="human")
+            return pullrequest._push_and_open(
+                project, conn, run_id, branch, *args, **kwargs)
+
+        with patch.object(pipeline, "_push_and_open", record_abort_at_handoff):
+            self.loop(
+                Commit("work", path="app.txt"), REQUEST_CHANGES,
+                Commit(f"add late file\n\n{note}\n", path="late.txt"),
+                APPROVE,
+                Idle(f"TITLE: Update for {note}\n\nBody mentioning {note}.\n"),
+                provider=self.provider())
+
+        self.assertEqual(self.read("SELECT phase, outcome, prUrl FROM runs"),
+                         [("awaiting_merge_approval", None, self.URL)])
+        body = self.pr_body.read_text()
+        self.assertIn(WITHHELD, body)
+        self.assertNotIn(note, body)
+        pushed = self.pushed_branch_sha(bare)
+        self.assertNotEqual(pushed, before_handoff[0])
+        pushed_msg = subprocess.check_output(
+            ["git", "--git-dir", str(bare), "log", "-1", "--format=%B", pushed],
+            text=True)
+        self.assertIn(WITHHELD, pushed_msg)
+        self.assertNotIn(note, pushed_msg)
+        attempts = self.stage_attempts("gate_check")
+        self.assertEqual(attempts[-1][:3], (pushed, "pass", "next"))
+        self.assertTrue(attempts[-1][3]["gate"])
+
+    def test_a_handoff_note_withholding_failing_a_required_check_blocks_push(self):
+        bare, push_sh = self.bare_remote()
+        note = "abort reason carrying private operator guidance at handoff"
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "human"\n'
+            + check_table(
+                "no_withheld", "trim",
+                ["! git log -1 --format=%B | grep -q 'maintainer note withheld'"],
+                "required", paths=["late.txt"]))
+        self.fake_route(push_sh=push_sh, states=[self.pr_state()])
+
+        def record_abort_at_handoff(project, conn, run_id, branch, *args, **kwargs):
+            store.record_intervention(conn, run_id, "abort", note,
+                                      source="human")
+            return pullrequest._push_and_open(
+                project, conn, run_id, branch, *args, **kwargs)
+
+        with patch.object(pipeline, "_push_and_open", record_abort_at_handoff):
+            self.loop(
+                Commit("work", path="app.txt"), REQUEST_CHANGES,
+                Commit(f"add late file\n\n{note}\n", path="late.txt"),
+                APPROVE, Idle(""), provider=self.provider())
+
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertIsNone(self.pushed_branch_sha(bare))
+        rewritten = self.git("rev-parse", BRANCH).strip()
+        attempts = self.stage_attempts("no_withheld")
+        self.assertEqual(attempts[-1][:3], (rewritten, "fail", "on_fail"))
         self.assertTrue(attempts[-1][3]["gate"])
 
 
