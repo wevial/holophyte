@@ -179,6 +179,19 @@ class CoveringFixRoundTests(cases.BabysitHelpers, MergeModeFixture):
 
         self.assertIn(f"Fix {CONTRACT_PATH}:12 \u2014 {code_message}", note)
 
+    def test_json_code_message_preserves_first_line_indentation_in_fix_note(self):
+        code_message = (
+            "    const contract = await loadContract(id);\n"
+            "    if (!contract) return notFound();")
+        desc = "The pull request summary omits the contract route."
+        _, note = self.json_fix_note(
+            code_finding(code_message),
+            {"path": None, "line": None, "severity": "p2", "category": "docs",
+             "target": "description", "message": desc})
+
+        self.assertIn(f"Fix {CONTRACT_PATH}:12 \u2014 {code_message}", note)
+        self.assertNotIn(desc, note)
+
     def test_json_covering_review_repeats_a_legacy_parsed_sole_finding(self):
         loader = code_finding("drops the empty-input default.",
                               "src/loader.py", 4)

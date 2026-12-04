@@ -24,6 +24,7 @@ from holophyte.babysit.description_review import (  # noqa: E402
     description_findings,
     round_description_findings,
 )
+from holophyte.loop import stuck_review  # noqa: E402
 from holophyte.loop.runs import record_round  # noqa: E402
 from holophyte.review.json_reply import read_reply  # noqa: E402
 
@@ -230,6 +231,30 @@ class RoundReplyTests(ServeTestCase):
         self.assertTrue(finding["path"].startswith("(unparsed):"), finding)
         self.assertEqual(finding["severity"], "p2")
         self.assertIn("VERDICT: REQUEST_CHANGES", finding["message"])
+
+    def test_pathless_json_findings_share_normalized_key_and_keep_messages(self):
+        linked = "Violates the [retry contract](https://example.test/retry)."
+        plain = "Violates the retry contract (https://example.test/retry)."
+        for rnd, message in ((2, linked), (3, plain)):
+            reply, _ = read_reply(json_reply(
+                ("C1", "met", "requeued", "tests/test_a.py::T::test_one"),
+                ("C2", "met", "names it", "tests/test_b.py::T::test_two"),
+                findings=[{"path": None, "line": None, "severity": "p2",
+                           "category": "correctness", "target": "code",
+                           "message": message}]))
+            self.record(rnd, reply)
+
+        rounds = store.read.rounds_of(self.conn, self.run)
+        first = json.loads(rounds[1].findings)
+        second = json.loads(rounds[2].findings)
+        self.assertEqual(first[0]["message"], linked)
+        self.assertEqual(second[0]["message"], plain)
+        self.assertTrue(first[0]["path"].startswith("(unparsed):"), first[0])
+        self.assertEqual(first[0]["path"], second[0]["path"])
+        self.assertEqual(store.findings_overlap(first, second), 1.0)
+        repeated = stuck_review.repeats(self.conn, self.run, 0.8)
+        self.assertIsNotNone(repeated)
+        self.assertEqual(repeated[0], (2, 3, 1.0))
 
 
 class ReplyColumnMigrationTests(unittest.TestCase):

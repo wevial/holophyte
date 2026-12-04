@@ -26,6 +26,7 @@ TOKEN_COUNT_TAIL_RE = re.compile(r"\s*(?:tokens used\s+[\d,]+\s*)?")
 MD_LINK_RE = re.compile(r"(`[^`]*`)|\[([^\]\n]*)\]\(([^)\s]+)\)")
 
 LINE_BREAK_RE = re.compile(r"[ \t]*[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]+[ \t]*")
+LINE_END_RE = re.compile(r"\r\n?|[\v\f\x1c-\x1e\x85\u2028\u2029]")
 
 UNPLACED = "[unplaced](#)"
 
@@ -184,7 +185,7 @@ def kept_line(text):
 
 
 def kept_message(text):
-    return "\n".join((text or "").splitlines()).strip()
+    return LINE_END_RE.sub("\n", text or "")
 
 
 def candidate_path(path):
@@ -316,7 +317,7 @@ def stored_findings(findings):
         message = kept_message(finding["message"])
         path = (DESCRIBED if finding["target"] == "description" else
                 candidate_path(kept_line(finding["path"])))
-        entry = {"path": path or unparsed_path(message),
+        entry = {"path": path or unparsed_path(message_line(finding["message"])),
                  "severity": finding["severity"], "message": message,
                  "category": finding["category"],
                  "target": finding["target"]}

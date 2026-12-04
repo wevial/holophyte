@@ -84,9 +84,13 @@ def _pop_match(pool, predicate):
     return False
 
 
+def _single_description(finding):
+    return finding.get("target") == "description" and "raised_by" not in finding
+
+
 def _paired(later, earlier):
     """The later findings that repeat an earlier one, paired one to one."""
-    left = [(_pair_identity(finding), finding.get("target") == "description")
+    left = [(_pair_identity(finding), _single_description(finding))
             for finding in earlier if _code(finding)]
     codes = [finding for finding in later if _code(finding)]
     paired = set()
@@ -95,7 +99,7 @@ def _paired(later, earlier):
         if _pop_match(left, lambda each: each[0] == identity):
             paired.add(n)
     for n, finding in enumerate(codes):
-        if n in paired or finding.get("target") == "description":
+        if n in paired or _single_description(finding):
             continue
         key = _key(finding)
         if _pop_match(left, lambda each: not each[1] and each[0][:3] == key):
