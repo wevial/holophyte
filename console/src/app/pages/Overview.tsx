@@ -7,7 +7,7 @@ import { DayLog } from "../components/DayLog";
 import { FocusCard, useOpenEntry } from "../components/FocusCard";
 import { BAND_HEIGHT_PX } from "../components/Haze";
 import { Hint } from "../components/Hint";
-import { MergedRows, SHOWN_MERGES } from "../components/MergedRows";
+import { MERGED_PAGE_SIZE, MergedRows } from "../components/MergedRows";
 import { FirstLoad, Notices } from "../components/Notices";
 import { PullRequestGlyph, waitingRows, WaitingRows } from "../components/PrLane";
 import { laneGroups, liveRuns, RunningRows, WorkerDots, witnessLines } from "../components/RunLane";
@@ -86,6 +86,10 @@ export function Overview() {
   const deps = useContext(PollDepsContext);
   const client = useQueryClient();
   const [range, setRange] = useState<MergedRange>("today");
+  const scopeKey = `${range}\0${view.project == null ? "" : `p:${view.project}`}`;
+  const [mergedPage, setMergedPage] = useState({ key: scopeKey, limit: MERGED_PAGE_SIZE });
+  if (mergedPage.key !== scopeKey) setMergedPage({ key: scopeKey, limit: MERGED_PAGE_SIZE });
+  const mergedLimit = mergedPage.key === scopeKey ? mergedPage.limit : MERGED_PAGE_SIZE;
   const picked = MERGED_RANGES.find((option) => option.value === range) ?? MERGED_RANGES[0];
   const since = rangeSince(picked.value, view.now);
   const log = useDayLedger(view.hosts, view.now, deps);
@@ -106,18 +110,20 @@ export function Overview() {
   const shown = (count: number) => (loaded ? count : undefined);
   const merged = since == null ? view.mergedToday : ranged.rows;
   const mergedReady = since == null || ranged.settled;
-  const displayed = merged.slice(0, SHOWN_MERGES);
+  const displayed = merged.slice(0, mergedLimit);
   const lastMerged = useRef<ShippedRow[]>([]);
   const hostBases = new Set(view.hosts.map((host) => host.base));
   const kept = !loaded || mergedReady || since == null
     ? []
-    : lastMerged.current.filter((row) => row.ended_ms >= since && (row.daemon == null || hostBases.has(row.daemon)));
+    : lastMerged.current
+        .filter((row) => row.ended_ms >= since && (row.daemon == null || hostBases.has(row.daemon)))
+        .slice(0, mergedLimit);
   const visibleMerged = loaded ? (mergedReady ? displayed : kept) : [];
   useLayoutEffect(() => {
     lastMerged.current = visibleMerged;
   }, [visibleMerged]);
   const mergedCount = mergedReady ? shown(merged.length) : undefined;
-  const more = merged.length - SHOWN_MERGES;
+  const more = merged.length - mergedLimit;
   const { effect } = useHeaderEffect();
   const hasBand = effect !== "none";
   const bandOffset = hasBand ? " min-[1200px]:mt-(--band-offset)" : "";
@@ -204,6 +210,15 @@ export function Overview() {
               )}
             >
               <MergedRows rows={visibleMerged} colours={colours} now={view.now} />
+              {loaded && mergedReady && more > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setMergedPage({ key: scopeKey, limit: mergedLimit + MERGED_PAGE_SIZE })}
+                  className="self-start cursor-pointer px-2.5 py-2.5 font-sans text-[13px] text-ink-2 hover:text-ink"
+                >
+                  Show more
+                </button>
+              )}
             </Section>
           </div>
         </div>

@@ -7,8 +7,8 @@ import type { ShippedRow } from "../../lib/types";
 import { StateDot } from "./StateDot";
 import { TitleText } from "./TitleText";
 
-/** How many merges the Overview lists before its "N more" link. */
-export const SHOWN_MERGES = 3;
+/** How many merges the Overview lists at a time before "Show more". */
+export const MERGED_PAGE_SIZE = 10;
 
 function formatMergeTime(ms: number, todayStart: number): string {
   if (ms >= todayStart) return formatClock(ms);
