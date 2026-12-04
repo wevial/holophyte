@@ -867,6 +867,33 @@ test("with twenty-five merges in 7d, Show more reveals ten at a time, and pickin
   expect(region.getByRole("link", { name: "7 more" })).toBeTruthy();
 });
 
+test("after expanding Merged to twenty rows, switching to a pending range keeps only ten held rows and hides Show more until the fetch settles", async () => {
+  const gate = gatedWeekFleet({
+    [DEMO]: [[...mergesOn(101, "HOLO", 12, on(14, 14, 40)), ...mergesOn(120, "HOLO", 5, on(11, 15, 0))]],
+    [WRITER]: [mergesOn(201, "CROTON", 11, on(13, 16, 0))],
+  });
+  await mountWeek("#/", gate.fetchImpl);
+
+  const region = within(mergedRegion());
+  const firstTen = ticketSeq("HOLO", 101, 10);
+  await pickMergedRange("7d");
+  await clickShowMore();
+  expect(mergedTickets()).toEqual([...ticketSeq("HOLO", 101, 12), ...ticketSeq("CROTON", 201, 8)]);
+
+  gate.hold(DEMO);
+  await pickMergedRange("2d");
+  expect(mergedTickets()).toEqual(firstTen);
+  expect(mergedRegion().querySelector("[data-count]")).toBeNull();
+  expect(region.queryByRole("button", { name: "Show more" })).toBeNull();
+  expect(region.queryByRole("link", { name: /more$/ })).toBeNull();
+
+  await gate.release();
+  expect(mergedTickets()).toEqual(firstTen);
+  expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("23");
+  expect(region.getByRole("button", { name: "Show more" })).toBeTruthy();
+  expect(region.getByRole("link", { name: "13 more" })).toBeTruthy();
+});
+
 const weekContainer = () => within(column("landed")).getByRole("heading", { name: "This week" }).closest("[data-week]")!.parentElement!;
 
 test("with the header effect set to Lava, the week-chart container and log column carry the band offset derived from Haze's band height while keeping sticky positioning", async () => {
