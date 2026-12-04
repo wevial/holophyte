@@ -772,6 +772,62 @@ class ImportingTestsTests(unittest.TestCase):
                 self.assertEqual(set(self.ran()), {"test_a", "test_unrelated"})
                 self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
 
+    def test_quoted_single_line_imports_after_bare_cr_do_not_displace_an_importer(
+            self):
+        for name, label, quoted in (
+            ("test_00_cr_quoted_import", "cr_import",
+             'DOC = """hello\rimport pkg.a\r"""\n'
+             "OTHER = '''\nhello\rimport pkg.a as a\n'''\n"),
+            ("test_00_cr_quoted_from", "cr_from",
+             'DOC = """hello\rfrom pkg import a\r"""\n'
+             'INLINE = """\nhello\rfrom pkg.a import VALUE\n"""\n'
+             "CLOSED = '''hello\rfrom pkg import (a)\r'''\n"),
+        ):
+            (self.wt / f"tests/{name}.py").write_bytes((
+                "import unittest\nimport pkg.b\n" + quoted + "\n\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_value(self):\n"
+                f"        with open({str(self.log)!r}, 'a') as log:\n"
+                f"            log.write({label!r} + '\\n')\n"
+                "        self.assertEqual(pkg.b.VALUE, 1)\n"
+            ).encode("utf-8"))
+        self.add_passing_importers()
+        self.onto_main()
+        self.change_a(2)
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("test_a", self.ran())
+        self.assertNotIn("cr_import", self.ran())
+        self.assertNotIn("cr_from", self.ran())
+        self.assertIn("FAIL: test_value (test_a.T.test_value)", out)
+
+    def test_unreachable_statements_after_lexer_errors_keep_frozen_base_importers(
+            self):
+        cases = (
+            ("unclosed_fstring_before_from_pkg_a",
+             'X = f"{1\nfrom pkg.a import (\n    VALUE,\n)\n'),
+            ("unclosed_triple_fstring_before_from_pkg_a",
+             'X = f"""{1\n"""\nfrom pkg.a import (\n    VALUE,\n)\n'),
+            ("unterminated_backslash_string_before_from_pkg_a",
+             'X = "abc \\\nfrom pkg.a import (\n    VALUE,\n)\n'),
+            ("unclosed_fstring_before_inline_from_pkg",
+             'X = f"{1\nfrom pkg import (a,\n    b,\n)\n'),
+            ("unterminated_triple_before_from_pkg_a",
+             'DOC = """\nfrom pkg.a import (\n    VALUE,\n)\n'),
+            ("unclosed_fstring_closed_later_before_from_pkg_a",
+             'X = f"{1\nfrom pkg.a import (\n    VALUE,\n)\nY = 1}"\n'),
+        )
+        for index, (label, source) in enumerate(cases, 1):
+            with self.subTest(case=label):
+                self.write("tests/test_a.py", source)
+                self.onto_main()
+                self.change_a(f"1  # touch {index}")
+                ok, out = self.gate()
+                self.assertFalse(ok, out)
+                self.assertIn(
+                    "FAILED: tests/test_a.py imports a changed module", out)
+                self.assertIn("SyntaxError", out)
+
 
 class MergeLockTests(unittest.TestCase):
     def setUp(self):

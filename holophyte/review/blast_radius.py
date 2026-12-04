@@ -40,6 +40,8 @@ _INTERP_START = {tok for name in ("FSTRING_START", "TSTRING_START")
                  if (tok := getattr(tokenize, name, None)) is not None}
 _INTERP_END = {tok for name in ("FSTRING_END", "TSTRING_END")
                if (tok := getattr(tokenize, name, None)) is not None}
+_STRING_TOKENS = {tok for name in ("STRING", "FSTRING_MIDDLE", "TSTRING_MIDDLE")
+                  if (tok := getattr(tokenize, name, None)) is not None}
 _OPENERS = {"(", "[", "{"}
 _CLOSERS = {")", "]", "}"}
 BRIEF = ("\n\nInclude in your reply, before any closing line asked for "
@@ -151,7 +153,11 @@ def _read_blobs(root, sha, paths):
 
 
 def _source_lines(text):
-    return io.StringIO(text.replace("\x00", " "), newline=None).readlines()
+    lines, lf_lines = [], {}
+    for raw_line in io.StringIO(text.replace("\x00", " "), newline="\n"):
+        lf_lines[len(lines) + 1] = raw_line.rstrip("\n")
+        lines.extend(io.StringIO(raw_line, newline=None))
+    return lines, lf_lines
 
 
 def _statement(lines, lineno):
@@ -272,7 +278,20 @@ def _recover_scan(lines, offset, col, prefix_len, cursor, last_end, err, fstring
     return max(cursor, offset + 1), 0, _unterminated_prefix(fstrings)
 
 
-def _scan_from(lines, offset, col, prefix, found):
+def _record_reached(reached, offset, col, prefix, token, fstrings):
+    if (token.start >= token.end
+            or token.type in (tokenize.DEDENT, tokenize.ENDMARKER)
+            or (fstrings and token.type not in _STRING_TOKENS)):
+        return
+    start_line = offset + token.start[0]
+    end_line = offset + token.end[0] - (
+        token.end[1] == 0 and token.end[0] > token.start[0])
+    if (col or prefix) and token.start[0] == 1:
+        start_line += 1
+    reached.update(range(start_line, end_line + 1))
+
+
+def _scan_imports(lines, offset, col, prefix, found, reached):
     cursor, fstrings, last_end = offset, [], (offset, col)
     prefix_len = len(prefix)
 
@@ -291,7 +310,9 @@ def _scan_from(lines, offset, col, prefix, found):
         for token in tokenize.generate_tokens(readline):
             last_end = _file_pos(offset, col, prefix_len, *token.end)
             _track_fstring(fstrings, token)
-            if (token.type == tokenize.NAME and token.string == "from"
+            _record_reached(reached, offset, col, prefix, token, fstrings)
+            if (token.type == tokenize.NAME
+                    and token.string in ("from", "import")
                     and not fstrings
                     and not ((col or prefix) and token.start[0] == 1)
                     and not token.line[:token.start[1]].strip()):
@@ -302,11 +323,12 @@ def _scan_from(lines, offset, col, prefix, found):
     return len(lines), 0, ""
 
 
-def _from_lines(lines):
-    found, offset, col, prefix = set(), 0, 0, ""
+def _import_lines(lines):
+    found, reached, offset, col, prefix = set(), set(), 0, 0, ""
     while offset < len(lines):
-        offset, col, prefix = _scan_from(lines, offset, col, prefix, found)
-    return found
+        offset, col, prefix = _scan_imports(
+            lines, offset, col, prefix, found, reached)
+    return found, reached
 
 
 def _record_imports(found, modules, names, source):
@@ -321,13 +343,15 @@ def _scan_grep_record(record, modules, targets, found, pending):
     source = os.fsdecode(name.partition(b":")[2])
     if lineno == b"1":
         raw = raw.removeprefix(b"\xef\xbb\xbf")
-    for line in raw.decode("utf-8", "replace").split("\r"):
+    for index, line in enumerate(raw.decode("utf-8", "replace").split("\r")):
         if lineno.isdigit() and (module := _open_from_module(line)):
             if (not ASCII_MODULE_RE.fullmatch(module)
                     or _absolute(module, source) in targets):
                 pending[source] = None
-        else:
+        elif index == 0:
             _record_imports(found, modules, imported(line, source), source)
+        elif imported(line, source) & modules.keys():
+            pending[source] = None
 
 
 def importers(root, sha, modules):
@@ -344,12 +368,15 @@ def importers(root, sha, modules):
     for record in run.stdout.split(b"\n"):
         _scan_grep_record(record, modules, targets, found, pending)
     for source, text in _read_blobs(root, sha, pending):
-        lines = _source_lines(text)
-        for lineno in _from_lines(lines):
-            if _open_from_module(lines[lineno - 1].rstrip("\n")):
-                _record_imports(found, modules,
-                                imported(_statement(lines, lineno), source),
-                                source)
+        lines, lf_lines = _source_lines(text)
+        found_lines, reached = _import_lines(lines)
+        for lineno in found_lines:
+            line = lines[lineno - 1].rstrip("\n")
+            stmt = _statement(lines, lineno) if _open_from_module(line) else line
+            _record_imports(found, modules, imported(stmt, source), source)
+        for lineno, raw_line in lf_lines.items():
+            if lineno not in reached:
+                _record_imports(found, modules, imported(raw_line, source), source)
     return found
 
 
