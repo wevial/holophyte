@@ -475,6 +475,61 @@ class RetireCheckTests(RetireFixture):
         self.assertNotEqual(landed, moved[0])
         self.assertEqual((self.target / "app.txt").read_text(), "ok\n")
 
+    def test_local_merge_refuses_a_branch_moved_after_the_gate(self):
+        real_merge = merge_gate._merge
+        moved = []
+
+        def move_before_merge(project, conn, run_id, provider, task_id, task,
+                              branch, wt, sha):
+            (wt / "app.txt").write_text("BROKEN\n")
+            self.git("add", "app.txt", cwd=wt)
+            self.git(
+                "commit", "-qm",
+                "unchecked after gate\n\n"
+                "Co-Authored-By: Claude <noreply@anthropic.com>",
+                cwd=wt)
+            moved.append(self.git("rev-parse", "HEAD", cwd=wt).strip())
+            return real_merge(project, conn, run_id, provider, task_id, task,
+                              branch, wt, sha)
+
+        self.configure(
+            UNTRIMMED
+            + check_table("lint", "implement", ["! grep -q BROKEN app.txt"],
+                          "required"))
+        with patch.object(merge_gate, "_merge", side_effect=move_before_merge):
+            self.loop(Commit("clean work", path="app.txt", body="ok\n"), APPROVE)
+
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertEqual(self.git("rev-parse", "main").strip(), self.base)
+        self.assertEqual(self.git("rev-parse", BRANCH).strip(), moved[0])
+
+    def test_local_merge_refuses_an_attribution_rewrite_with_required_checks(self):
+        real_merge = merge_gate._merge
+        check_cfg = check_table(
+            "lint", "implement", ["! grep -q BROKEN app.txt"], "required")
+
+        def tighten_attribution_before_merge(project, conn, run_id, provider,
+                                             task_id, task, branch, wt, sha):
+            self.configure(
+                UNTRIMMED
+                + '[merge]\nstrip_attribution = ["^Extra credit:"]\n'
+                + check_cfg)
+            return real_merge(self.project, conn, run_id, provider, task_id,
+                              task, branch, wt, sha)
+
+        self.configure(UNTRIMMED + check_cfg)
+        with patch.object(merge_gate, "_merge",
+                          side_effect=tighten_attribution_before_merge):
+            self.loop(
+                Commit("clean work\n\nExtra credit: bot", path="app.txt",
+                       body="ok\n"),
+                APPROVE)
+
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertEqual(self.git("rev-parse", "main").strip(), self.base)
+
     def run_native(self, provider, *script):
         from fake_agent import FakeAgent, no_agent_processes
 

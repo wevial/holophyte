@@ -573,28 +573,32 @@ def _park_for_approval(conn, run_id, provider, task_id, branch, sha):
                       f" at {sha[:12]}")
 
 
+def _refuse_merge_drift(conn, run_id, provider, task_id, branch, wt, expected,
+                        actual):
+    if expected and actual != expected:
+        _fail_gate_verify(
+            conn, run_id, provider, task_id, branch, wt, False, actual,
+            "merge",
+            f"branch {branch} changed from gated {expected[:12]} to"
+            f" {actual[:12]} before merge")
+
+
 def _merge(project, conn, run_id, provider, task_id, task, branch, wt, sha):
+    _refuse_merge_drift(conn, run_id, provider, task_id, branch, wt, sha,
+                        sh(["git", "rev-parse", branch], wt))
     strip_attribution(project, wt, branch)
-    current = sh(["git", "rev-parse", branch], wt)
-    if sha and current != sha:
-        _fail_gate_verify(
-            conn, run_id, provider, task_id, branch, wt, False, current,
-            "merge",
-            f"branch {branch} changed from gated {sha[:12]} to {current[:12]}"
-            " before merge")
-    target = sha or current
+    target = sh(["git", "rev-parse", branch], wt)
+    if _has_required_checks(project, conn, run_id):
+        _refuse_merge_drift(conn, run_id, provider, task_id, branch, wt, sha,
+                            target)
     checked = refuse_environment_history(project, branch, action="merge")
-    if checked != branch and checked != target:
-        _fail_gate_verify(
-            conn, run_id, provider, task_id, branch, wt, False, checked,
-            "merge",
-            f"branch {branch} changed from gated {target[:12]} to"
-            f" {checked[:12]} before merge")
-    merge_target = target if checked == branch else checked
+    if checked != branch:
+        _refuse_merge_drift(conn, run_id, provider, task_id, branch, wt, target,
+                            checked)
     commit_findings(project, f"FINDINGS: {task_id} review records")
 
     set_phase(conn, run_id, "merging", f"--no-ff merge of {branch} into main")
-    mr = subprocess.run(["git", "merge", "--no-ff", merge_target, "-m",
+    mr = subprocess.run(["git", "merge", "--no-ff", target, "-m",
                          f"Merge {branch}: {task}"], cwd=project.path,
                         capture_output=True, text=True)
     if mr.returncode != 0:
