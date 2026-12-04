@@ -121,12 +121,12 @@ def _resume_at_merge_gate(run, carried, verify_cmd,
                                   lead=tests_only_line(conn, carried.run_id))
         with _gate_lock(project, conn, run_id, provider, task_id, branch, sha,
                         beat_s):
-            sha, notes, regate = _gate_pr_under_lock(
+            gated_sha, notes, regate = _gate_pr_under_lock(
                 project, conn, run_id, provider, task_id, issue_id, branch, wt,
                 beat_s, sha, verify_cmd, contracts, ticket, budget_min)
             url = _push_and_open(project, conn, run_id, branch, title, text,
                                  beat_s, _opens_draft(project, wt),
-                                 notes=notes, regate=regate)
+                                 notes=notes, regate=regate, sha=gated_sha)
         sha = sh(["git", "rev-parse", branch], wt)
     else:
         with _gate_lock(project, conn, run_id, provider, task_id, branch, sha,
@@ -272,25 +272,45 @@ def merge_conflict_goal(branch, pull, conflicts):
             " rebase, no force-push.")
 
 
-def _merge_gate(project, conn, run_id, provider, task_id, issue_id, branch, wt,
-                beat_s, sha, verify_cmd, contracts, ticket, budget_min,
-                sync_main=True, run_checks=True):
-    with record.Attempt(conn, run_id, "merge_gate", sha, {},
-                        wt=wt) as attempt:
+def _gate_attempt(conn, run_id, sha, wt, step):
+    with record.Attempt(conn, run_id, "merge_gate", sha, {}, wt=wt) as attempt:
         try:
-            ok, gated = _gate(project, conn, run_id, provider, task_id,
-                              issue_id, branch, wt, beat_s, sha, verify_cmd,
-                              contracts, ticket, budget_min, sync_main,
-                              run_checks)
+            result, gated = step()
         except MergeParked:
             attempt.close("fail", "park")
             raise
         attempt.close("pass", "next", gated)
-    return ok, gated
+    return result, gated
+
+
+def _merge_gate(project, conn, run_id, provider, task_id, issue_id, branch, wt,
+                beat_s, sha, verify_cmd, contracts, ticket, budget_min,
+                sync_main=True, run_checks=True):
+    return _gate_attempt(
+        conn, run_id, sha, wt,
+        lambda: _gate(project, conn, run_id, provider, task_id, issue_id,
+                      branch, wt, beat_s, sha, verify_cmd, contracts, ticket,
+                      budget_min, sync_main, run_checks))
+
+
+def _head_refs(wt, branch):
+    return (sh(["git", "rev-parse", "HEAD"], wt),
+            sh(["git", "rev-parse", f"refs/heads/{branch}"], wt))
+
+
+def _head_drift(before, after, branch, label):
+    if after[1] != before[1]:
+        return (f"{label} changed {branch} from {before[1][:12]}"
+                f" to {after[1][:12]}")
+    if after[0] != before[0]:
+        return (f"{label} moved HEAD from {before[0][:12]}"
+                f" to {after[0][:12]}")
+    return None
 
 
 def _verify_at_gate(project, conn, run_id, provider, task_id, branch, wt,
                     beat_s, verify_cmd, contracts, synced, sha):
+    before = _head_refs(wt, branch)
     with heartbeat_while(conn, run_id, beat_s):
         ok, out = run_verify(verify_cmd, wt, contracts,
                              verify_config(project).timeout_sec, conn=conn,
@@ -298,9 +318,14 @@ def _verify_at_gate(project, conn, run_id, provider, task_id, branch, wt,
         ok, out = with_baseline(project, wt, verify_cmd, ok, out,
                                conn, run_id, before_merge=True)
     stop_if_requested(conn, run_id, "merge_gate")
+    after = _head_refs(wt, branch)
     if not ok:
         _fail_gate_verify(conn, run_id, provider, task_id, branch, wt,
-                          synced, sha, "verify", out)
+                          synced, after[1] if after != before else sha,
+                          "verify", out)
+    if drift := _head_drift(before, after, branch, "verify"):
+        _fail_gate_verify(conn, run_id, provider, task_id, branch, wt,
+                          synced, after[1], "verify", drift)
     print("[holo2] verify ok before merge")
     return ok, out
 
@@ -414,6 +439,8 @@ def _clean_pr_head(project, conn, run_id, beat_s, wt, branch, notes):
 def _gate_pr_under_lock(project, conn, run_id, provider, task_id, issue_id,
                         branch, wt, beat_s, sha, verify_cmd, contracts,
                         ticket, budget_min):
+    if not _has_required_checks(project, conn, run_id):
+        return None, None, None
     gated, notes = None, private_texts(conn, run_id)
 
     def stabilize(current):
@@ -429,45 +456,58 @@ def _gate_pr_under_lock(project, conn, run_id, provider, task_id, issue_id,
                                      sync_main=False)
                 gated = sha
             elif gated != sha:
-                _gate_checks(project, conn, run_id, provider, task_id, branch,
-                             wt, beat_s, False, sha)
+                _gate_attempt(
+                    conn, run_id, sha, wt,
+                    lambda: (_gate_checks(project, conn, run_id, provider,
+                                          task_id, branch, wt, beat_s, False,
+                                          sha), sha))
                 gated = sha
             fresh = tuple(dict.fromkeys((*notes, *private_texts(conn, run_id))))
             if fresh == notes:
-                return notes
+                return notes, sha
             notes = fresh
 
-    stabilize(notes)
+    notes, sha = stabilize(notes)
     return sha, notes, stabilize
+
+
+def _gate_check_notices(done, incomplete, moved):
+    notices = []
+    if done is record.REFUSED or incomplete:
+        missing = f" ({', '.join(incomplete)})" if incomplete else ""
+        notices.append(f"required checks did not complete{missing}")
+    if moved:
+        notices.append(moved)
+    return notices
 
 
 def _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
                  beat_s, synced, sha):
     if not _has_required_checks(project, conn, run_id):
         return
+    before = _head_refs(wt, branch)
     findings, incomplete = [], []
     done = record.checks_guarded(conn, run_id, lambda: findings.extend(
         checks.run_required(project, conn, run_id, beat_s, wt,
                             cut_base(wt), sha, incomplete=incomplete,
                             gate=True)))
     stop_if_requested(conn, run_id, "merge_gate")
-    if not findings and done is not record.REFUSED and not incomplete:
+    after = _head_refs(wt, branch)
+    moved = _head_drift(before, after, branch, "required checks")
+    notices = _gate_check_notices(done, incomplete, moved)
+    if not findings and not notices:
         return
-    incomplete_note = None
-    if done is record.REFUSED or incomplete:
-        missing = f" ({', '.join(incomplete)})" if incomplete else ""
-        incomplete_note = f"required checks did not complete{missing}"
+    preserved = after[1] if moved else sha
     if findings:
         names = ", ".join(finding["path"] for finding in findings)
-        parts = [finding["message"] for finding in findings]
-        if incomplete_note:
-            parts.append(incomplete_note)
+        parts = [finding["message"] for finding in findings] + notices
         _fail_gate_verify(conn, run_id, provider, task_id, branch, wt, synced,
-                          sha, f"required check {names}", "\n\n".join(parts),
-                          f"; {findings[0]['title']}")
+                          preserved, f"required check {names}",
+                          "\n\n".join(parts), f"; {findings[0]['title']}")
+    summary = "; ".join(notices)
     _fail_gate_verify(conn, run_id, provider, task_id, branch, wt, synced,
-                      sha, "required checks", incomplete_note,
-                      f"; {incomplete_note}")
+                      preserved, "required checks", "\n\n".join(notices),
+                      f"; {summary}")
 
 
 def _end_if_canceled(conn, run_id, provider, task_id):
@@ -535,17 +575,31 @@ def _park_for_approval(conn, run_id, provider, task_id, branch, sha):
 
 def _merge(project, conn, run_id, provider, task_id, task, branch, wt, sha):
     strip_attribution(project, wt, branch)
-    sha = sh(["git", "rev-parse", branch], wt)
+    current = sh(["git", "rev-parse", branch], wt)
+    if sha and current != sha:
+        _fail_gate_verify(
+            conn, run_id, provider, task_id, branch, wt, False, current,
+            "merge",
+            f"branch {branch} changed from gated {sha[:12]} to {current[:12]}"
+            " before merge")
+    target = sha or current
     checked = refuse_environment_history(project, branch, action="merge")
+    if checked != branch and checked != target:
+        _fail_gate_verify(
+            conn, run_id, provider, task_id, branch, wt, False, checked,
+            "merge",
+            f"branch {branch} changed from gated {target[:12]} to"
+            f" {checked[:12]} before merge")
+    merge_target = target if checked == branch else checked
     commit_findings(project, f"FINDINGS: {task_id} review records")
 
     set_phase(conn, run_id, "merging", f"--no-ff merge of {branch} into main")
-    mr = subprocess.run(["git", "merge", "--no-ff", checked, "-m",
+    mr = subprocess.run(["git", "merge", "--no-ff", merge_target, "-m",
                          f"Merge {branch}: {task}"], cwd=project.path,
                         capture_output=True, text=True)
     if mr.returncode != 0:
         _resolve_no_ff_conflict(project, conn, run_id, provider, task_id,
-                                branch, sha)
+                                branch, target)
     # Merged: a cleanup refusal below must not make this a failed run.
     merge_sha = sh(["git", "rev-parse", "HEAD"], project.path)
     advance_generation(conn, run_id)

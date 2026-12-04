@@ -427,6 +427,54 @@ class RetireCheckTests(RetireFixture):
         self.assertEqual(attempts[-1][:3], (landed, "pass", "next"))
         self.assertTrue(attempts[-1][3]["gate"])
 
+    def test_a_before_merge_verify_commit_fails_the_gate(self):
+        mutator = (
+            "echo BROKEN > app.txt && git add app.txt && "
+            "git -c user.name=t -c user.email=t@example.test commit -qm break"
+        )
+        self.configure(
+            UNTRIMMED
+            + f'[verify]\nbefore_merge = [{json.dumps(mutator)}]\n'
+            + check_table("lint", "implement", ["! grep -q BROKEN app.txt"],
+                          "required"))
+        self.loop(Commit("clean work", path="app.txt", body="ok\n"), APPROVE)
+
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertEqual(self.git("rev-parse", "main").strip(), self.base)
+        self.assertFalse((self.target / "app.txt").exists())
+        gate_attempts = self.check_attempts("merge_gate")
+        self.assertEqual(gate_attempts[-1][1:3], ("fail", "end"))
+        [(failure_text,)] = self.read(
+            "SELECT text FROM ledger WHERE kind = 'failure'")
+        self.assertIn(f"verify changed {BRANCH}", failure_text)
+
+    def test_local_merge_publishes_only_the_gated_sha(self):
+        real_commit_findings = merge_gate.commit_findings
+        moved = []
+
+        def advance_branch_before_merge(project, message):
+            wt = self.worktrees / "ko-131-add-a-thing"
+            (wt / "app.txt").write_text("BROKEN\n")
+            self.git("add", "app.txt", cwd=wt)
+            self.git("commit", "-qm", "unchecked after gate", cwd=wt)
+            moved.append(self.git("rev-parse", "HEAD", cwd=wt).strip())
+            return real_commit_findings(project, message)
+
+        self.configure(
+            UNTRIMMED
+            + check_table("lint", "implement", ["! grep -q BROKEN app.txt"],
+                          "required"))
+        with patch.object(merge_gate, "commit_findings",
+                          side_effect=advance_branch_before_merge):
+            self.loop(Commit("clean work", path="app.txt", body="ok\n"), APPROVE)
+
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+        self.assertEqual(len(moved), 1)
+        landed = self.git("rev-parse", "main^2").strip()
+        self.assertNotEqual(landed, moved[0])
+        self.assertEqual((self.target / "app.txt").read_text(), "ok\n")
+
     def run_native(self, provider, *script):
         from fake_agent import FakeAgent, no_agent_processes
 
@@ -524,7 +572,8 @@ class PrGateCheckTests(MergeModeFixture):
         self.configure(
             UNTRIMMED
             + '[merge]\nmode = "pr"\nui_paths = ["ui/**"]\n'
-              'ui_capture = "true"\nui_capture_local = true\n')
+              'ui_capture = "true"\nui_capture_local = true\n'
+            + check_table("lint", "implement", ["true"], "required"))
         self.fake_route(push_sh=push_sh, states=[self.pr_state()])
         task = dict(a_task(), body=self.BODY,
                     verify="git ls-files --error-unmatch KO-131.capture.ts")
@@ -536,6 +585,32 @@ class PrGateCheckTests(MergeModeFixture):
         self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
                          [("failed", "verify")])
         self.assertIsNone(self.pushed_branch_sha(bare))
+
+    def test_a_first_pr_push_without_required_checks_preserves_verify_flow(self):
+        bare, push_sh = self.bare_remote()
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "human"\nui_paths = ["ui/**"]\n'
+              'ui_capture = "true"\nui_capture_local = true\n')
+        self.fake_route(push_sh=push_sh, states=[self.pr_state()])
+        task = dict(a_task(), body=self.BODY,
+                    verify="git ls-files --error-unmatch KO-131.capture.ts")
+
+        self.loop(
+            Commit("work", path="KO-131.capture.ts", body="spec\n"),
+            APPROVE, Idle(""), provider=StubProvider(task))
+
+        self.assertEqual(self.read("SELECT phase, outcome, prUrl FROM runs"),
+                         [("awaiting_merge_approval", None, self.URL)])
+        pushed = self.pushed_branch_sha(bare)
+        self.assertIsNotNone(pushed)
+        tracked = subprocess.check_output(
+            ["git", "--git-dir", str(bare), "ls-tree", "--name-only", pushed],
+            text=True).splitlines()
+        self.assertNotIn("KO-131.capture.ts", tracked)
+        gate_attempts = self.stage_attempts("merge_gate")
+        self.assertEqual([(outcome, edge) for _, outcome, edge, _ in gate_attempts],
+                         [("pass", "next")])
 
     def test_a_first_pr_push_passes_when_capture_cleanup_clears_a_required_check(self):
         bare, push_sh = self.bare_remote()
@@ -802,6 +877,57 @@ class PrGateCheckTests(MergeModeFixture):
         attempts = self.stage_attempts("no_withheld")
         self.assertEqual(attempts[-1][:3], (rewritten, "fail", "on_fail"))
         self.assertTrue(attempts[-1][3]["gate"])
+
+    def test_a_red_check_on_an_unchanged_pr_head_fails_merge_gate_attempt(self):
+        bare, push_sh = self.bare_remote()
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "human"\n'
+            + check_table(
+                "late_lint", "trim", ["! grep -q BROKEN late.txt"],
+                "required", paths=["late.txt"]))
+        self.fake_route(push_sh=push_sh, states=[self.pr_state()])
+
+        self.loop(
+            Commit("work", path="app.txt"), REQUEST_CHANGES,
+            Commit("add broken late file", path="late.txt", body="BROKEN\n"),
+            APPROVE, Idle(""), provider=self.provider())
+
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertIsNone(self.pushed_branch_sha(bare))
+        head = self.git("rev-parse", BRANCH).strip()
+        check_attempts = self.stage_attempts("late_lint")
+        self.assertEqual(check_attempts[-1][:3], (head, "fail", "on_fail"))
+        self.assertTrue(check_attempts[-1][3]["gate"])
+        gate_attempts = self.stage_attempts("merge_gate")
+        self.assertEqual(gate_attempts[-1][:3], (head, "fail", "end"))
+
+    def test_a_first_pr_push_refuses_a_branch_moved_after_the_gate(self):
+        bare, push_sh = self.bare_remote()
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "human"\n'
+            + check_table("lint", "implement", ["! grep -q BROKEN app.txt"],
+                          "required"))
+        self.fake_route(push_sh=push_sh, states=[self.pr_state()])
+
+        def move_before_push(project, conn, run_id, branch, *args, **kwargs):
+            wt = self.worktrees / "ko-131-add-a-thing"
+            (wt / "app.txt").write_text("BROKEN\n")
+            self.git("add", "app.txt", cwd=wt)
+            self.git("commit", "-qm", "unchecked before push", cwd=wt)
+            return pullrequest._push_and_open(
+                project, conn, run_id, branch, *args, **kwargs)
+
+        with patch.object(pipeline, "_push_and_open", move_before_push):
+            self.loop(
+                Commit("clean work", path="app.txt", body="ok\n"),
+                APPROVE, Idle(""), provider=self.provider())
+
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertIsNone(self.pushed_branch_sha(bare))
 
 
 if __name__ == "__main__":

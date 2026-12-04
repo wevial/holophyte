@@ -312,7 +312,7 @@ def edit_pr_body(target, pull, body):
         raise InfraFailure(f"{GH} pr edit failed: {detail}")
 
 
-def push_branch(target, branch, notes=()):
+def push_branch(target, branch, notes=(), sha=None):
     from holophyte.commit_hygiene import strip_attribution
     from holophyte.environment_git import refuse_environment_history
     from holophyte.leak_guard import refuse_private_history
@@ -324,7 +324,8 @@ def push_branch(target, branch, notes=()):
     withhold_history(target.path, branch, notes)
     checked = refuse_environment_history(target, branch, action="push")
     refuse_private_history(target, branch)
-    refspec = f"{checked}:refs/heads/{branch}" if checked != branch else branch
+    ref = sha or checked
+    refspec = f"{ref}:refs/heads/{branch}" if ref != branch else branch
     try:
         r = subprocess.run(["git", "push", REMOTE, refspec], cwd=target.path,
                            capture_output=True, text=True, timeout=PR_TIMEOUT)

@@ -403,33 +403,42 @@ def _opens_draft(project, wt):
     return merge.pr_draft is True
 
 
-def _push_notes(conn, run_id, notes, regate=None):
+def _push_notes(conn, run_id, notes, regate=None, sha=None):
     fresh = note_privacy.private_texts(conn, run_id)
     if notes is None:
-        return fresh
+        return fresh, sha
     merged = tuple(dict.fromkeys((*notes, *fresh)))
     if merged == notes:
-        return notes
+        return notes, sha
     if regate is not None:
         return regate(merged)
-    return merged
+    return merged, sha
 
 
 def _push_and_open(project, conn, run_id, branch, title, text, beat_s,
-                   draft=False, notes=None, regate=None):
+                   draft=False, notes=None, regate=None, sha=None):
     """The caller holds the merge lock a claim's fetch of these refs takes."""
     if conn is not None and run_id is not None:
         store.record_event(conn, run_id, "pull_request",
                            f"pushing {branch} to {github.REMOTE} and opening its"
                            " pull request")
     adopted = False
-    notes = _push_notes(conn, run_id, notes, regate)
+    notes, sha = _push_notes(conn, run_id, notes, regate, sha)
     title = note_privacy.withhold(title, notes)
     text = note_privacy.withhold(text, notes)
     leak_guard.refuse_private_text(project, pull_request_title=title,
                                    pull_request_body=text)
+    if sha is not None:
+        current = sh(["git", "rev-parse", branch], project.path)
+        if current != sha:
+            raise RunFailure(
+                f"{branch} moved from gated {sha[:12]} to {current[:12]}"
+                " before push", "verify")
     with heartbeat_while(conn, run_id, beat_s):
-        github.push_branch(project, branch, notes=notes)
+        if sha is None:
+            github.push_branch(project, branch, notes=notes)
+        else:
+            github.push_branch(project, branch, notes=notes, sha=sha)
         print(f"[holo2] pushed {branch} to {github.REMOTE}")
         # `gh pr create` refuses a branch already open as a PR: adopt it.
         url = github.open_pull_request(project, branch)
