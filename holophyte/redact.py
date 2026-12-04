@@ -368,12 +368,9 @@ def _document_private_patterns(document):
 
 
 def _active_values():
-    scope = _project_scope.get()
     with _environment_lock:
         shared = _environment_values | frozenset(_process_held_counts)
-        scoped = (frozenset(_project_values.get(scope, ()))
-                  if scope is not None else frozenset())
-    return shared | _held_values.get() | scoped
+    return shared | _held_values.get()
 
 
 @contextlib.contextmanager

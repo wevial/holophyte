@@ -22,6 +22,7 @@ from holophyte.loop.reexec import (
     systemd_runner,
     transient_unit,
 )
+from holophyte.redact import project_scope
 from holophyte.scout.answer import current_ask, fail_answer
 from holophyte.scout.follow_up import current_pass, fail_pass
 from holophyte.scout.scout_process import scout_dir
@@ -224,7 +225,8 @@ def _start(name, target, row, out):
 
 def _config_refusal(target):
     try:
-        check_config(target)
+        with project_scope(target.config_path):
+            check_config(target)
     except (SystemExit, ValueError) as bad:
         return str(bad) or type(bad).__name__
     return None

@@ -1214,7 +1214,9 @@ class HostSecretsTests(HostServeCase):
             name: Project.locate(path).config_path.read_text()
             for name, path in self.paths.items()}
 
-    def set_config(self, name, extra='', *, api_key=None):
+    def set_config(self, name, extra='', *, api_key=None, pattern=None):
+        if pattern is not None:
+            extra += f'\n[merge]\nprivate_patterns = ["{pattern}"]\n'
         if api_key is not None:
             extra += f"\n[extra]\napi_key = '{api_key}'\n"
         Project.locate(self.paths[name]).config_path.write_text(
@@ -1268,19 +1270,19 @@ class HostSecretsTests(HostServeCase):
              self.paused_get(f'/projects/{name}/pipeline', entered, release):
             yield
 
-    def seed_transcript(self, name, session_id, text):
+    def seed_transcript(self, name, text):
         root = self.root / f'{name}-sessions'
         root.mkdir(exist_ok=True)
-        (root / f'rollout-{session_id}.jsonl').write_text(json.dumps({
+        (root / f'rollout-sess-{name}.jsonl').write_text(json.dumps({
             'type': 'response_item', 'payload': {
                 'type': 'message', 'role': 'assistant',
                 'content': [{'type': 'output_text', 'text': text}]}}) + '\n')
         with store.open(str(Project.locate(self.paths[name]).store_path)) as conn:
-            store.record_agent_session(conn, 1, session_id, 'implement', 'primary')
+            store.record_agent_session(conn, 1, f'sess-{name}', 'implement', 'primary')
             store.record_event(
                 conn, 1, 'agent_turn', 'ended', level='detail',
                 payload=json.dumps(dict(role='implement', route='primary')))
-        return root
+        return f'\n[serve]\ntranscripts = ["{root}"]\n'
 
     def test_one_projects_secret_is_not_redacted_in_another_projects_attempt(self):
         secret = 'alpha-only-secret-0123456789'
@@ -1349,9 +1351,7 @@ class HostSecretsTests(HostServeCase):
     def test_a_reload_during_anothers_pipeline_request_does_not_leak_patterns(self):
         pattern = 'alpha-pipeline-pattern-0123456789'
         beta_secret = 'beta-reloaded-secret-0123456789'
-        self.set_config(
-            'alpha', f'\n[merge]\nprivate_patterns = ["{pattern}"]\n',
-            api_key=pattern)
+        self.set_config('alpha', api_key=pattern, pattern=pattern)
         self.seed_stage('beta', f'{beta_secret} ordinary {pattern}')
         self.start()
         with self.paused_pipeline('alpha'):
@@ -1363,9 +1363,7 @@ class HostSecretsTests(HostServeCase):
 
     def test_a_run_detail_request_keeps_literal_private_patterns_project_local(self):
         secret = 'alpha-sequential-pattern-0123456789'
-        self.set_config(
-            'alpha', f'\n[merge]\nprivate_patterns = ["{secret}"]\n',
-            api_key=secret)
+        self.set_config('alpha', api_key=secret, pattern=secret)
         self.seed_stage('alpha', f'saw {secret}')
         self.seed_stage('beta', f'ordinary {secret}')
         self.start()
@@ -1375,9 +1373,7 @@ class HostSecretsTests(HostServeCase):
 
     def test_a_run_detail_during_pipeline_does_not_leak_patterns(self):
         secret = 'alpha-run-detail-pattern-0123456789'
-        self.set_config(
-            'alpha', f'\n[merge]\nprivate_patterns = ["{secret}"]\n',
-            api_key=secret)
+        self.set_config('alpha', api_key=secret, pattern=secret)
         self.seed_stage('alpha', f'saw {secret}')
         self.seed_stage('beta', f'ordinary {secret}')
         self.start()
@@ -1399,11 +1395,9 @@ class HostSecretsTests(HostServeCase):
 
     def test_a_same_project_transcript_masks_a_pattern_held_by_pipeline(self):
         pattern = 'alpha-transcript-pattern-0123456789'
-        alpha_root = self.seed_transcript('alpha', 'sess-alpha', f'saw {pattern}')
-        beta_root = self.seed_transcript('beta', 'sess-beta', f'ordinary {pattern}')
-        self.set_config('alpha', f'\n[serve]\ntranscripts = ["{alpha_root}"]\n'
-                        f'[merge]\nprivate_patterns = ["{pattern}"]\n')
-        self.set_config('beta', f'\n[serve]\ntranscripts = ["{beta_root}"]\n')
+        self.set_config('alpha', self.seed_transcript('alpha', f'saw {pattern}'),
+                        pattern=pattern)
+        self.set_config('beta', self.seed_transcript('beta', f'ordinary {pattern}'))
         self.start()
         alpha_turn, beta_turn = self.turn_id('alpha'), self.turn_id('beta')
         with self.paused_pipeline('alpha'):
@@ -1413,25 +1407,20 @@ class HostSecretsTests(HostServeCase):
     def test_a_transcript_masks_rotated_secret_and_pattern_during_pipeline(self):
         secret_a = 'alpha-rotated-transcript-a-0123456789'
         secret_b = 'alpha-rotated-transcript-b-9876543210-longer'
-        alpha_root = self.seed_transcript('alpha', 'sess-alpha', f'saw {secret_a}')
-        beta_root = self.seed_transcript('beta', 'sess-beta', f'ordinary {secret_a}')
-        self.set_config(
-            'alpha', f'\n[serve]\ntranscripts = ["{alpha_root}"]\n'
-            f'[merge]\nprivate_patterns = ["{secret_a}"]\n', api_key=secret_a)
-        self.set_config('beta', f'\n[serve]\ntranscripts = ["{beta_root}"]\n')
+        alpha_t = self.seed_transcript('alpha', f'saw {secret_a}')
+        self.set_config('alpha', alpha_t, api_key=secret_a, pattern=secret_a)
+        self.set_config('beta', self.seed_transcript('beta', f'ordinary {secret_a}'))
         self.start()
         alpha_turn, beta_turn = self.turn_id('alpha'), self.turn_id('beta')
         with self.paused_pipeline('alpha'):
-            self.set_config(
-                'alpha', f'\n[serve]\ntranscripts = ["{alpha_root}"]\n'
-                f'[merge]\nprivate_patterns = ["{secret_b}"]\n', api_key=secret_b)
+            self.set_config('alpha', alpha_t, api_key=secret_b, pattern=secret_b)
             self.assertEqual(self.request('GET', '/status')[0], 200)
             self.assert_transcript('alpha', alpha_turn, 'saw [redacted]', secret_a)
             self.assert_transcript('beta', beta_turn, f'ordinary {secret_a}')
 
     def test_a_removed_pipeline_pattern_stays_redacted_for_that_project_only(self):
         pattern = 'alpha-removed-pattern-0123456789'
-        self.set_config('alpha', f'\n[merge]\nprivate_patterns = ["{pattern}"]\n')
+        self.set_config('alpha', pattern=pattern)
         self.seed_stage('alpha', f'saw {pattern}')
         self.seed_stage('beta', f'ordinary {pattern}')
         self.start()
@@ -1456,31 +1445,43 @@ class HostSecretsTests(HostServeCase):
         self.assertNotIn(secret_a, json.dumps(body))
 
     def test_scout_message_post_preserves_retired_secret_before_storage(self):
-        secret_a = 'scout-message-secret-a-0123456789'
-        self.set_config('alpha', api_key=secret_a)
+        secret_a, pattern_a = 'scout-secret-a-0123456789', 'scout-pattern-a-0123456789'
+        beta_pattern = 'beta-scout-sweep-pattern-0123456789'
+        self.set_config('alpha', api_key=secret_a, pattern=pattern_a)
+        self.set_config('beta', pattern=beta_pattern)
+        self.seed_stage('alpha', f'ordinary {beta_pattern}')
         self.host_config(machine_token_file=self.machine(), actions=True)
-        store_path = str(Project.locate(self.paths['alpha']).store_path)
-        with store.open(store_path) as conn:
-            scout_id = store.scouts.create_scout(conn, 1, 'check', 'research', 10)
+        scouts = {}
+        for name in ('alpha', 'beta'):
+            with store.open(str(Project.locate(self.paths[name]).store_path)) as conn:
+                sid = store.scouts.create_scout(conn, 1, 'check', 'research', 10)
+                store.scouts.end_scout(conn, sid, 'done', 'finished')
+                if name == 'beta':
+                    store.scout_thread.post_message(
+                        conn, sid, 'maintainer', 'ask', 'wait', now=1)
+                scouts[name] = sid
         self.start()
+        self.assertEqual(self.request('GET', '/projects/alpha/runs/1')[0], 200)
         self.set_config('alpha', api_key='scout-message-secret-b-9876543210')
         self.assertEqual(self.request('GET', '/status')[0], 200)
-        code, body = self.request(
-            'POST', '/projects/alpha/actions/scout-message', bearer(MACHINE),
-            {'scout': scout_id, 'mode': 'ask', 'text': f'ordinary {secret_a}'})
+        text = f'ordinary {secret_a} {pattern_a}'
+        with patch('holophyte.scout.scout_sweep.start_scout', return_value='pid 0'):
+            code, body = self.request(
+                'POST', '/projects/alpha/actions/scout-message', bearer(MACHINE),
+                {'scout': scouts['alpha'], 'mode': 'ask', 'text': text})
         self.assertEqual((code, body['ok']), (200, True), body)
-        with store.open(store_path) as conn:
-            (stored,) = conn.execute(
-                'SELECT text FROM threadMessages WHERE id = ?',
-                (body['message'],)).fetchone()
-        self.assertEqual(stored, f'ordinary {secret_a}')
+        with store.open(str(Project.locate(self.paths['alpha']).store_path)) as conn:
+            stored = conn.execute(
+                'SELECT text FROM threadMessages WHERE id = ?', (body['message'],)
+            ).fetchone()[0]
+        self.assertEqual(stored, text)
+        self.assert_stage_error('alpha', f'ordinary {beta_pattern}')
 
     def test_harnesses_masks_rotated_secret_whose_prefix_was_remembered(self):
         import holophyte.serve.server as serve_server
         secret_a = 'harness-prefix-secret-0123456789'
         secret_b = secret_a + '-new-suffix'
-        self.set_config('alpha', f'\n[merge]\nprivate_patterns = ["{secret_a}"]\n',
-                        api_key=secret_a)
+        self.set_config('alpha', api_key=secret_a, pattern=secret_a)
         self.start()
         self.assertEqual(self.request('GET', '/projects/alpha/runs/1')[0], 200)
         real_harnesses = serve_server.harnesses

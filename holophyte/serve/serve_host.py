@@ -23,6 +23,8 @@ from holophyte.loop.pool_handoff import workers_on_previous_build
 from holophyte.loop.reexec import SWEEP_UNIT, systemctl_user
 from holophyte.redact import known_secrets, outbound, project_scope
 from holophyte.scout.filing import SCOUT_FILE_ACTION
+from holophyte.scout.launch import SCOUT_ACTION
+from holophyte.scout.thread_action import SCOUT_MESSAGE_ACTION
 from holophyte.serve.console_build import console_state, refresh_console
 from holophyte.serve.serve_actions import (
     ACTIONS,
@@ -58,6 +60,8 @@ RESTART_DAEMON = "restart-daemon"
 HOST_LEDGER = "host-actions.jsonl"
 HOST_ACTIONS = ACTIONS - {"restart-supervisor"}
 MACHINE_ONLY = (ACTIONS_PREFIX + MERGE_ACTION, ACTIONS_PREFIX + SCOUT_FILE_ACTION)
+UNSCOPED_POSTS = (ACTIONS_PREFIX + SCOUT_ACTION,
+                  ACTIONS_PREFIX + SCOUT_MESSAGE_ACTION)
 # The sweep unit's `TimeoutStartSec`.
 SWEEP_TIMEOUT_SEC = 120
 SWEEP_FIELDS = ("started", "ended", "revision", "pid", "exit", "projects")
@@ -393,20 +397,25 @@ class HostHandler(StatusHandler):
         except (Exception, SystemExit) as bad:
             self.answer(*self.failure(scope, path, bad))
 
+    def _post_project(self, scope, path):
+        board = post_path(path)
+        if board is not None:
+            return post_ticket(self, scope, path, *board)
+        if path in MACHINE_ONLY and self.server.actions \
+                and not self.admitted(self.server.write_token):
+            return self.answer(401, {})
+        return self.post(scope, path)
+
     def do_POST(self):
         found = self.route(urlsplit(self.path).path)
         if found is None:
             return
         scope, path = found
         if scope is not None:
+            if path in UNSCOPED_POSTS:
+                return self._post_project(scope, path)
             with _request_scope(scope):
-                board = post_path(path)
-                if board is not None:
-                    return post_ticket(self, scope, path, *board)
-                if path in MACHINE_ONLY and self.server.actions \
-                        and not self.admitted(self.server.write_token):
-                    return self.answer(401, {})
-                return self.post(scope, path)
+                return self._post_project(scope, path)
         if not path.startswith(ACTIONS_PREFIX):
             return self.refuse()
         server = self.server
@@ -469,13 +478,14 @@ class HostHandler(StatusHandler):
 
     def failure(self, scope, path, bad):
         name = scope.unit_name
-        if isinstance(bad, (SchemaNewer, sqlite3.Error)):
-            if isinstance(bad, SchemaNewer) and self.server.code_check:
-                self.server.code_check.check_now()
-            return 503, {"error": project_error(scope.project, bad),
-                         "project": name}
-        code, body = action_failure(scope.project, scope.prefix + path, bad)
-        return code, {**body, "project": name}
+        with _request_scope(scope):
+            if isinstance(bad, (SchemaNewer, sqlite3.Error)):
+                if isinstance(bad, SchemaNewer) and self.server.code_check:
+                    self.server.code_check.check_now()
+                return 503, {"error": project_error(scope.project, bad),
+                             "project": name}
+            code, body = action_failure(scope.project, scope.prefix + path, bad)
+            return code, {**body, "project": name}
 
 
 class HostServer(StatusServer):
