@@ -390,7 +390,8 @@ def land_through_queue(target, conn, run_id, pull, sha):
 
 def verified_merge(project, conn, run_id, provider, task_id, issue_id, branch,
                    wt, sha, beat_s, pull, reviewed, verified, verify_cmd,
-                   contracts, ticket, budget_min, retry_conflicts):
+                   contracts, ticket, budget_min, retry_conflicts,
+                   exempt_checks=False):
     from holophyte.loop.merge_gate import (
         _gate_lock,
         _has_required_checks,
@@ -398,7 +399,7 @@ def verified_merge(project, conn, run_id, provider, task_id, issue_id, branch,
     )
     from holophyte.pr.pullrequest import _merge_pr
     if sha != verified:
-        run_checks = (verified is None
+        run_checks = (not exempt_checks
                       and _has_required_checks(conn, run_id))
         lock = (_gate_lock(project, conn, run_id, provider, task_id, branch,
                            sha, beat_s)

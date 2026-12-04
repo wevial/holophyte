@@ -353,7 +353,7 @@ class RetireCheckTests(RetireFixture):
                 sha, "verify", "verify diagnostic line")
         self.assertIn("verify diagnostic line", buf.getvalue())
 
-    def test_a_local_merge_lands_only_after_multi_pass_crlf_cleanup(self):
+    def test_required_check_on_fully_cleaned_crlf_head_blocks_local_merge(self):
         message = (
             "work\n\n"
             "Build credit: bot\r\n"

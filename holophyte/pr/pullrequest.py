@@ -59,6 +59,7 @@ def _resume_on_pr(run, carried, verify_cmd, contracts, body, criteria=()):
                          f" not babysitting {url}")
     sha = _sync_branch_from_origin(project, conn, run_id, provider, task_id,
                                    branch, wt, url, reviewed)
+    synced_moved = sha != carried.sha
     with store.transaction(conn):
         store.set_pull_request(conn, run_id, url, carried.sha)
         store.record_event(conn, run_id, "pull_request",
@@ -82,6 +83,7 @@ def _resume_on_pr(run, carried, verify_cmd, contracts, body, criteria=()):
         run, beat_s, ticket,
         verify_cmd, contracts, criteria, approved=carried.approved,
         reviewed=reviewed, verified=None, just_pushed=pushed,
+        needs_checks=synced_moved,
         fix_note=None if not note or note.startswith(pr_activity.WAKE_NOTE)
         else note)
     return run_state.land(run, True)

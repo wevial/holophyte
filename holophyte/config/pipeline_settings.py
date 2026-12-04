@@ -83,7 +83,11 @@ def pinned_checks(project):
 def pipeline_checks(project, config=None):
     config = project.config() if config is None else config
     table = config.get("pipeline", {})
-    entries = table.get("check", []) if isinstance(table, dict) else []
+    if not isinstance(table, dict):
+        raise SystemExit(
+            f"[holo2] {project.config_path}: [pipeline] must be a table, got "
+            f"{type(table).__name__}")
+    entries = table.get("check", [])
     if not isinstance(entries, list):
         raise SystemExit(
             f"[holo2] {project.config_path}: [[pipeline.check]] must be an "

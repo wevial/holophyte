@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 from babysit_fixture import ConflictingMainHelpers  # noqa: E402
-from fake_agent import APPROVE, Commit, Idle  # noqa: E402
+from fake_agent import APPROVE, Commit, Idle, Reply  # noqa: E402
 from loop_fixture import (  # noqa: E402
     BRANCH,
     UNTRIMMED,
@@ -187,6 +187,26 @@ class PinReadFailureGateTests(LoopFixture):
                           for event in events],
                          [("pipeline_checks", "run")] * 2)
 
+    def test_a_non_table_pipeline_config_fails_closed_at_the_merge_gate(self):
+        self.configure('pipeline = "invalid"\n' + UNTRIMMED)
+        with self.assertRaises(SystemExit) as stopped:
+            pipeline_settings.pipeline_checks(self.project)
+        self.assertIn("[pipeline] must be a table", str(stopped.exception))
+
+        self.loop(Commit("work", path="app.txt"), APPROVE)
+
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertEqual(self.git("rev-parse", "main").strip(), self.base)
+        [(failure_text,)] = self.read(
+            "SELECT text FROM ledger WHERE kind = 'failure'")
+        self.assertIn("did not complete", failure_text)
+        self.assertIn("not pinned", failure_text)
+        events = [json.loads(payload) for (payload,) in self.read(
+            "SELECT payload FROM runEvents WHERE kind = 'stage_record_failed'")]
+        self.assertIn(("pipeline_checks", "pin"),
+                      [(event["write"], event.get("phase")) for event in events])
+
 
 class RefreshedQueueRetryTests(ConflictingMainHelpers, MergeModeFixture):
     def move_remote_main(self, path, body):
@@ -343,6 +363,44 @@ class RefreshedQueueRetryTests(ConflictingMainHelpers, MergeModeFixture):
         with sqlite3.connect(self.db) as conn:
             pinned = store.pipelines.run_pipelines(conn, [2])[2]
         self.assertFalse(pinned.get("checks_unpinned"))
+
+    def test_a_resumed_babysitter_fix_skips_required_checks_and_merge_lock(
+            self):
+        lock = gates.merge_lock_path(self.project)
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "auto"\npr_quiet_sec = 0\n'
+            + check_table("post_trim", "trim", ["! test -f fix.txt"], "required"))
+        self.fake_route(states=[self.pr_state(checks="pending")])
+        self.loop(Commit("work", path="app.txt"), APPROVE, Idle(""),
+                  provider=self.provider())
+        original = self.git("rev-parse", f"refs/heads/{BRANCH}").strip()
+        for path in self.api_dir.iterdir():
+            path.unlink()
+        self.serve(self.pr_state([self.DEFECT], head=original), self.pr_state())
+        holophyte.cli.operator.babysit_ticket(
+            self.project, "KO-131", holophyte.cli.operator.BABYSIT_DEFAULT_NOTE,
+            out=io.StringIO())
+
+        with patch.object(gates, "MERGE_LOCK_WAIT_SEC", 0):
+            self.loop(
+                Reply("THREAD 1: ADDRESS -- real bug"),
+                Commit("fix bug", path="fix.txt"),
+                LockDuringApprove(lock), Idle(""),
+                provider=self.provider())
+
+        self.assertEqual(
+            self.read("SELECT outcome, failureKind, mergeSha FROM runs"
+                      " WHERE id = 2"),
+            [("merged", None, self.MERGE_SHA)])
+        fixed = self.pushed()[-1][1]
+        self.assertNotEqual(fixed, original)
+        self.assertEqual(
+            [v["sha"] for kind, v in self.api_calls() if kind == "merge"],
+            [fixed])
+        self.assertFalse(any(sha == fixed
+                             for sha, *_ in self.stage_attempts("post_trim")))
+        self.assertEqual(gates.read_merge_lock(lock)[0], 7)
 
 
 if __name__ == "__main__":

@@ -24,9 +24,12 @@ from holophyte.babysit.description_review import (
 from holophyte.babysit.main_side import verify_detached_main
 from holophyte.babysit.note_triage import triage_notes, untriaged
 from holophyte.babysit.pass_ends import (
+    GateTrack,
     _at_the_cap,
     _merge_or_fix_checks,
     _merged_meanwhile,
+    _refresh_branch,
+    _resettle,
 )
 from holophyte.babysit.thread_answers import answer_asks, post
 from holophyte.babysit.thread_findings import thread_finding
@@ -241,21 +244,6 @@ def _babysit(run, *args, **kwargs):
     return result.merge_sha if legacy else result
 
 
-def _refresh_branch(run, sha, beat_s, pull, reviewed, verified, refreshes, **kw):
-    merged, pushed_state, reviewed = _merge_origin_main(
-        run.project, run.conn, run.run_id, run.provider, run.task_id, run.branch,
-        run.wt, sha, beat_s, pull, run.budget_min, reviewed=reviewed, **kw)
-    kept = verified if merged == sha else None
-    return merged, pushed_state, reviewed, kept, refreshes + 1
-
-
-def _resettle(run, sha, beat_s, pull, state, reviewed, verified, refreshes, **kw):
-    if state.mergeable != "CONFLICTING":
-        return sha, None, reviewed, verified, refreshes
-    return _refresh_branch(run, sha, beat_s, pull, reviewed, verified,
-                           refreshes, **kw)
-
-
 def _pull_of(url, branch, sha):
     pull = pr_status.parse_pr_url(url)
     if pull is None:
@@ -266,7 +254,7 @@ def _pull_of(url, branch, sha):
 
 def _babysit_pass(run, beat_s, ticket, verify_cmd, contracts, criteria=(),
                    approved=False, reviewed=None, verified=None, fix_note=None,
-                   just_pushed=False):
+                   just_pushed=False, needs_checks=False):
     """Human approval covers only the released sha; later fixes are reviewed."""
     project, conn, run_id, provider = run.project, run.conn, run.run_id, run.provider
     task_id = run.task_id
@@ -282,19 +270,21 @@ def _babysit_pass(run, beat_s, ticket, verify_cmd, contracts, criteria=(),
         reviewed) if just_pushed else None)
     refresh = {}  # Only the known main-refresh update inherits the quiet clock.
     check_fix = CheckFix()  # One rerun, capped fix rounds per babysit.
+    gate = GateTrack(verified=verified, needs_checks=needs_checks)
     pass_no, refreshes, triaged = 0, 0, {}
     marked, released = False, None
     approved_sha = reviewed if approved else None
     while pass_no < merge.pr_rounds and refreshes < merge.pr_main_refreshes:
         pass_no += 1
         stop_if_requested(conn, run_id, "merge_gate")
-        retrigger = Retrigger(run, beat_s, pull, sha, reviewed, verified)
+        retrigger = Retrigger(run, beat_s, pull, sha, reviewed)
         state = _settled_or_park(
             project, conn, run_id, beat_s, pull, pushed_state, provider,
             task_id, branch, sha, reviewed, refresh, retrigger,
             park_ci=sha == run.sha and not check_fix.reran,
             approval=approved_sha if approved else None)
-        sha, reviewed, verified = retrigger.sha, retrigger.reviewed, retrigger.verified
+        gate.record_refresh(sha, retrigger.sha)
+        sha, reviewed = retrigger.sha, retrigger.reviewed
         pushed_state = None
         ticket = maintainer_notes.amended_ticket(conn, run_id, contract, url)
         stop_if_requested(conn, run_id, "merge_gate")
@@ -311,8 +301,8 @@ def _babysit_pass(run, beat_s, ticket, verify_cmd, contracts, criteria=(),
         # UNKNOWN is not a conflict.
         if state.mergeable == "CONFLICTING" or (state is not answered
                                                 and not state.threads):
-            sha, pushed_state, reviewed, verified, refreshes = _resettle(
-                run, sha, beat_s, pull, state, reviewed, verified, refreshes,
+            sha, pushed_state, reviewed, refreshes = _resettle(
+                run, sha, beat_s, pull, state, reviewed, gate, refreshes,
                 refresh=refresh, verify_cmd=verify_cmd, contracts=contracts,
                 ticket=ticket, previous=state if state is answered else None,
                 criteria=criteria)
@@ -320,11 +310,10 @@ def _babysit_pass(run, beat_s, ticket, verify_cmd, contracts, criteria=(),
             continue
         rnd = _next_round(conn, run_id)
         if state.threads:
-            sha = _answer_threads(project, conn, run_id, provider, task_id,
-                                  branch, wt, sha, beat_s, pull, state, rnd,
-                                  pass_no, model, ticket, verify_cmd,
-                                  contracts, budget_min, reviewed=reviewed,
-                                  criteria=criteria)
+            sha = gate.record_fix(sha, _answer_threads(
+                project, conn, run_id, provider, task_id, branch, wt, sha,
+                beat_s, pull, state, rnd, pass_no, model, ticket, verify_cmd,
+                contracts, budget_min, reviewed=reviewed, criteria=criteria))
             pushed_state = (_just_pushed_state(
                 project, conn, run_id, provider, task_id, branch, sha,
                 beat_s, pull, reviewed) if sha != state.head_sha else None)
@@ -337,10 +326,11 @@ def _babysit_pass(run, beat_s, ticket, verify_cmd, contracts, criteria=(),
                f"Babysit pass {pass_no} over {pull.url}: no unresolved"
                f" threads, checks {state.checks}", provider)
         if state.checks != "success":
-            sha, pushed_state = fix_checks_or_park(
+            fixed, pushed_state = fix_checks_or_park(
                 replace(run, sha=sha), beat_s, pull, state, ticket, verify_cmd,
                 contracts, pass_no, reviewed, check_fix,
                 approval=approved_sha if approved else None)
+            sha = gate.record_fix(sha, fixed)
             pull = replace(pull, awaited=check_fix.awaited)
             continue
         check_fix.note_optional(conn, run_id, state)
@@ -354,7 +344,7 @@ def _babysit_pass(run, beat_s, ticket, verify_cmd, contracts, criteria=(),
             budget_min, notes=state.notes)
         if fixed != sha:
             fix_note = None  # One fix allowance per babysit, past the cap too.
-            sha = reviewed = fixed
+            sha = reviewed = gate.record_fix(sha, fixed)
             pushed_state = _just_pushed_state(
                 project, conn, run_id, provider, task_id, branch, sha,
                 beat_s, pull, reviewed)
@@ -374,17 +364,18 @@ def _babysit_pass(run, beat_s, ticket, verify_cmd, contracts, criteria=(),
             continue
         if merge.approve == "auto" or approved:
             try:
-                merge_sha, sha, pushed_state, verified = _merge_or_fix_checks(
+                merge_sha, sha, pushed_state = _merge_or_fix_checks(
                     replace(run, sha=sha), beat_s, pull, state, reviewed,
-                    verified, ticket, verify_cmd, contracts, pass_no, check_fix)
+                    gate, ticket, verify_cmd, contracts, pass_no, check_fix)
                 if merge_sha is None:
                     continue
                 return replace(run, sha=sha, merge_sha=merge_sha)
             except github.MergeRefused as refused:
+                gate.record_gated(sha)
                 set_phase(conn, run_id, "merge_gate",
                           f"GitHub refused the merge: {refused}")
-                sha, pushed_state, reviewed, verified, refreshes = _refresh_branch(
-                    run, sha, beat_s, pull, reviewed, sha, refreshes, refusal=refused,
+                sha, pushed_state, reviewed, refreshes = _refresh_branch(
+                    run, sha, beat_s, pull, reviewed, gate, refreshes, refusal=refused,
                     previous=state, refresh=refresh, verify_cmd=verify_cmd,
                     contracts=contracts, ticket=ticket, criteria=criteria)
                 pass_no -= 1
