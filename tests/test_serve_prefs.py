@@ -42,11 +42,21 @@ class PrefsCase(HostServeCase):
 
 
 class PrefsReadWriteTests(PrefsCase):
-    def test_an_empty_home_answers_both_null_and_creates_no_file(self):
+    def test_an_empty_home_answers_all_null_and_creates_no_file(self):
         self.start()
-        self.assertEqual(self.request("GET", "/prefs"),
-                         (200, {"day_log": None, "updated_ms": None}))
+        self.assertEqual(
+            self.request("GET", "/prefs"),
+            (200, {"day_log": None, "merged_rows": None, "updated_ms": None}))
         self.assertFalse(self.prefs_file().exists())
+
+    def test_a_stored_document_without_merged_rows_reads_merged_rows_as_null(self):
+        self.start()
+        self.prefs_file().write_text(json.dumps({
+            "day_log": DAY_LOG, "updated_ms": 1750000000000}))
+        self.assertEqual(
+            self.request("GET", "/prefs"),
+            (200, {"day_log": DAY_LOG, "merged_rows": None,
+                   "updated_ms": 1750000000000}))
 
     def test_a_put_day_log_is_answered_read_back_and_kept_owner_only(self):
         self.start_writable()
@@ -59,6 +69,22 @@ class PrefsReadWriteTests(PrefsCase):
         self.assertEqual(self.request("GET", "/prefs"), (200, body))
         self.assertEqual(stat.S_IMODE(os.stat(self.prefs_file()).st_mode),
                          0o600)
+
+    def test_put_merged_rows_stores_each_choice_and_preserves_day_log(self):
+        self.start_writable()
+        self.request("PUT", "/prefs", bearer(MACHINE), {"day_log": DAY_LOG})
+        for choice in (20, "all", 5, 10, None):
+            with self.subTest(choice=choice):
+                code, body = self.request("PUT", "/prefs", bearer(MACHINE),
+                                          {"merged_rows": choice})
+                self.assertEqual((code, body["merged_rows"], body["day_log"]),
+                                 (200, choice, DAY_LOG))
+                self.assertEqual(self.request("GET", "/prefs"), (200, body))
+        self.request("PUT", "/prefs", bearer(MACHINE), {"merged_rows": 20})
+        self.request("PUT", "/prefs", bearer(MACHINE), {"day_log": None})
+        read_body = self.request("GET", "/prefs")[1]
+        self.assertEqual((read_body["merged_rows"], read_body["day_log"]),
+                         (20, None))
 
     def test_an_empty_put_keeps_the_day_log_and_a_null_removes_it(self):
         self.start_writable()
@@ -74,8 +100,9 @@ class PrefsReadWriteTests(PrefsCase):
         self.start_writable()
         self.prefs_file().write_text("not json {")
         code, body = self.request("GET", "/prefs")
-        self.assertEqual((code, body["day_log"], body["updated_ms"]),
-                         (200, None, None))
+        self.assertEqual(
+            (code, body["day_log"], body["merged_rows"], body["updated_ms"]),
+            (200, None, None, None))
         self.assertIn(str(self.prefs_file()), body["error"])
         code, body = self.request("PUT", "/prefs", bearer(MACHINE),
                                   {"day_log": DAY_LOG})
@@ -128,6 +155,20 @@ class PrefsRefusalTests(PrefsCase):
         del many["item-64"]
         self.assertEqual(self.send(day_log(items=many), bearer(MACHINE))[0],
                          200)
+
+    def test_invalid_merged_rows_is_400_naming_it_and_preserves_stored_value(self):
+        self.start_writable()
+        self.request("PUT", "/prefs", bearer(MACHINE), {"merged_rows": 20})
+        before = self.prefs_file().read_bytes()
+        for bad in (7, 5.0, "5", True, "some", []):
+            with self.subTest(bad=bad):
+                code, body = self.request("PUT", "/prefs", bearer(MACHINE),
+                                          {"merged_rows": bad})
+                self.assertEqual(code, 400, body)
+                self.assertIn("merged_rows", body["error"])
+                self.assertEqual(self.prefs_file().read_bytes(), before)
+                self.assertEqual(
+                    self.request("GET", "/prefs")[1]["merged_rows"], 20)
 
     def test_a_put_without_the_machine_token_is_401_and_writes_nothing(self):
         self.config("alpha", '[serve]\ntoken_file = "{}"\n'.format(
