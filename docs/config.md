@@ -2342,6 +2342,13 @@ against the ticket's existing review round cap. A check after `trim` reports
 to round 1. If a required check after `implement` still fails on the final
 candidate, the run stops at the cap and preserves the branch for the maintainer.
 
+Every required check, whatever its `after`, runs again at the merge gate on
+the head the gate lands, after its verify passes, unless that check already
+passed at that head in this run. A failure there preserves the branch, parks
+the ticket and stops the run with failure kind `verify`, the way a red verify
+at the gate does. A retire commit that fails a required check is reverted,
+like one with red verify.
+
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `id` | Default: none (required) | The stage's id: a non-empty string no other check and no standard stage (`critic`, `implement`, `trim`, `verify`, `review`, `merge_gate`, `capture`, `covering_fix`, `check_fix`, `capture_fix`, `waiting`) uses. |

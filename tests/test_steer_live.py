@@ -23,6 +23,8 @@ from tests.fake_agent import (
     REQUEST_CHANGES_AGAIN,
     Commit,
 )
+from tests.loop_fixture import BRANCH
+from tests.test_pipeline_checks import check_table
 from tests.test_steer import SteerFixture
 
 NOTE = "also log the port"
@@ -209,6 +211,33 @@ class DeliveryTests(LiveSteerFixture):
         self.assertTrue(self.amended(fake.turns[-2].goal, NOTE))
         self.assertTrue(self.amended(fake.turns[-1].goal, NOTE))
         self.assertEqual(self.consumed_by(), [(self.only_run(),)])
+
+    def test_a_steer_commit_failing_a_required_check_fails_at_the_merge_gate(self):
+        self.configure(check_table(
+            "lint", "implement", ["! grep -q BROKEN app.txt"], "required"))
+        fake, _ = self.loop(
+            Commit("the thing", path="app.txt"), REQUEST_CHANGES,
+            Commit("the fix", path="app.txt", body="fixed\n"),
+            REQUEST_CHANGES_AGAIN,
+            Steering(self, Commit("the second fix", path="app.txt",
+                                  body="fixed again\n"), "-n", NOTE),
+            Commit("the steer", path="app.txt", body="BROKEN\n"), PASS)
+
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertEqual(self.git("rev-parse", "main").strip(), self.base)
+        steered = self.git("rev-parse", BRANCH).strip()
+        self.assertEqual(fake.turns[-1].candidate_sha, steered)
+        attempts = [(sha, outcome, edge, json.loads(detail))
+                    for sha, outcome, edge, detail in self.read(
+                        "SELECT inputSha, outcome, edge, detail"
+                        " FROM stageAttempts WHERE stageId = 'lint'"
+                        " ORDER BY id")]
+        self.assertEqual(attempts[-1][:3], (steered, "fail", "on_fail"))
+        self.assertTrue(attempts[-1][3]["gate"])
+        [(failure_text,)] = self.read(
+            "SELECT text FROM ledger WHERE kind = 'failure'")
+        self.assertIn("lint", failure_text)
 
     def test_a_hint_a_steer_turn_carried_reaches_no_later_reviewer_or_adjudicator(self):
         fake, _ = self.loop(

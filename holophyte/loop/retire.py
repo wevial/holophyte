@@ -37,6 +37,8 @@ from holophyte.review.reply_parsing import (
     _JS_TITLE,
     test_references,
 )
+from holophyte.stages import checks
+from holophyte.stages import record as stage_record
 
 SUBJECT = "retire: run-added tests"
 NO_CANDIDATE = "no run-added test outside the protected set"
@@ -114,8 +116,8 @@ def retire(project, conn, run_id, beat_s, wt, base_sha, sha, ticket,
     if not reason and not _commits(wt, sha) and _head(wt) == sha:
         record("nothing", None, out=out)
         return sha
-    green = partial(_green, project, conn, run_id, beat_s, wt, verify_cmd,
-                    contracts)
+    green = partial(_retire_green, project, conn, run_id, beat_s, wt, base_sha,
+                    verify_cmd, contracts)
     reason = reason or _unsound(wt, base, sha, ticket, candidates, green)
     if reason:
         _land(wt, sha, untracked)
@@ -241,9 +243,23 @@ def _unsound(wt, base, sha, ticket, candidates, green):
         reasons.append("the commit body has no RETIRED line for: "
                        + ", ".join(unexplained))
     reasons += removed_outside_scope(wt, base, head, ticket)
-    if not reasons and not green():
-        reasons.append("verify was red at the retire commit")
+    if not reasons and (failed := green()):
+        reasons.append(failed)
     return "; ".join(reasons) or None
+
+
+def _retire_green(project, conn, run_id, beat_s, wt, base_sha, verify_cmd,
+                  contracts):
+    if not _green(project, conn, run_id, beat_s, wt, verify_cmd, contracts):
+        return "verify was red at the retire commit"
+    findings = []
+    stage_record.checks_guarded(conn, run_id, lambda: findings.extend(
+        checks.run_required(project, conn, run_id, beat_s, wt, base_sha,
+                            _head(wt), retire=True)))
+    if not findings:
+        return None
+    names = ", ".join(finding["path"] for finding in findings)
+    return f"required check {names} failed at the retire commit"
 
 
 def _shape(wt, sha):

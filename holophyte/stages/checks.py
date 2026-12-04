@@ -12,7 +12,11 @@ from pathlib import Path
 
 from holophyte.agents.review_workspace import review_base
 from holophyte.config.config_tables import verify_config
-from holophyte.config.pipeline_settings import check_secrets, current_checks
+from holophyte.config.pipeline_settings import (
+    CHECK_AFTER,
+    check_secrets,
+    current_checks,
+)
 from holophyte.isolation.isolation_git import git
 from holophyte.isolation.launcher import SignalExit
 from holophyte.loop.gates import _verify_command
@@ -50,6 +54,31 @@ def run(project, conn, run_id, beat_s, wt, base_sha, sha, after, *,
                 project, conn, run_id, beat_s, wt, base_sha, sha, check,
                 detail, findings))
     return findings
+
+
+def run_required(project, conn, run_id, beat_s, wt, base_sha, sha, **detail):
+    findings = []
+    entries = []
+    for after in CHECK_AFTER:
+        record.checks_guarded(conn, run_id, lambda after=after: entries.extend(
+            configured(project, conn, run_id, after)))
+    for check in entries:
+        if check["mode"] != "required" or _passed_here(
+                conn, run_id, check["id"], sha):
+            continue
+        record.checks_guarded(conn, run_id, lambda check=check: (
+            None if skip_reason(check, wt, base_sha, sha) else _run_one(
+                project, conn, run_id, beat_s, wt, base_sha, sha, check,
+                detail, findings)))
+    return findings
+
+
+def _passed_here(conn, run_id, stage_id, sha):
+    if conn is None or run_id is None:
+        return False
+    previous = record.guarded(conn, run_id, "stage_read", lambda: _prior_result(
+        conn, run_id, stage_id, sha))
+    return previous not in (None, record.REFUSED) and previous[0] == "pass"
 
 
 def _after_trim(conn, run_id, wt):

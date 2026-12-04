@@ -4,10 +4,13 @@ from dataclasses import replace
 
 import store
 import store.read
+from holophyte.agents.review_workspace import cut_base
 from holophyte.babysit.babysitter import _babysit
 from holophyte.board.projection import block_ticket, ledger, merge_drift, mirror_task
 from holophyte.config.config_tables import merge_config, sweep_config, verify_config
+from holophyte.config.pipeline_settings import current_checks
 from holophyte.environment_git import refuse_environment_history
+from holophyte.isolation.launcher import SignalExit
 from holophyte.loop import run as run_state
 from holophyte.loop.claim import _resolve_merge_conflict, reuse_leftover
 from holophyte.loop.gates import (
@@ -36,8 +39,9 @@ from holophyte.pr.pullrequest import (
 from holophyte.redact import safe_print as print
 from holophyte.review.findings import commit_findings
 from holophyte.review.reproduce import tests_only_line
-from holophyte.stages import record
+from holophyte.stages import checks, record
 from holophyte.story.story_drift import advance_generation, review_refresh, shared_files
+from store import pipelines
 
 
 class DriftRequeued(store.RunEnded):
@@ -304,6 +308,8 @@ def _gate(project, conn, run_id, provider, task_id, issue_id, branch, wt,
         raise RunFailure(f"verify failed before merge{merged}; branch {branch}"
                          f" preserved at {sha[:12]}", "verify")
     print("[holo2] verify ok before merge")
+    _gate_checks(project, conn, run_id, provider, task_id, branch, wt, beat_s,
+                 reviewed, sha)
     if shared:
         review_refresh(project, conn, run_id, provider, task_id, branch, wt,
                        reviewed, sha, beat_s, ticket, verify_cmd, out, shared)
@@ -332,6 +338,47 @@ def _gate(project, conn, run_id, provider, task_id, issue_id, branch, wt,
                          f" ({', '.join(drift)}); branch {branch} preserved"
                          f" at {sha[:12]}")
     return ok, sha
+
+
+def _has_required_checks(project, conn, run_id):
+    try:
+        pinned = (pipelines.run_pipelines(conn, [run_id]).get(run_id)
+                  if conn is not None and run_id is not None else None)
+        stages = (pinned.get("stages", []) if pinned
+                  else current_checks(project))
+    except SignalExit:
+        raise
+    except (Exception, SystemExit):
+        return True
+    return any("after" in stage and stage.get("mode") == "required"
+               for stage in stages)
+
+
+def _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
+                 beat_s, reviewed, sha):
+    if not _has_required_checks(project, conn, run_id):
+        return
+    findings = []
+    record.checks_guarded(conn, run_id, lambda: findings.extend(
+        checks.run_required(project, conn, run_id, beat_s, wt,
+                            cut_base(wt), sha, gate=True)))
+    stop_if_requested(conn, run_id, "merge_gate")
+    if not findings:
+        return
+    names = ", ".join(finding["path"] for finding in findings)
+    report = "\n\n".join(finding["message"] for finding in findings)
+    merged = _merged_tree(wt, reviewed, sha)
+    print(f"[holo2] required check {names} FAILED before merge; leaving "
+          f"branch {branch} at {sha} for a human:\n{report}")
+    _park_at_gate(
+        conn, run_id, provider, task_id, branch, sha,
+        f"required check {names} failed at the merge gate{merged}:\n"
+        f"{report[-2000:]}",
+        f"FAILED required check {names} before merge.\n\n{report}\n")
+    raise RunFailure(
+        f"required check {names} failed before merge{merged};"
+        f" {findings[0]['title']}; branch {branch} preserved at {sha[:12]}",
+        "verify")
 
 
 def _end_if_canceled(conn, run_id, provider, task_id):
