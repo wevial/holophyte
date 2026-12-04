@@ -411,10 +411,7 @@ def values_held(values, *, process_wide=False):
         yield
     finally:
         with _environment_lock:
-            counts.subtract(normalized)
-            for value in normalized:
-                if counts[value] <= 0:
-                    del counts[value]
+            counts -= collections.Counter(normalized)
         if token is not None:
             _held_values.reset(token)
 
@@ -459,19 +456,18 @@ def known_secrets(document, environ=None):
 
 
 _SECRETS_SEEN = {}
-_SECRETS_SEEN_LOCK = threading.Lock()
 
 
 def remember_secrets(config_path, secrets):
     values = tuple(v for v in secrets if v)
     if not values:
         return
-    with _SECRETS_SEEN_LOCK:
+    with _environment_lock:
         _SECRETS_SEEN.setdefault(str(config_path), set()).update(values)
 
 
 def seen_secrets(config_path):
-    with _SECRETS_SEEN_LOCK:
+    with _environment_lock:
         return frozenset(_SECRETS_SEEN.get(str(config_path), ()))
 
 
