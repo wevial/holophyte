@@ -22,6 +22,7 @@ from holophyte.loop.reexec import (
     systemd_runner,
     transient_unit,
 )
+from holophyte.redact import project_scope
 from holophyte.scout.answer import current_ask, fail_answer
 from holophyte.scout.follow_up import current_pass, fail_pass
 from holophyte.scout.scout_process import scout_dir
@@ -306,11 +307,12 @@ def _start_queued(entries, limit, out, key, now):
             continue
         name = key(entry)
         try:
-            conn = store.open(str(entry.target.store_path))
-            try:
-                live += _account(name, entry, conn, now, out, queued)
-            finally:
-                conn.close()
+            with project_scope(entry.target.config_path):
+                conn = store.open(str(entry.target.store_path))
+                try:
+                    live += _account(name, entry, conn, now, out, queued)
+                finally:
+                    conn.close()
         except (Exception, SystemExit) as bad:  # noqa: BLE001 - the project boundary
             print(f"[holo2] {name}: scout step failed: {bad}", file=out)
             unknown = True
@@ -324,10 +326,11 @@ def _start_queued(entries, limit, out, key, now):
             break
         answers = isinstance(row, Message)
         try:
-            if (_start_message if answers else _start)(name, target, row, out):
-                live += 1
-                started.append((target.path,
-                                row.scout_id if answers else row.id))
+            with project_scope(target.config_path):
+                if (_start_message if answers else _start)(name, target, row, out):
+                    live += 1
+                    started.append((target.path,
+                                    row.scout_id if answers else row.id))
         except (Exception, SystemExit) as bad:  # noqa: BLE001 - the project boundary
             print(f"[holo2] {name}: scout start failed: {bad}", file=out)
     return live, started
