@@ -3,7 +3,7 @@ import { useNavigate, useSearch } from "@tanstack/react-router";
 import { projectName } from "../../lib/derive";
 import { Btn } from "../components/Btn";
 import { PageHeader } from "../components/PageHeader";
-import { cardElementId } from "../components/BoardCard";
+import { cardElementId, isFocusVisible, scrollCardIntoView } from "../components/BoardCard";
 import { BoardLane, GRID, LaneGrid } from "../components/BoardLane";
 import { GroupBy, readGroup, writeGroup } from "../components/GroupBy";
 import { FilterSelect, SearchField } from "../components/ListFilters";
@@ -54,6 +54,16 @@ function findCard(columns: Record<ColumnId, TicketCard[]>, id: string | null): {
   return null;
 }
 
+function focusOpener(id: string) {
+  const target = document.getElementById(id);
+  if (target == null) return;
+  const alreadyFocused = document.activeElement === target;
+  target.focus();
+  if (document.activeElement !== target || target.closest("[data-board-scroll]") == null) return;
+  // Already-focused or non-focus-visible openers skip scroll in onFocus, so scroll explicitly.
+  if (alreadyFocused || !isFocusVisible(target)) scrollCardIntoView(target);
+}
+
 export function Tickets() {
   const board = useTicketBoard();
   const { filter, q }: TicketsSearch = useSearch({ from: "/tickets" });
@@ -101,14 +111,14 @@ export function Tickets() {
       if (document.querySelector("[data-peek]")?.contains(document.activeElement)) return;
       event.preventDefault();
       setOpenId(null);
-      document.getElementById(opener)?.focus();
+      focusOpener(opener);
     };
     document.documentElement.addEventListener("keydown", shut);
     return () => document.documentElement.removeEventListener("keydown", shut);
   }, [opener]);
   const closePeek = () => {
     setOpenId(null);
-    if (opener != null) document.getElementById(opener)?.focus();
+    if (opener != null) focusOpener(opener);
   };
   const empty = (
     <p className="mt-4 font-mono text-[13px] text-ink-3">{view.project == null ? "No open tickets." : `No open tickets in ${view.project}.`}</p>
@@ -170,7 +180,7 @@ export function Tickets() {
       )}
       {view.answered && !noMatch && layout === "board" && (
         <div data-board-scroll className="mt-3.5 min-h-0 flex-1 overflow-auto pb-2">
-          <div className="min-w-[1160px]">
+          <div className="min-w-[960px]">
             <div data-column-heads className={`${GRID} sticky top-0 z-10 bg-canvas ${mode === "none" ? "px-3" : "px-[17px]"}`}>
               {COLUMN_IDS.map((id) => (
                 <div key={id} className="flex min-h-11 items-center gap-[9px] px-0.5 font-sans text-[13px] font-medium text-ink">
