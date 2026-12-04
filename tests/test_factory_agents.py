@@ -4,6 +4,7 @@ loop's control flow.
 Run: python3 -m unittest discover -s tests -p 'test_factory_agents*' -v
 """
 import json
+import os
 import re
 import shlex
 import shutil
@@ -292,6 +293,41 @@ class SeatProbeTests(unittest.TestCase):
                     result = holophyte.agents.probes.probe_seat(
                         self.project, "implement", fallback=fallback)
                     self.assertEqual(result.ok, passes, result.describe())
+
+    def test_configured_review_probes_receive_candidate_and_scratch(self):
+        script = (
+            "import os, pathlib, subprocess\n"
+            "candidate = os.environ['HOLOPHYTE_REVIEW_CANDIDATE']\n"
+            "scratch = pathlib.Path(os.environ['HOLOPHYTE_REVIEW_SCRATCH'])\n"
+            "assert 'HOLOPHYTE_REVIEW_RESUME' not in os.environ\n"
+            "assert candidate == 'refs/review/candidate', candidate\n"
+            "(scratch / 'session').write_text('probe-session')\n"
+            "sha = subprocess.check_output("
+            "['git', 'rev-parse', candidate], text=True).strip()\n"
+            "print('ready', sha)\n"
+            "print(scratch)\n"
+        )
+        seats = (
+            ("review", "reviewer"),
+            ("adjudicate", "adjudicator"),
+            ("adversary", "adversary"),
+            ("consolidate", "consolidator"),
+        )
+        with patch.dict(os.environ, {"HOLOPHYTE_REVIEW_RESUME": "stale-session"}):
+            for role, seat in seats:
+                with self.subTest(role=role):
+                    self.configure(seat, script)
+                    result = holophyte.agents.probes.probe_seat(
+                        self.project, role)
+                    self.assertTrue(result.ok, result.describe())
+                    lines = result.output.strip().splitlines()
+                    self.assertEqual(lines[0], f"ready {self.sha}")
+                    self.assertFalse(Path(lines[1]).exists())
+
+    def test_writer_probe_succeeds_without_git_clone(self):
+        self.configure("writer", "print('ready')")
+        result = holophyte.agents.probes.probe_seat(self.project, "write")
+        self.assertTrue(result.ok, result.describe())
 
 
 class AgentRouteTests(unittest.TestCase):

@@ -694,7 +694,9 @@ opaque non-empty string of at most 200 characters with no whitespace (including
 no trailing newline). Missing, unreadable or invalid ids are silently ignored.
 The factory reads it before removing the scratch directory and records an
 `agent_session` event with `session_id`, `role`, `route`, and review `round`.
-It does not replace the implementer's recorded session.
+It does not replace the implementer's recorded session. The startup probe of a
+configured review-family command sets both `HOLOPHYTE_REVIEW_CANDIDATE` and
+`HOLOPHYTE_REVIEW_SCRATCH` the same way, without `HOLOPHYTE_REVIEW_RESUME`.
 
 With `review_session = "resume"`, round two and later on the primary route
 receive round one's primary reviewer id in `HOLOPHYTE_REVIEW_RESUME`. The
