@@ -354,15 +354,20 @@ def _normalized_values(values):
     return frozenset(v for v in held if v)
 
 
-def _active_values():
+def _active_parts():
     scope = _project_scope.get()
     with _environment_lock:
         shared = _environment_values | frozenset(_process_held_counts)
         if scope is None:
-            return shared
-        scoped = frozenset(_project_values.get(scope, ()))
+            return shared, frozenset()
         held = frozenset(_project_held_counts.get(scope, ()))
-    return shared | held | scoped
+        scoped = frozenset(_project_values.get(scope, ()))
+    return shared | held, scoped
+
+
+def _active_values():
+    base, scoped = _active_parts()
+    return base | scoped if scoped else base
 
 
 @contextlib.contextmanager
@@ -467,8 +472,10 @@ def seen_secrets(config_path):
 
 def redact_prose(text, secrets=(), *, assignments=True):
     """Outbound payloads disable assignment matching to preserve unrelated links."""
+    base, scoped = _active_parts()
     explicit = frozenset(v for v in secrets if v)
-    values = (_active_values() - explicit) | explicit
+    extra = scoped - explicit
+    values = (base | extra if extra else base) | explicit
     text = _replace_values(text, values)
     return (PROSE_PAIR.sub(lambda m: m.group(1) + REDACTED, text)
             if assignments else text)
