@@ -39,6 +39,7 @@ import {
   type SearchRun,
   type SearchScout,
   type SearchTicket,
+  type Shipped,
   type StoryDetail,
 } from "../lib/contract.gen";
 import type { HostRecord } from "../lib/hosts";
@@ -460,11 +461,17 @@ export function usePeerList(origin: string, enabled: boolean, deps: { fetch: Fet
   return data ?? null;
 }
 
-async function shippedToday(fetch: Fetch, base: string, midnight: number): Promise<ShippedWireRow[]> {
+async function shippedToday(fetch: Fetch, base: string, midnight: number, hasCached: boolean): Promise<ShippedWireRow[]> {
   const rows: ShippedWireRow[] = [];
   let before: number | undefined;
   for (;;) {
-    const page = await fetchRoute(fetch, shippedUrl(base, SHIPPED_PAGE, before, "merged"), shippedSchema);
+    let page: Shipped;
+    try {
+      page = await fetchRoute(fetch, shippedUrl(base, SHIPPED_PAGE, before, "merged"), shippedSchema);
+    } catch (failure) {
+      if (before != null && !hasCached) return rows;
+      throw failure;
+    }
     rows.push(...page.rows);
     const oldest = page.rows.at(-1);
     if (page.next_before == null || page.next_before === before || oldest == null || oldest.ended_ms < midnight) return rows;
@@ -480,14 +487,14 @@ export function useMergedToday(hosts: HostRecord<PollBodies>[], now: number, fet
   const results = useQueries({
     queries: hosts.map((host) => ({
       queryKey: [...routeKey(host.base, path), midnight] as const,
-      queryFn: () => shippedToday(fetch, host.base, midnight),
+      queryFn: ({ client, queryKey }) => shippedToday(fetch, host.base, midnight, client.getQueryData(queryKey) !== undefined),
       refetchInterval: POLL_INTERVAL_MS,
       staleTime: POLL_INTERVAL_MS,
     })),
   });
   const rows = hosts.flatMap((host, index) => {
-    const result = results[index];
-    return result?.status === "success" ? tagRows(host, result.data) : [];
+    const data = results[index]?.data;
+    return data ? tagRows(host, data) : [];
   });
   return todayMerges(rows, now);
 }
