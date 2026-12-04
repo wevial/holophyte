@@ -14,12 +14,12 @@ const MERGED_ROWS: readonly (SegmentedOption<Choice> & { raw: MergedRows })[] = 
 /** Settings › Overview: how many merged rows the Overview lists at a time,
  *  saved at the origin daemon on each pick. */
 export function OverviewTab() {
-  const saved = useMergedRows();
+  const saved = useMergedRows({ revalidate: true });
   const [chosen, setChosen] = useState<MergedRows | null>(null);
   const value = chosen ?? saved.mergedRows;
   const pick = (choice: Choice) => {
     const next = MERGED_ROWS.find((option) => option.value === choice)!.raw;
-    if (saved.known && next === saved.mergedRows) {
+    if (next === saved.stored) {
       if (chosen !== null) setChosen(null);
       return;
     }

@@ -6,7 +6,7 @@ import { ConsoleApp } from "../../src/app/router";
 import { readStoredScope } from "../../src/app/projects";
 import { CONFIG_EDIT_OFF, PATH_MATCH_DEBOUNCE_MS } from "../../src/lib/config";
 import type { DayLogPrefs, LedgerEntry, Status } from "../../src/lib/contract.gen";
-import { HIGHLIGHTS, type MergedRows } from "../../src/app/dayLog";
+import { EVERYTHING, type MergedRows } from "../../src/app/dayLog";
 import { addressOf } from "../../src/lib/hosts";
 import { tokenedFetch, type Fetch } from "../../src/lib/poll";
 import { tokenKey } from "../../src/lib/token";
@@ -68,6 +68,7 @@ function fleet(
   return {
     fetch,
     puts,
+    setMergedRows: (next: MergedRows | undefined) => { storedMergedRows = next; },
     failRunner: () => { daemons[RUNNER] = { down: new Error("connection refused") }; },
     staleWriter: () => {
       for (const item of [demo, writer]) item.supervisor = { ...item.supervisor, state: "stale", heartbeat_age_ms: 600000 };
@@ -784,14 +785,17 @@ test("a save before the first successful GET reconciles the prefs cache with the
 
   const savedDayLog: DayLogPrefs = { preset: "manual", items: { verdicts: true }, projects: {} };
   let finishGet: (response: Response) => void = () => {};
-  await mount("#/settings/overview", fleet(undefined, savedDayLog, false, {
+  const slow = fleet(undefined, savedDayLog, false, {
     get: () => new Promise((resolve) => { finishGet = resolve; }),
-  }));
+  });
+  await mount("#/settings/overview", slow);
   await click(mergedRows().getByRole("button", { name: "All" }));
+  expect(slow.puts.map((put) => put.body)).toEqual([{ merged_rows: "all" }]);
   await act(async () => {
-    finishGet(Response.json({ day_log: savedDayLog, merged_rows: null, updated_ms: null }));
+    finishGet(Response.json({ day_log: null, merged_rows: 20, updated_ms: null }));
     await settle();
   });
+  expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "false"], ["All", "true"]]);
   await openTab("Today's log");
   expect(pressed()).toEqual(["Manual"]);
   expect(box("Verdicts").checked).toBe(true);
@@ -840,22 +844,80 @@ test("a daemon prefs read error leaves fallback 10 writable and recovers the sto
 
 test("a refused Today's log edit does not override a fresh daemon read after prefs cache eviction", async () => {
   let refuse = true;
-  const view = await mount("#/settings/log", fleet(undefined, HIGHLIGHTS, false, {
+  const savedDayLog: DayLogPrefs = { preset: "manual", items: { verdicts: true }, projects: {} };
+  const view = await mount("#/settings/log", fleet(undefined, savedDayLog, false, {
     put: () => (refuse ? Response.json({ error: "actions are off" }, { status: 404 }) : undefined),
   }));
-  expect(pressed()).toEqual(["Highlights"]);
+  expect(pressed()).toEqual(["Manual"]);
+  expect(box("Verdicts").checked).toBe(true);
 
   await click(screen.getByRole("button", { name: "Everything" }));
   expect(document.querySelector("[data-toast]")?.textContent).toBe("Today's log filter not saved: actions are off");
+  expect(pressed()).toEqual(["Everything"]);
   await openTab("Appearance");
   view.evictPrefs();
   refuse = false;
   await openTab("Today's log");
-  expect(pressed()).toEqual(["Highlights"]);
+  expect(pressed()).toEqual(["Manual"]);
+  expect(box("Verdicts").checked).toBe(true);
 
   await click(screen.getByRole("button", { name: "Everything" }));
   expect(view.puts.map((put) => (put.body as { day_log: DayLogPrefs }).day_log.preset)).toEqual(["everything", "everything"]);
   expect(pressed()).toEqual(["Everything"]);
+});
+
+test("opening Overview revalidates cached prefs from the dashboard to show a newer count saved on the host", async () => {
+  const source = fleet(undefined, { preset: "manual", items: { verdicts: true }, projects: {} }, false, { mergedRows: 10 });
+  await mount("#/", source);
+  expect(screen.getByText("review round 2: approve")).toBeTruthy();
+  source.setMergedRows(20);
+  await click(screen.getByRole("link", { name: "Settings" }));
+  await openTab("Overview");
+  expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "true"], ["All", "false"]]);
+});
+
+test("clicking 10 when GET /prefs succeeds with merged_rows unset persists 10 to the host", async () => {
+  const view = await mount("#/settings/overview");
+  expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "true"], ["20", "false"], ["All", "false"]]);
+
+  await click(mergedRows().getByRole("button", { name: "10" }));
+  expect(view.puts.map((put) => put.body)).toEqual([{ merged_rows: 10 }]);
+
+  await click(mergedRows().getByRole("button", { name: "10" }));
+  expect(view.puts).toHaveLength(1);
+});
+
+test("a refused Today's log edit after a failed prefs read stays on the dashboard while unreadable and clears once readable or evicted", async () => {
+  let readable = false;
+  const source = fleet(undefined, EVERYTHING, false, {
+    get: () => (readable ? undefined : new Response("unavailable", { status: 503 })),
+    put: () => Response.json({ error: "actions are off" }, { status: 404 }),
+  });
+  await mount("#/settings/log", source);
+  await click(box("Verdicts"));
+  expect(document.querySelector("[data-toast]")?.textContent).toBe("Today's log filter not saved: actions are off");
+  expect(box("Verdicts").checked).toBe(true);
+
+  await click(backLink());
+  expect(screen.getByText("review round 2: approve")).toBeTruthy();
+
+  readable = true;
+  await click(screen.getByRole("link", { name: "Settings" }));
+  await openTab("Today's log");
+  expect(pressed()).toEqual(["Everything"]);
+  expect(box("PR opened").checked).toBe(true);
+  cleanup();
+
+  const evicted = await mount("#/settings/log", fleet(undefined, null, false, {
+    get: () => new Response("unavailable", { status: 503 }),
+    put: () => Response.json({ error: "actions are off" }, { status: 404 }),
+  }));
+  await click(box("Verdicts"));
+  await openTab("Appearance");
+  evicted.evictPrefs();
+  await openTab("Today's log");
+  expect(pressed()).toEqual(["Highlights"]);
+  expect(box("Verdicts").checked).toBe(false);
 });
 
 test("clicking the loading default 10 during a slow first GET sends PUT /prefs and outlives the daemon's slower answer of 20", async () => {
