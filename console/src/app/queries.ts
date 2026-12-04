@@ -460,21 +460,34 @@ export function usePeerList(origin: string, enabled: boolean, deps: { fetch: Fet
   return data ?? null;
 }
 
+async function shippedToday(fetch: Fetch, base: string, midnight: number): Promise<ShippedWireRow[]> {
+  const rows: ShippedWireRow[] = [];
+  let before: number | undefined;
+  for (;;) {
+    const page = await fetchRoute(fetch, shippedUrl(base, SHIPPED_PAGE, before, "merged"), shippedSchema);
+    rows.push(...page.rows);
+    const oldest = page.rows.at(-1);
+    if (page.next_before == null || page.next_before === before || oldest == null || oldest.ended_ms < midnight) return rows;
+    before = page.next_before;
+  }
+}
+
 /** Every host's merges since local midnight before `now`, newest first:
  *  one `/shipped` query per host, shared by every page that reads it. */
 export function useMergedToday(hosts: HostRecord<PollBodies>[], now: number, fetch: Fetch): ShippedRow[] {
   const path = shippedUrl("", SHIPPED_PAGE, undefined, "merged");
+  const midnight = localMidnight(now);
   const results = useQueries({
     queries: hosts.map((host) => ({
-      queryKey: routeKey(host.base, path),
-      queryFn: () => fetchRoute(fetch, `${host.base}${path}`, shippedSchema),
+      queryKey: [...routeKey(host.base, path), midnight] as const,
+      queryFn: () => shippedToday(fetch, host.base, midnight),
       refetchInterval: POLL_INTERVAL_MS,
       staleTime: POLL_INTERVAL_MS,
     })),
   });
   const rows = hosts.flatMap((host, index) => {
     const result = results[index];
-    return result?.status === "success" ? tagRows(host, result.data.rows) : [];
+    return result?.status === "success" ? tagRows(host, result.data) : [];
   });
   return todayMerges(rows, now);
 }

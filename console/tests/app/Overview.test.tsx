@@ -927,17 +927,45 @@ test("with fourteen merges today and merged_rows of 5 in prefs, Merged lists fiv
   expect(region.queryByRole("link", { name: /more$/ })).toBeNull();
 });
 
-test("in 7d with twenty-five merges, merged_rows of 20 pages twenty at a time and merged_rows of all lists every row with no Show more button", async () => {
-  const base = weekFleet({ [DEMO]: [[...mergesOn(101, "HOLO", 12, on(14, 14, 40)), ...mergesOn(120, "HOLO", 5, on(11, 15, 0))]], [WRITER]: [mergesOn(201, "CROTON", 8, on(12, 16, 0))] });
-  const allTwentyFive = [...ticketSeq("HOLO", 101, 12), ...ticketSeq("CROTON", 201, 8), ...ticketSeq("HOLO", 120, 5)];
+test("with fifty-one merges today across two /shipped pages and merged_rows of all, Merged lists all fifty-one with no Show more button or more link", async () => {
+  const asked: string[] = [];
+  const firstPage = mergesOn(201, "HOLO", 50, on(14, 14, 50));
+  const secondPage = [merged(251, "HOLO-251", on(14, 14, 0)), merged(252, "HOLO-252", on(13, 23, 55))];
+  const thirdPage = [merged(253, "HOLO-253", on(12, 12, 0))];
+  await mountWeek("#/", withMergedRows(weekFleet({ [DEMO]: [firstPage, secondPage, thirdPage] }, asked), "all"));
+
+  const region = within(mergedRegion());
+  expect(mergedTickets()).toEqual(ticketSeq("HOLO", 201, 51));
+  expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("51");
+  expect(screen.getByRole("img", { name: "51 merged today" })).toBeTruthy();
+  expect(region.queryByRole("button", { name: "Show more" })).toBeNull();
+  expect(region.queryByRole("link", { name: /more$/ })).toBeNull();
+  expect(asked.filter((url) => url.startsWith(`${DEMO}/shipped?limit=50`))).toEqual([
+    `${DEMO}/shipped?limit=50`,
+    `${DEMO}/shipped?limit=50&before=250`,
+  ]);
+});
+
+test("in 7d with forty-one merges, merged_rows of 20 pages twenty at a time and merged_rows of all lists every row with no Show more button", async () => {
+  const base = weekFleet({
+    [DEMO]: [[...mergesOn(101, "HOLO", 16, on(14, 14, 40)), ...mergesOn(120, "HOLO", 10, on(11, 15, 0))]],
+    [WRITER]: [mergesOn(201, "CROTON", 15, on(12, 16, 0))],
+  });
+  const allFortyOne = [...ticketSeq("HOLO", 101, 16), ...ticketSeq("CROTON", 201, 15), ...ticketSeq("HOLO", 120, 10)];
 
   await mountWeek("#/", withMergedRows(base, 20));
   const region20 = within(mergedRegion());
   await pickMergedRange("7d");
-  expect(mergedTickets()).toEqual(allTwentyFive.slice(0, 20));
-  expect(region20.getByRole("link", { name: "5 more" })).toBeTruthy();
+  expect(mergedTickets()).toEqual(allFortyOne.slice(0, 20));
+  expect(region20.getByRole("link", { name: "21 more" })).toBeTruthy();
+
   await clickShowMore();
-  expect(mergedTickets()).toEqual(allTwentyFive);
+  expect(mergedTickets()).toEqual(allFortyOne.slice(0, 40));
+  expect(region20.getByRole("link", { name: "1 more" })).toBeTruthy();
+  expect(region20.getByRole("button", { name: "Show more" })).toBeTruthy();
+
+  await clickShowMore();
+  expect(mergedTickets()).toEqual(allFortyOne);
   expect(region20.queryByRole("button", { name: "Show more" })).toBeNull();
   expect(region20.queryByRole("link", { name: /more$/ })).toBeNull();
   cleanup();
@@ -945,7 +973,7 @@ test("in 7d with twenty-five merges, merged_rows of 20 pages twenty at a time an
   await mountWeek("#/", withMergedRows(base, "all"));
   const regionAll = within(mergedRegion());
   await pickMergedRange("7d");
-  expect(mergedTickets()).toEqual(allTwentyFive);
+  expect(mergedTickets()).toEqual(allFortyOne);
   expect(regionAll.queryByRole("button", { name: "Show more" })).toBeNull();
   expect(regionAll.queryByRole("link", { name: /more$/ })).toBeNull();
 });
