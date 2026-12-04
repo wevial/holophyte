@@ -39,7 +39,6 @@ import {
   type SearchRun,
   type SearchScout,
   type SearchTicket,
-  type Shipped,
   type StoryDetail,
 } from "../lib/contract.gen";
 import type { HostRecord } from "../lib/hosts";
@@ -461,20 +460,33 @@ export function usePeerList(origin: string, enabled: boolean, deps: { fetch: Fet
   return data ?? null;
 }
 
-async function shippedToday(fetch: Fetch, base: string, midnight: number, hasCached: boolean): Promise<ShippedWireRow[]> {
+function mergeShippedPages(fresh: readonly ShippedWireRow[], cached: readonly ShippedWireRow[]): ShippedWireRow[] {
+  const oldest = fresh.at(-1);
+  if (oldest == null || cached.length === 0) return [...fresh];
+  const seen = new Set(fresh.map((row) => row.id));
+  const tail = cached.filter(
+    (row) => !seen.has(row.id) && (row.ended_ms < oldest.ended_ms || (row.ended_ms === oldest.ended_ms && row.id < oldest.id)),
+  );
+  return [...fresh, ...tail];
+}
+
+async function shippedToday(
+  fetch: Fetch,
+  base: string,
+  midnight: number,
+  cached: readonly ShippedWireRow[],
+  publish: (rows: ShippedWireRow[]) => void,
+  signal: AbortSignal,
+): Promise<ShippedWireRow[]> {
   const rows: ShippedWireRow[] = [];
   let before: number | undefined;
   for (;;) {
-    let page: Shipped;
-    try {
-      page = await fetchRoute(fetch, shippedUrl(base, SHIPPED_PAGE, before, "merged"), shippedSchema);
-    } catch (failure) {
-      if (before != null && !hasCached) return rows;
-      throw failure;
-    }
+    const page = await fetchRoute(fetch, shippedUrl(base, SHIPPED_PAGE, before, "merged"), shippedSchema);
     rows.push(...page.rows);
     const oldest = page.rows.at(-1);
     if (page.next_before == null || page.next_before === before || oldest == null || oldest.ended_ms < midnight) return rows;
+    if (signal.aborted) return rows;
+    publish(mergeShippedPages(rows, cached));
     before = page.next_before;
   }
 }
@@ -487,7 +499,15 @@ export function useMergedToday(hosts: HostRecord<PollBodies>[], now: number, fet
   const results = useQueries({
     queries: hosts.map((host) => ({
       queryKey: [...routeKey(host.base, path), midnight] as const,
-      queryFn: ({ client, queryKey }) => shippedToday(fetch, host.base, midnight, client.getQueryData(queryKey) !== undefined),
+      queryFn: ({ client, queryKey, signal }) =>
+        shippedToday(
+          fetch,
+          host.base,
+          midnight,
+          client.getQueryData<ShippedWireRow[]>(queryKey) ?? [],
+          (rows) => client.setQueryData(queryKey, rows),
+          signal,
+        ),
       refetchInterval: POLL_INTERVAL_MS,
       staleTime: POLL_INTERVAL_MS,
     })),
