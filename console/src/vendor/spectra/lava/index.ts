@@ -1,4 +1,4 @@
-// Vendored from wevial/spectra@4d4c754 backgrounds/lava/src/index.ts (MIT, see ../LICENSE), given a motion option.
+// Vendored from wevial/spectra@4d4c754 backgrounds/lava/src/index.ts (MIT, see ../LICENSE), given a motion option and a warm-up spread over frames.
 // Lava background — a lava lamp, simulated as two fluids. The bulb warms
 // the wax pooled on it; warm wax rises through the liquid in plumes that
 // neck and pinch off, splats against the top, cools, drips and sinks back,
@@ -69,7 +69,8 @@ export interface LavaHandle {
 }
 
 const REVEAL_MS = 900;
-const WARMUP_S = 3;   // simulated before the first frame, so blobs open settled
+const WARMUP_S = 3;   // simulated before reveal, so blobs open settled
+const WARMUP_SLICE_S = 0.25;
 
 function hexToRgb(hex: string): [number, number, number] {
   const n = parseInt(hex.slice(1), 16);
@@ -94,10 +95,17 @@ export function mount(container: HTMLElement, { transparent = false, ...opts }: 
   const aspect = () => (canvas.clientWidth || 1) / (canvas.clientHeight || 1);
   const layout = () => `${config.seed}|${config.amount}`;
   let filled = '';
+  let warmupOwed = 0;
+  const warm = (limit = warmupOwed) => {
+    const slice = Math.min(warmupOwed, limit);
+    if (slice <= 0) return;
+    warmupOwed -= slice;
+    fluid.advance(slice, config.heat);
+  };
   const refill = () => {
     filled = layout();
     fluid.fill(config.seed, aspect(), Math.min(Math.max(config.amount, 0.03), 0.4));
-    fluid.advance(WARMUP_S, config.heat);
+    warmupOwed = WARMUP_S;
   };
   refill();
 
@@ -108,10 +116,16 @@ export function mount(container: HTMLElement, { transparent = false, ...opts }: 
     if (layout() !== filled || fluid.needsFill(aspect())) refill();
     if (reducedMotion.matches || !config.motion) {
       // One static frame: redraw only when the config or size changes.
+      warm();
       reveal = 1;
       const key = JSON.stringify(config) + aspect();
       if (key === drawn) return;
       drawn = key;
+    } else if (warmupOwed > 0) {
+      drawn = '';
+      // A zero-length redraw (mount or resize) paints without spending a warm-up slice.
+      if (dt > 0) warm(WARMUP_SLICE_S);
+      reveal = 0;
     } else {
       drawn = '';
       fluid.advance(dt * config.speed, config.heat);
@@ -149,6 +163,7 @@ export function mount(container: HTMLElement, { transparent = false, ...opts }: 
     measure: () => fluid.measure(),
     advance(seconds) {
       if (layout() !== filled || fluid.needsFill(aspect())) refill();
+      warm();
       fluid.advance(seconds, config.heat);
       reveal = 1;
       draw();

@@ -21,11 +21,13 @@ from holophyte.loop.gates import InfraFailure
 from holophyte.loop.runs import open_store
 from holophyte.pr import github
 from store.enums import FiringState
+from store.schema import BUSY_TIMEOUT_S
 
 GITHUB_REFUSAL = re.compile(r"\bHTTP 4\d\d\b|^GitHub refused .* \(4\d\d\):")
 CANCELED = FiringState.CANCELED.value
 REFUSED = FiringState.REFUSED.value
 CONFIRMED = FiringState.CONFIRMED.value
+RERUN_TIMEOUT_S = BUSY_TIMEOUT_S / 2
 
 
 def now_ms():
@@ -122,7 +124,8 @@ class Worker:
                       " its rerun; no rerun sent", flush=True)
                 return 0
             try:
-                rerun_failed_jobs(self.target, pull, run)
+                rerun_failed_jobs(self.target, pull, run,
+                                  timeout=RERUN_TIMEOUT_S)
             except InfraFailure as bad:
                 return self.settle(
                     REFUSED, f"GitHub refused the rerun: {bad}",

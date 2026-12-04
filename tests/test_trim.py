@@ -43,6 +43,8 @@ from holophyte.agents.roles import agent  # noqa: E402
 from holophyte.loop.retire import SUBJECT, retire  # noqa: E402
 from holophyte.loop.test_removal import removed_outside_scope  # noqa: E402
 from holophyte.loop.trim import trim  # noqa: E402
+from holophyte.review.briefs import test_name_listing  # noqa: E402
+from holophyte.review.reply_parsing import test_names  # noqa: E402
 from tests.test_harness import CONFIG, FAKE_CLAUDE  # noqa: E402
 from tests.test_ticket_criteria_rows import COMMANDS, ticket_body  # noqa: E402
 
@@ -64,6 +66,9 @@ SPACED_PAIR = ('test ("test_a", () => expect({a}));\n'
                'test ("test_b", () => expect({b}));\n')
 CONDITION_PAIR = ('test("test_a", () => {{ if (true) /"/.test("text"); '
                   'expect({a}); }}); test("test_b", () => expect({b}));\n')
+EACH_PAIR = ('test("a", () => expect({a}));\n'
+             'it.each([[1], [2]])("doubles %i", (n) => expect(n * {b}));\n')
+TYPED_EACH_PAIR = EACH_PAIR.replace("it.each(", "it.each<[number]>(")
 GO_PAIR = ("package pair\n\nfunc TestFooBar(t *testing.T) {{ _ = {a} }}\n\n"
            "func TestFoo(t *testing.T) {{ _ = {b} }}\n")
 ASYNC_PAIR = ("async def test_a(): assert {a}\n\n\n"
@@ -377,7 +382,10 @@ class TrimLoopTests(TrimFixture):
                                  "witnesses it.)", trimmed_pair, path, pair)
         self.assertEqual(self.review_candidates(fake), [self.shas()["work tests"]])
         [result] = self.results()
+        self.assertEqual(result["outcome"], "reverted")
         self.assertIn("criterion witness", result["reason"])
+        self.assertEqual(self.git("show", f"main:{path}"),
+                         pair.format(a="3", b="4"))
 
     def test_deleting_a_multiline_js_test_from_a_named_file_is_reverted(self):
         self.assert_witness_reverted(
@@ -396,6 +404,98 @@ class TrimLoopTests(TrimFixture):
         self.assert_witness_reverted(
             "pair.test.js", CONDITION_PAIR,
             'test("test_a", () => { if (true) /"/.test("text"); expect(3); });\n')
+
+    def test_deleting_an_it_each_test_from_a_named_js_file_is_reverted(self):
+        self.assert_witness_reverted(
+            "pair.test.js", EACH_PAIR, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_typed_it_each_test_from_a_named_ts_file_is_reverted(self):
+        self.assert_witness_reverted(
+            "pair.test.ts", TYPED_EACH_PAIR, 'test("a", () => expect(3));\n')
+
+    def test_deleting_an_it_each_with_a_nested_template_paren_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each([[`outer ${{`open(`}}`]])("doubles %i", '
+                '(s) => expect(s, {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.js", pair, 'test("a", () => expect(3));\n')
+
+    def test_dropping_a_nested_template_holding_an_it_each_example_is_kept(self):
+        pair = ('test("a", () => {{ const sample = '
+                '`outer ${{`it.each([[1]])("fake", () => {{}})`}}`; '
+                'expect({a}, {b}); }});\n')
+        fake = self.trimmed_pair(
+            "Given a spec, then it holds. (`pair.test.js` witnesses it.)",
+            'test("a", () => { expect(3, 4); });\n', "pair.test.js", pair)
+        self.assertEqual(self.review_candidates(fake), [self.shas()["trim: tests"]])
+        self.assertEqual(self.results()[0]["outcome"], "kept")
+
+    def test_deleting_an_it_each_with_comments_before_table_and_title_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each<[number]> /* rows */ ([[1], [2]])'
+                '(/* runner title */ "doubles %i", (n) => expect(n * {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.ts", pair, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_tsx_it_each_holding_a_jsx_paren_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each([[<span>)</span>]])("renders %s", '
+                '(el) => expect(el, {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.tsx", pair, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_tsx_it_each_with_boolean_extends_prop_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each([[<Code extends>)</Code>]])("renders %s", '
+                '(el) => expect(el, {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.tsx", pair, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_js_it_each_with_a_regex_after_plus_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each([[prefix + /[)]/.source]])("matches %s", '
+                '(s) => expect(s, {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.js", pair, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_ts_it_each_dividing_a_generic_as_cast_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each([[value as NonNullable<number> / (a / b)]])'
+                '("scales %i", (n) => expect(n, {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.ts", pair, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_tsx_it_each_with_non_ascii_jsx_tag_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each([[<Étiquette>)</Étiquette>]])("renders %s", '
+                '(el) => expect(el, {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.tsx", pair, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_tsx_template_title_with_jsx_apostrophe_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                "test(`renders ${{(<code>isn't</code>).props.children}}`, "
+                "() => {{ expect('x', {b}); }});\n")
+        self.assert_witness_reverted(
+            "pair.test.tsx", pair, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_js_test_after_a_trailing_dot_number_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\nconst threshold = 1.\n'
+                'test("boundary", () => expect({b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.js", pair, 'test("a", () => expect(3));\n')
+
+    def test_dropping_an_it_each_example_from_tests_readme_is_kept(self):
+        fake = self.trimmed(
+            Commits(WORK, CommitInDir("work js", "tests/a.test.js",
+                                      EACH_PAIR.format(a="1", b="2")),
+                    CommitInDir("work doc", "tests/README.md",
+                                'Run:\n\n    it.each([[1]])("ex %i", fn);\n')),
+            Commits(CommitInDir("trim: comments", "tests/README.md", "Run.\n")),
+            APPROVE, task=dict(a_task(), criteria=[
+                "Given a spec, then it holds. (`tests/a.test.js` witnesses it.)"]))
+        self.assert_merged()
+        self.assertEqual(self.review_candidates(fake), [self.shas()["trim: comments"]])
 
     def test_deleting_a_test_from_a_named_file_with_glob_characters_is_reverted(self):
         path = "app/[id]/route.test.ts"
@@ -776,6 +876,47 @@ class RetireLoopTests(TrimFixture):
             {"test": "tests/labels.test.js::parse: old label",
              "reason": "pins a one-off label"}]))
 
+    def test_retiring_a_js_test_with_a_nested_template_title_is_kept(self):
+        kept = 'test("kept", () => {});\n'
+        nested = 'test(`outer ${`inner`}`, () => {\n  expect(1);\n});\n'
+        self.retired(
+            Files(f"{SUBJECT}\n\nRETIRED tests/labels.test.js::outer ${{:"
+                  " pins nothing",
+                  {"tests/labels.test.js": kept}),
+            work=(Files("work", {"thing.txt": "the thing\n",
+                                 "tests/test_new.py": NEW,
+                                 "tests/labels.test.js": kept + nested}),))
+        [result] = self.retire_results()
+        self.assertEqual((result["outcome"], result["retired"]), ("kept", [
+            {"test": "tests/labels.test.js::outer ${",
+             "reason": "pins nothing"}]))
+
+    def test_retiring_past_a_commented_computed_title_stays_linear(self):
+        computed = (
+            "test(\n"
+            "        // first\n"
+            "        // second\n"
+            "        // third\n"
+            "        computedTitle,\n"
+            "        () => {},\n"
+            ");\n"
+            'test(/* a */ computed /* b */ "fake", () => {});\n'
+        )
+        dropped = 'test("dropped", () => {});\n'
+        started = time.monotonic()
+        self.retired(
+            Files(f"{SUBJECT}\n\nRETIRED tests/labels.test.js::dropped:"
+                  " pins nothing",
+                  {"tests/labels.test.js": computed}),
+            work=(Files("work", {"thing.txt": "the thing\n",
+                                 "tests/test_new.py": NEW,
+                                 "tests/labels.test.js": computed + dropped}),))
+        self.assertLess(time.monotonic() - started, 5.0)
+        [result] = self.retire_results()
+        self.assertEqual((result["outcome"], result["retired"]), ("kept", [
+            {"test": "tests/labels.test.js::dropped",
+             "reason": "pins nothing"}]))
+
     def test_a_not_reproduced_run_records_the_skip(self):
         self.configure(TRIMMED)
         self.loop(NotReproduced("test the thing"),
@@ -1127,6 +1268,16 @@ class RetireLoopTests(TrimFixture):
         self.assertEqual((result["outcome"], result["reason"]),
                          ("skipped", "no run-added test outside the protected set"))
 
+    def test_run_added_it_each_is_not_advertised_as_a_retirement_candidate(self):
+        table = 'it.each([[1], [2]])("doubles %i", () => {});\n'
+        fake = self.retired(work=(Files("work", {
+            "thing.txt": "the thing\n", "tests/test_new.py": NEW,
+            "tests/table.test.js": table}),))
+        self.assertEqual(fake.roles, ["implement", "review"])
+        [result] = self.retire_results()
+        self.assertEqual((result["outcome"], result["candidates"]),
+                         ("skipped", []))
+
     def test_disabled_trim_records_no_retire_and_lands_the_approved_sha(self):
         fake = self.retired(config="[trim]\nenabled = false\n")
         self.assertEqual(fake.roles, ["implement", "review"])
@@ -1289,6 +1440,60 @@ class TrimStepTests(unittest.TestCase):
         [result] = self.payloads("trim_result")
         self.assertEqual((result["outcome"], result["reason"]),
                          ("skipped", "the worktree is mid-merge with main"))
+
+
+class EachTitleTests(unittest.TestCase):
+    def test_js_each_counting_excludes_disabled_modifiers_and_lists_typed(self):
+        active = (
+            'test("plain", () => { if (true) /"/.test("text"); });\n'
+            'test.each([[1]])("table %i", () => {});\n'
+            'it.each<[string, Record<string, () => void>]>([["x", {}]])'
+            '("nested %s", () => {});\n'
+            'test.skip("skipped", () => {});\n'
+            'test.todo("todo");\n'
+            'test.only("only", () => {});\n'
+            'it.skip.each([[1]])("skipped each %i", () => {});\n'
+            'it.only.each([[1]])("only each %i", () => {});\n'
+            'it.todo.each([[1]])("todo each %i", () => {});\n'
+        )
+        self.assertEqual(test_names(active, ".ts", include_each=True),
+                         ["plain", "table %i", "nested %s"])
+        self.assertEqual(test_names(active, ".ts"), ["plain"])
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "typed.test.ts").write_text(
+                TYPED_EACH_PAIR.format(a="1", b="2"))
+            self.assertIn('- typed.test.ts::"doubles %i"\n',
+                          test_name_listing(tmp, ["typed.test.ts"]))
+
+    def test_js_each_operators_and_tsx_generic_arrows(self):
+        source = (
+            'it.each([[x++ / 2]])("postinc %i", () => y / 2);\n'
+            'it.each([[.../[)]/.source]])("spread %s", () => {});\n'
+            'it.each([[<T extends object>(v: T) => <Code extends>)</Code>]])'
+            '("generic %s", () => {});\n'
+            'test(/* a */ computed /* b */ "not a title", () => {});\n'
+        )
+        self.assertEqual(test_names(source, ".tsx", include_each=True),
+                         ["postinc %i", "spread %s", "generic %s"])
+        self.assertEqual(test_names(source, ".tsx"), [])
+
+    def test_js_each_type_assertions_numbers_and_suffix_boundaries(self):
+        ts_src = (
+            'it.each([[v as Array<Map<string, number>> / (a / b)]])("nest %i", fn);\n'
+            'it.each([[v satisfies Box<number> / (a / b)]])("sat %i", fn);\n'
+            'it.each([[a > /[)]/.source.length, a < b && c > /[)]/.source.length,'
+            ' a < b ? c : d > /[)]/.source.length,'
+            ' a < (b + c) > /[)]/.source.length, a < b - 1 > /[)]/.source.length]])'
+            '("cmp %s", fn);\n'
+            'it.each([[<RegExp>/[)]/]])("cast %s", fn);\n'
+        )
+        self.assertEqual(test_names(ts_src, ".ts", include_each=True),
+                         ["nest %i", "sat %i", "cmp %s", "cast %s"])
+        num_src = ('1..test("a", fn); 0x10.\ntest("b", fn); 1e5.\ntest("c", fn);\n'
+                   '1n.\ntest("d", fn); 1.5.\ntest("e", fn); 0.\ntest("ok", fn);\n')
+        self.assertEqual(test_names(num_src, ".js", include_each=True), ["ok"])
+        self.assertEqual(test_names('    it.each([[1]])("ex", fn);\n', ".md",
+                                    include_each=True), [])
 
 
 if __name__ == "__main__":

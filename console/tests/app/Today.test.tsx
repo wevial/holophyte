@@ -131,7 +131,7 @@ async function mount(hash: string, fetchImpl: Fetch) {
   return queries;
 }
 
-const mergeRows = () => within(screen.getByRole("region", { name: "Merged today" })).getAllByRole("listitem");
+const mergeRows = () => within(screen.getByRole("region", { name: "Merged" })).getAllByRole("listitem");
 const log = () => screen.getByRole("complementary", { name: "Today" });
 const entryRows = () => within(log()).queryAllByRole("listitem").filter((row) => row.querySelector("time") != null);
 const lineOf = (row: HTMLElement) => {
@@ -150,7 +150,7 @@ afterEach(() => {
   window.location.hash = "";
 });
 
-test("Merged today lists each host's merges newest first, with the pull request number or short sha and the clock time", async () => {
+test("Merged lists each host's merges newest first, with the pull request number or short sha and the clock time", async () => {
   const { fetch } = fleet({ shipped: [demo10] }, { shipped: [writer4] });
   await mount("#/", fetch);
   const [first, second] = mergeRows();
