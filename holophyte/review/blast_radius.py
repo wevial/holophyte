@@ -166,10 +166,13 @@ def _decode_blob(data):
 def _read_blobs(root, sha, paths):
     if not paths:
         return
-    raw = subprocess.run(
-        ["git", "cat-file", "--batch"], cwd=root,
-        input=b"".join(os.fsencode(f"{sha}:{path}\n") for path in paths),
-        capture_output=True, check=True).stdout
+    try:
+        raw = subprocess.run(
+            ["git", "cat-file", "--batch"], cwd=root,
+            input=b"".join(os.fsencode(f"{sha}:{path}\n") for path in paths),
+            capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return
     pos = 0
     for path in paths:
         if (end := raw.find(b"\n", pos)) < 0:
@@ -178,6 +181,8 @@ def _read_blobs(root, sha, paths):
         pos = end + 1
         if len(parts) == 3 and parts[2].isdigit():
             size = int(parts[2])
+            if pos + size > len(raw):
+                break
             if parts[1] == b"blob":
                 yield path, _decode_blob(raw[pos:pos + size])
             pos += size + 1
@@ -211,41 +216,84 @@ def _valid_module(module):
     )
 
 
-def _imported_from(module, names_text, source):
+def _imported_names(module, names, source):
     package = _absolute(unicodedata.normalize("NFKC", module), source)
     return {package} | {
         f"{package}.{unicodedata.normalize('NFKC', name)}"
-        for name in _names(names_text)
+        for name in names
     }
 
 
-def _valid_import_chunk(text):
-    return all(
-        word.isidentifier() and (word == "as" or not keyword.iskeyword(word))
-        for word in text.replace(",", " ").replace("\\", " ").split()
-    )
+def _imported_from(module, names_text, source):
+    return _imported_names(module, _names(names_text), source)
+
+
+def _is_import_ident(tok):
+    return tok.type == tokenize.NAME and not keyword.iskeyword(tok.string)
+
+
+def _step_paren_import(state, tok, names):
+    pair = (tok.type, tok.string)
+    if state == "open":
+        return "first" if pair == (tokenize.OP, "(") else None
+    if state in ("first", "comma"):
+        if _is_import_ident(tok):
+            names.append(tok.string)
+            return "after_name"
+        return "closed" if state == "comma" and pair == (tokenize.OP, ")") else None
+    if state == "alias":
+        return "after_alias" if _is_import_ident(tok) else None
+    if pair == (tokenize.OP, ","):
+        return "comma"
+    if pair == (tokenize.OP, ")"):
+        return "closed"
+    if state == "after_name" and pair == (tokenize.NAME, "as"):
+        return "alias"
+    return None
+
+
+def _parse_paren_names(lines, lineno, first, end):
+    index = lineno - 1
+
+    def readline():
+        nonlocal index
+        if index >= end:
+            return ""
+        line = first if index == lineno - 1 else lines[index]
+        index += 1
+        return line
+
+    names, state = [], "open"
+    try:
+        for tok in tokenize.generate_tokens(readline):
+            if tok.type == tokenize.COMMENT:
+                continue
+            if state == "closed":
+                return (names if tok.type in (tokenize.NEWLINE, tokenize.ENDMARKER)
+                        or (tok.type, tok.string) == (tokenize.OP, ";") else None)
+            if tok.type == tokenize.NL:
+                continue
+            state = _step_paren_import(state, tok, names)
+            if state is None:
+                return None
+    except (tokenize.TokenError, SyntaxError):
+        return None
+    return None
 
 
 def _statement_imports(lines, lineno, source, limit=None):
-    header = lines[lineno - 1].rstrip("\n")
+    raw_line = lines[lineno - 1]
+    header = raw_line.rstrip("\n")
     parsed = _open_from_parts(header)
     if not parsed:
         return imported(header, source)
     module, tail = parsed
     if not _valid_module(module):
         return set()
-    head_tail = tail[1:].split("#", 1)[0]
-    if not _valid_import_chunk(head_tail):
-        return _imported_from(module, tail, source)
-    parts = [head_tail]
     end = len(lines) if limit is None else limit
-    for index in range(lineno, end):
-        before, close, _ = lines[index].rstrip("\n").split("#", 1)[0].partition(")")
-        if not _valid_import_chunk(before):
-            return _imported_from(module, tail, source)
-        parts.append(before)
-        if close:
-            return _imported_from(module, " ".join(parts), source)
+    names = _parse_paren_names(lines, lineno, raw_line[len(header) - len(tail):], end)
+    if names is not None:
+        return _imported_names(module, names, source)
     return _imported_from(module, tail, source)
 
 
@@ -456,6 +504,21 @@ def _pin_revision(root, sha):
         cwd=root, capture_output=True, text=True, check=True).stdout.strip()
 
 
+def _scan_blob(source, pieces, modules, fallback, found):
+    lines, lf_start = _source_lines(pieces)
+    found_lines, reached = _import_lines(lines)
+    ordered = sorted(found_lines)
+    for lineno, next_lineno in zip(ordered, (*ordered[1:], len(lines) + 1)):
+        line = lines[lineno - 1].rstrip("\n")
+        names = (_statement_imports(lines, lineno, source, next_lineno - 1)
+                 if _open_from_module(line) else imported(line, source))
+        _record_imports(found, modules, names, source)
+    for lf_lineno, names in fallback.items():
+        pos = lf_start.get(lf_lineno)
+        if pos is None or reached.get(pos[0], 0) <= pos[1]:
+            _record_imports(found, modules, names, source)
+
+
 def importers(root, sha, modules):
     rev = _pin_revision(root, sha)
     run = subprocess.run(
@@ -470,18 +533,13 @@ def importers(root, sha, modules):
     pending = {}
     for record in run.stdout.split(b"\n"):
         _scan_grep_record(record, modules, targets, found, pending)
+    seen = set()
     for source, pieces in _read_blobs(root, rev, pending):
-        lines, lf_start = _source_lines(pieces)
-        found_lines, reached = _import_lines(lines)
-        ordered = sorted(found_lines)
-        for lineno, next_lineno in zip(ordered, (*ordered[1:], len(lines) + 1)):
-            line = lines[lineno - 1].rstrip("\n")
-            names = (_statement_imports(lines, lineno, source, next_lineno - 1)
-                     if _open_from_module(line) else imported(line, source))
-            _record_imports(found, modules, names, source)
-        for lf_lineno, names in pending[source].items():
-            pos = lf_start.get(lf_lineno)
-            if pos is None or reached.get(pos[0], 0) <= pos[1]:
+        seen.add(source)
+        _scan_blob(source, pieces, modules, pending[source], found)
+    for source, fallback in pending.items():
+        if source not in seen:
+            for names in fallback.values():
                 _record_imports(found, modules, names, source)
     return found
 

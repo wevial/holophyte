@@ -1133,6 +1133,62 @@ class ImportingTestsTests(unittest.TestCase):
         self.assertEqual(len(observed[0]), 800)
         self.assertLess(observed[0].reads, len(observed[0]) * 10)
 
+    def test_blob_read_failure_keeps_direct_and_header_importers(self):
+        self.write("tests/test_0_header.py", (
+            "import unittest\nfrom pkg.a import (\n    VALUE,\n)\n\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_value(self):\n"
+            f"        with open({str(self.log)!r}, 'a') as log:\n"
+            "            log.write('header\\n')\n"
+            "        self.assertEqual(VALUE, 2)\n"))
+        self.add_test("test_multi", "a", import_stmt="from pkg import (\n    a,\n)")
+        self.onto_main()
+        self.change_a(2)
+        real_run = subprocess.run
+
+        def fail_cat_file(*args, **kwargs):
+            if args and args[0][:2] == ["git", "cat-file"]:
+                raise subprocess.CalledProcessError(128, args[0], b"", b"bad object")
+            return real_run(*args, **kwargs)
+
+        with patch.object(subprocess, "run", side_effect=fail_cat_file):
+            ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertEqual(set(self.ran()), {"header", "test_a", "test_unrelated"})
+        self.assertIn("FAIL: test_value (test_a.T.test_value)", out)
+
+    def test_malformed_multiline_imports_ignore_continuations_and_keep_header_matches(
+            self):
+        (self.wt / "tests/test_a.py").unlink()
+        for name, source in (
+            ("test_00_backslash_close", "from pkg import (\n    a,\n    \\)\n"),
+            ("test_00_extra_close", "from pkg import (\n    a,\n))\n"),
+            ("test_00_missing_comma", "from pkg import (\n    a b,\n)\n"),
+            ("test_00_dangling_as", "from pkg import (\n    a as,\n)\n"),
+            ("test_00_trailing_backslash", "from pkg import (\n    a,\n) \\\nx = 1\n"),
+        ):
+            self.write(f"tests/{name}.py", source)
+        self.add_test("test_valid_cont", "a", label="valid_cont", import_stmt=(
+            "from pkg import (\n    b, \\\n    a as a,\n); X = 1"))
+        self.onto_main()
+        self.change_a("1  # touched")
+        ok, out = self.gate()
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), ["test_unrelated", "valid_cont"])
+
+        (self.wt / "tests/test_valid_cont.py").unlink()
+        for stale in ("test_00_backslash_close", "test_00_extra_close",
+                      "test_00_missing_comma", "test_00_dangling_as",
+                      "test_00_trailing_backslash"):
+            (self.wt / f"tests/{stale}.py").unlink()
+        self.write("tests/test_a.py", "from pkg import (a,\n    b,\n    \\)\n")
+        self.onto_main()
+        self.change_a("1  # header kept")
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+        self.assertIn("SyntaxError", out)
+
 
 class MergeLockTests(unittest.TestCase):
     def setUp(self):
