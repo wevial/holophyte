@@ -1061,17 +1061,77 @@ class ImportingTestsTests(unittest.TestCase):
                     "FAILED: tests/test_a.py imports a changed module", out)
                 self.assertIn("SyntaxError", out)
 
-    def test_many_unfinished_multiline_headers_scan_without_quadratic_slowdown(self):
+    def test_a_combining_mark_multiline_importer_fails_the_gate(self):
+        self.write("क़/__init__.py", "")
+        self.write("क़/a.py", "VALUE = 1\n")
+        self.write("pkg/क़/__init__.py", "")
+        self.write("pkg/क़/a.py", "VALUE = 1\n")
+        self.add_test("test_00_quoted_combining", "pkg.b", label="quoted_combining",
+                      preamble='DOC = """\nfrom क़ import (\n    a,\n)\n"""\n')
+        cases = (
+            ("combining_mark", "tests", "test_a", "क़/a.py",
+             "from क़ import (\n    a,\n)"),
+            ("nfkc_equivalent", "tests", "test_a", "क़/a.py",
+             "from \u0958 import (\n    a,\n)"),
+            ("relative_combining_mark", "pkg", "test_rel", "pkg/क़/a.py",
+             "from .क़ import (\n    a,\n)"),
+        )
+        for index, (label, directory, name, changed_path, import_stmt) in enumerate(
+                cases, 2):
+            with self.subTest(case=label):
+                self.log.write_text("")
+                (self.wt / "tests/test_a.py").unlink(missing_ok=True)
+                (self.wt / "pkg/test_rel.py").unlink(missing_ok=True)
+                self.add_test(name, "a", directory=directory, import_stmt=import_stmt)
+                self.onto_main()
+                self.write(changed_path, f"VALUE = {index}\n")
+                self.git("commit", "-q", "-am", f"change {changed_path} {index}")
+                ok, out = self.gate()
+                self.assertFalse(ok, out)
+                self.assertEqual(set(self.ran()), {name, "test_unrelated"})
+                self.assertIn(
+                    f"FAILED: {directory}/{name}.py imports a changed module", out)
+
+    def test_many_unfinished_multiline_headers_scan_lines_linearly(self):
+        from collections.abc import Sequence
+
+        from holophyte.review import blast_radius
+
+        class CountingLines(Sequence):
+            def __init__(self, items):
+                self._items = list(items)
+                self.reads = 0
+
+            def __len__(self):
+                return len(self._items)
+
+            def __getitem__(self, key):
+                value = self._items[key]
+                self.reads += len(value) if isinstance(key, slice) else 1
+                return value
+
         (self.wt / "tests/test_a.py").unlink()
-        self.write("tests/test_unfinished.py", "from pkg import (\n" * 8000)
+        self.write("tests/test_unfinished.py", "from pkg import (\n    b,\n" * 400)
         self.onto_main()
         self.change_a("1  # touched")
-        started = time.monotonic()
-        ok, out = self.gate()
-        elapsed = time.monotonic() - started
+
+        real_source_lines = blast_radius._source_lines
+        observed = []
+
+        def counting_source_lines(pieces):
+            lines, lf_start = real_source_lines(pieces)
+            counted = CountingLines(lines)
+            observed.append(counted)
+            return counted, lf_start
+
+        with patch.object(blast_radius, "_source_lines",
+                          side_effect=counting_source_lines):
+            ok, out = self.gate()
         self.assertTrue(ok, out)
         self.assertEqual(self.ran(), ["test_unrelated"])
-        self.assertLess(elapsed, 2.0)
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(len(observed[0]), 800)
+        self.assertLess(observed[0].reads, len(observed[0]) * 10)
 
 
 class MergeLockTests(unittest.TestCase):
