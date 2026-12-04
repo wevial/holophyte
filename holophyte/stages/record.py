@@ -25,7 +25,7 @@ RELEASES = {"approve": ("pass", "next"), "babysit": ("fail", "on_fail"),
             "operator_note": ("fail", "on_fail")}
 
 
-def guarded(conn, run_id, write, record, **extra):
+def guarded(conn, run_id, write, record):
     try:
         return record()
     except SignalExit:
@@ -35,8 +35,7 @@ def guarded(conn, run_id, write, record, **extra):
             store.record_event(
                 conn, run_id, FAILED, f"{write} not recorded: {error}",
                 level="detail",
-                payload=json.dumps({"write": write, "error": repr(error),
-                                    **extra}))
+                payload=json.dumps({"write": write, "error": repr(error)}))
         except Exception:
             pass
         return REFUSED
@@ -61,28 +60,22 @@ def pin(run):
     conn, run_id = run.conn, run.run_id
     if conn is None or run_id is None:
         return
-    inherited = guarded(conn, run_id, "inherit_pipeline",
-                        lambda: _inherited(run))
-    if inherited is None:
+    resumed = guarded(conn, run_id, "inherit_pipeline", lambda: resumes(run))
+    if resumed is False:
         guarded(conn, run_id, "pin_pipeline", lambda: _resolved(run))
-    elif inherited is not REFUSED:
-        guarded(conn, run_id, "inherit_pipeline", lambda: _carried(conn, run_id))
+    elif resumed is True:
+        inherited = guarded(conn, run_id, "inherit_pipeline",
+                            lambda: pipelines.inherit_pipeline(
+                                conn, run_id, predecessor(conn, run_id)))
+        if inherited not in (None, REFUSED):
+            guarded(conn, run_id, "inherit_pipeline",
+                    lambda: _carried(conn, run_id))
 
 
 def _carried(conn, run_id):
-    prev = predecessor(conn, run_id)
-    held = PINNED_CHECKS.get(_store_run(conn, prev))
-    if held is None and checks_unpinned(conn, prev):
-        held = REFUSED
+    held = PINNED_CHECKS.get(_store_run(conn, predecessor(conn, run_id)))
     if held is not None:
         PINNED_CHECKS[_store_run(conn, run_id)] = held
-
-
-def _inherited(run):
-    conn, run_id = run.conn, run.run_id
-    if not resumes(run):
-        return None
-    return pipelines.inherit_pipeline(conn, run_id, predecessor(conn, run_id))
 
 
 def _resolved(run):
@@ -91,16 +84,17 @@ def _resolved(run):
     notes = guarded(conn, run_id, "pipeline_notes",
                     lambda: current_notes(run.project))
     checks = guarded(conn, run_id, "pipeline_checks",
-                     lambda: pinned_checks(run.project), pin=True)
+                     lambda: pinned_checks(run.project))
     raw, shown, secrets = ((), (), frozenset()) if checks is REFUSED else checks
     document = standard.resolve(run.project, row and row[1]["profile"],
                                 None if notes is REFUSED else notes, shown)
+    if checks is REFUSED:
+        document["checks_unpinned"] = True
     (unpinned,) = conn.execute("SELECT pipelineId IS NULL FROM runs"
                                " WHERE id = ?", (run_id,)).fetchone()
     pinned = pipelines.pin_pipeline(conn, run_id, standard.NAME, document)
-    if unpinned:
-        PINNED_CHECKS[_store_run(conn, run_id)] = (
-            REFUSED if checks is REFUSED else (list(raw), secrets))
+    if unpinned and checks is not REFUSED:
+        PINNED_CHECKS[_store_run(conn, run_id)] = (list(raw), secrets)
     return pinned
 
 
@@ -111,49 +105,7 @@ def _store_run(conn, run_id):
 
 
 def pinned_raw_checks(conn, run_id):
-    held = PINNED_CHECKS.get(_store_run(conn, run_id))
-    return None if held is REFUSED else held
-
-
-def checks_unpinned(conn, run_id):
-    if conn is None or run_id is None:
-        return False
-    held = PINNED_CHECKS.get(_store_run(conn, run_id))
-    if held is REFUSED:
-        return True
-    if held is not None:
-        return False
-    row = conn.execute(
-        "SELECT ticketId, pipelineId, attempt FROM runs WHERE id = ?",
-        (run_id,)).fetchone()
-    if row is None or row[1] is None:
-        return False
-    ticket_id, pipeline_id, attempt = row
-    current = run_id
-    while current is not None:
-        if _pin_checks_failed(conn, current):
-            return True
-        current, attempt = _inherited_predecessor(
-            conn, ticket_id, pipeline_id, attempt)
-    return False
-
-
-def _pin_checks_failed(conn, run_id):
-    return conn.execute(
-        "SELECT 1 FROM runEvents WHERE runId = ? AND kind = ?"
-        " AND json_extract(payload, '$.write') = 'pipeline_checks'"
-        " AND json_extract(payload, '$.pin') = 1 LIMIT 1",
-        (run_id, FAILED)).fetchone() is not None
-
-
-def _inherited_predecessor(conn, ticket_id, pipeline_id, attempt):
-    prev = conn.execute(
-        "SELECT id, attempt, resumePhase, pipelineId FROM runs"
-        " WHERE ticketId = ? AND attempt < ? ORDER BY attempt DESC LIMIT 1",
-        (ticket_id, attempt)).fetchone()
-    if prev is None or prev[2] is None or prev[3] != pipeline_id:
-        return None, None
-    return prev[0], prev[1]
+    return PINNED_CHECKS.get(_store_run(conn, run_id))
 
 
 def notes_block(project, conn, run_id, target):

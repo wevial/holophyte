@@ -85,9 +85,10 @@ def _pinned_for_required(conn, run_id):
     if conn is None or run_id is None:
         return None
     pinned = record.checks_guarded(conn, run_id, lambda: (
-        None if record.checks_unpinned(conn, run_id)
-        else pipelines.run_pipelines(conn, [run_id]).get(run_id)))
-    return None if pinned is record.REFUSED else pinned
+        pipelines.run_pipelines(conn, [run_id]).get(run_id)))
+    if pinned in (None, record.REFUSED) or pinned.get("checks_unpinned"):
+        return None
+    return pinned
 
 
 def _prior(conn, run_id, stage_id, sha, *, current_only=False):

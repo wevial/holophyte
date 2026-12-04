@@ -423,10 +423,8 @@ def _has_required_checks(conn, run_id):
     if conn is None or run_id is None:
         return True
     try:
-        if record.checks_unpinned(conn, run_id):
-            return True
         pinned = pipelines.run_pipelines(conn, [run_id]).get(run_id)
-        if pinned is None:
+        if pinned is None or pinned.get("checks_unpinned"):
             return True
     except SignalExit:
         raise

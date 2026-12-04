@@ -29,6 +29,8 @@ from fake_agent import (  # noqa: E402 - after the sys.path insert above
     no_agent_processes,
 )
 from loop_fixture import Boom, LoopFixture, StubProvider, a_task  # noqa: E402
+from pause_fixture import PauseEdit  # noqa: E402
+from test_pipeline_checks import check_table  # noqa: E402
 
 import holophyte.host.startup  # noqa: E402 - after the sys.path insert above
 import holophyte.loop.adjudicate  # noqa: E402 - after the sys.path insert above
@@ -36,10 +38,11 @@ import holophyte.loop.gate_build  # noqa: E402 - after the sys.path insert above
 import holophyte.loop.implement  # noqa: E402 - after the sys.path insert above
 import holophyte.loop.pool  # noqa: E402 - after the sys.path insert above
 import holophyte.loop.review_round  # noqa: E402 - after the sys.path insert above
+import holophyte.loop.stop  # noqa: E402 - after the sys.path insert above
 import store  # noqa: E402 - after the sys.path insert above
 import store.pipelines  # noqa: E402 - after the sys.path insert above
 import store.schema  # noqa: E402 - after the sys.path insert above
-from holophyte.stages import standard  # noqa: E402 - after the sys.path insert
+from holophyte.stages import record, standard  # noqa: E402 - after the sys.path insert
 
 CONFIG = """\
 [agents]
@@ -230,15 +233,18 @@ class PinnedPipelineTests(LoopFixture):
                 patch.object(sys, "stdout", io.StringIO()):
             return holophyte.loop.pool.worker(self.project, self.provider)
 
-    def reexecuted(self):
-        self.configure(UNTRIMMED)
-        self.provider = StubProvider(a_task(1))
-        (self.target / "store").mkdir()
+    def schema_head(self):
+        (self.target / "store").mkdir(exist_ok=True)
         (self.target / "store" / "schema.py").write_text(
             f"SCHEMA_VERSION = {store.schema.SCHEMA_VERSION}\n")
         self.git("add", "store/schema.py")
         self.git("commit", "-q", "-m", "the schema at the checkout's HEAD")
-        head = self.git("rev-parse", "HEAD").strip()
+        return self.git("rev-parse", "HEAD").strip()
+
+    def reexecuted(self, config=UNTRIMMED):
+        self.configure(config)
+        self.provider = StubProvider(a_task(1))
+        head = self.schema_head()
         with patch.object(holophyte.loop.gate_build, "EXEC", lambda *a: None):
             self.worker(Commit("the scripted work"), APPROVE, build=self.base)
         return head
@@ -268,6 +274,85 @@ class PinnedPipelineTests(LoopFixture):
             self.read("SELECT pipelineId, outcome, failureKind FROM runs"),
             [(None, "failed", "verify")])
         self.assertEqual(self.read("SELECT COUNT(*) FROM pipelines"), [(0,)])
+
+    def test_a_gate_reexec_fails_closed_when_check_pin_and_event_write_both_fail(
+            self):
+        real_event = store.record_event
+
+        def refuse_failed_event(conn, run_id, kind, *args, **kwargs):
+            if kind == record.FAILED:
+                raise sqlite3.OperationalError("database is locked")
+            return real_event(conn, run_id, kind, *args, **kwargs)
+
+        with patch.object(record, "pinned_checks",
+                          side_effect=OSError("config read failed")), \
+                patch.object(store, "record_event",
+                             side_effect=refuse_failed_event):
+            head = self.reexecuted(
+                UNTRIMMED + check_table("lint", "implement", ["true"],
+                                        "required"))
+
+        with patch.dict(record.PINNED_CHECKS, clear=True):
+            rc = self.worker(build=head, env={"HOLOPHYTE_GATE_RUN": "1"})
+
+        self.assertEqual(rc, holophyte.loop.pool.WORKER_FAILED)
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertEqual(self.git("rev-parse", "main").strip(), head)
+        self.assertEqual(
+            self.read("SELECT id FROM stageAttempts WHERE stageId = 'lint'"),
+            [])
+
+    def test_a_requeued_run_after_a_failed_check_pin_merges_after_gate_reexec(
+            self):
+        self.configure(UNTRIMMED)
+        self.provider = StubProvider(a_task(1))
+        head = self.schema_head()
+        with patch.object(record, "pinned_checks",
+                          side_effect=OSError("transient config read failure")):
+            self.worker(Boom(), build=self.base)
+        self.assertEqual(
+            self.read("SELECT outcome, resumePhase FROM runs"),
+            [("failed", "working")])
+        with sqlite3.connect(self.db) as conn:
+            store.requeue(conn, 1, "try again")
+        self.provider = StubProvider(a_task(1))
+
+        with patch.object(holophyte.loop.gate_build, "EXEC", lambda *a: None):
+            self.worker(Commit("the scripted work"), APPROVE, build=self.base)
+        with patch.dict(record.PINNED_CHECKS, clear=True):
+            rc = self.worker(build=head, env={"HOLOPHYTE_GATE_RUN": "2"})
+
+        self.assertEqual(rc, holophyte.loop.pool.WORKER_MERGED)
+        self.assertEqual(
+            self.read("SELECT id, outcome, failureKind FROM runs ORDER BY id"),
+            [(1, "failed", "unclassified"), (2, "merged", None)])
+        self.assertEqual(self.pins(), [(1, 1), (2, 2)])
+
+    def test_a_resumed_run_inheriting_a_failed_check_pin_fails_closed_after_reexec(
+            self):
+        self.configure(
+            UNTRIMMED + check_table("lint", "implement", ["true"], "required"))
+        self.provider = StubProvider(a_task(1))
+        head = self.schema_head()
+        with patch.object(record, "pinned_checks",
+                          side_effect=OSError("transient config read failure")):
+            self.worker(PauseEdit(self.db), build=head)
+        holophyte.loop.stop.command(self.project, "KO-131", None, resume=True)
+        self.provider = StubProvider(a_task(1))
+
+        with patch.dict(record.PINNED_CHECKS, clear=True):
+            with patch.object(holophyte.loop.gate_build, "EXEC",
+                              lambda *a: None):
+                self.worker(APPROVE, build=self.base)
+            rc = self.worker(build=head, env={"HOLOPHYTE_GATE_RUN": "2"})
+
+        self.assertEqual(rc, holophyte.loop.pool.WORKER_FAILED)
+        self.assertEqual(
+            self.read("SELECT id, outcome, failureKind FROM runs ORDER BY id"),
+            [(1, "paused", None), (2, "failed", "verify")])
+        self.assertEqual(self.pins(), [(1, 1), (2, 1)])
+        self.assertEqual(self.git("rev-parse", "main").strip(), head)
 
 
 class FailedPinTests(LoopFixture):
