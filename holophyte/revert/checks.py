@@ -12,6 +12,7 @@ from holophyte.tickets.ticket_template import _verify_paths
 
 MAIN = "origin/main"
 LOCAL_MAIN = "main"
+FETCH_TIMEOUT_S = 60
 FILED_NOTE = re.compile(r"^filed (\S+): ")
 OPEN_STATUSES = ("needs_spec", "ready", "in_flight", "blocked_on_deps",
                  "blocked_on_operator")
@@ -76,8 +77,12 @@ def listed(repo, *args):
 def fetch_origin(repo):
     if "origin" not in git(repo, "remote")[1].split():
         return None
-    done = subprocess.run(["git", "fetch", "-q", "origin"], cwd=repo,
-                          capture_output=True, text=True)
+    timeout = FETCH_TIMEOUT_S
+    try:
+        done = subprocess.run(["git", "fetch", "-q", "origin"], cwd=repo,
+                              capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return f"git fetch origin did not finish in {timeout}s"
     return None if done.returncode == 0 else (done.stderr.strip()
                                               or str(done.returncode))
 
