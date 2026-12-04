@@ -170,6 +170,23 @@ class PinReadFailureGateTests(LoopFixture):
             "SELECT text FROM ledger WHERE kind = 'failure'")
         self.assertIn("post_trim", failure_text)
 
+    def test_a_runtime_check_error_does_not_fail_the_gate_on_an_empty_check_pin(
+            self):
+        self.configure(UNTRIMMED)
+
+        with patch.object(checks, "run",
+                          side_effect=RuntimeError("checks unavailable")):
+            self.loop(Commit("work", path="app.txt"), APPROVE)
+
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("merged", None)])
+        self.assertTrue((self.target / "app.txt").exists())
+        events = [json.loads(payload) for (payload,) in self.read(
+            "SELECT payload FROM runEvents WHERE kind = 'stage_record_failed'")]
+        self.assertEqual([(event["write"], event.get("phase"))
+                          for event in events],
+                         [("pipeline_checks", "run")] * 2)
+
 
 class RefreshedQueueRetryTests(ConflictingMainHelpers, MergeModeFixture):
     def move_remote_main(self, path, body):

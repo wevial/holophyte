@@ -25,7 +25,7 @@ RELEASES = {"approve": ("pass", "next"), "babysit": ("fail", "on_fail"),
             "operator_note": ("fail", "on_fail")}
 
 
-def guarded(conn, run_id, write, record):
+def guarded(conn, run_id, write, record, **extra):
     try:
         return record()
     except SignalExit:
@@ -35,7 +35,8 @@ def guarded(conn, run_id, write, record):
             store.record_event(
                 conn, run_id, FAILED, f"{write} not recorded: {error}",
                 level="detail",
-                payload=json.dumps({"write": write, "error": repr(error)}))
+                payload=json.dumps({"write": write, "error": repr(error),
+                                    **extra}))
         except Exception:
             pass
         return REFUSED
@@ -50,7 +51,7 @@ def checks_guarded(conn, run_id, run_checks):
         except (store.RunEnded, RunSwept) as error:
             ended.append(error)
 
-    result = guarded(conn, run_id, "pipeline_checks", kept)
+    result = guarded(conn, run_id, "pipeline_checks", kept, phase="run")
     if ended:
         raise ended[0]
     return result
@@ -99,7 +100,7 @@ def _resolved(run):
     notes = guarded(conn, run_id, "pipeline_notes",
                     lambda: current_notes(run.project))
     checks = guarded(conn, run_id, "pipeline_checks",
-                     lambda: pinned_checks(run.project))
+                     lambda: pinned_checks(run.project), phase="pin")
     raw, shown, secrets = ((), (), frozenset()) if checks is REFUSED else checks
     document = standard.resolve(run.project, row and row[1]["profile"],
                                 None if notes is REFUSED else notes, shown)
@@ -124,8 +125,10 @@ def pinned_raw_checks(conn, run_id):
 
 
 def checks_unpinned(conn, run_id, pinned):
-    if pinned is None or pinned.get("checks_unpinned"):
+    if pinned is None:
         return True
+    if "checks_unpinned" in pinned:
+        return bool(pinned["checks_unpinned"])
     if any("after" in stage for stage in pinned.get("stages", [])):
         return False
     return _legacy_checks_unpinned(conn, run_id, pinned.get("id"))
@@ -152,7 +155,8 @@ def _legacy_checks_unpinned(conn, run_id, pipeline_id):
 def _pin_checks_failed(conn, run_id):
     return conn.execute(
         "SELECT 1 FROM runEvents WHERE runId = ? AND kind = ?"
-        " AND json_extract(payload, '$.write') = 'pipeline_checks' LIMIT 1",
+        " AND json_extract(payload, '$.write') = 'pipeline_checks'"
+        " AND json_extract(payload, '$.phase') IS NOT 'run' LIMIT 1",
         (run_id, FAILED)).fetchone() is not None
 
 
