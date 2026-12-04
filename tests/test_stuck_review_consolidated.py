@@ -1,6 +1,7 @@
 """A DROP ruling on a repeated finding keeps it out of the consolidated fix list."""
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -25,12 +26,13 @@ RULED = Reply("THREAD 1: FIX -- load() still breaks the criterion\n"
 
 
 class DroppedFindingTests(ConsolidationFixture):
-    def run_repeated_review(self):
+    def run_repeated_review(self, review=None):
         self.configure(ON)
+        review = review or asked(KEPT, DROPPED)
         fake, _ = self.loop(
-            Change("poetry.lock"), asked(KEPT, DROPPED), attack(),
+            Change("poetry.lock"), review, attack(),
             Consolidate(), Change("poetry.lock", "relocked\n"),
-            asked(KEPT, DROPPED), attack(FRESH), RULED, Consolidate(),
+            review, attack(FRESH), RULED, Consolidate(),
             Change("src/app.py"), PASS)
         return fake
 
@@ -55,6 +57,33 @@ class DroppedFindingTests(ConsolidationFixture):
         self.assertIn("load() still breaks the criterion", goal)
         self.assertIn("an empty argv crashes", goal)
         self.assertNotIn("the cache is never warmed", goal)
+
+    def test_a_retained_json_message_starting_with_its_path_stays_intact(self):
+        kept_message = "src/app.py.bak overwrites the application on startup"
+        reply = Reply(json.dumps({
+            "verdict": "REQUEST_CHANGES",
+            "criteria": [{"id": "C1", "status": "met", "reason": "covered",
+                          "witness": "tests/test_thing.py::test_it_works"}],
+            "findings": [
+                {"path": "src/app.py", "line": 3, "severity": "p1",
+                 "category": "correctness", "target": "code",
+                 "message": kept_message},
+                {"path": "src/db.py", "line": 7, "severity": "p1",
+                 "category": "performance", "target": "code",
+                 "message": "the cache is never warmed"},
+            ],
+            "follow_ups": [], "refuted": [],
+            "scope": [{"path": "poetry.lock", "status": "needed",
+                       "reason": "the scripted change"}],
+        }))
+        goals = [turn.goal for turn in self.run_repeated_review(reply).turns
+                 if turn.role == IMPLEMENT]
+        self.assertIn(kept_message, goals[1])
+        for sent in (kept_message, "load() still breaks the criterion",
+                     "an empty argv crashes"):
+            self.assertIn(sent, goals[2])
+        self.assertNotIn("the cache is never warmed", goals[2])
+
 
 if __name__ == "__main__":
     unittest.main()

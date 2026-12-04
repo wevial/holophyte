@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, spyOn, test } from "bun:test";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import type { Board, BoardColumn, BoardTicket, ShippedRow, Status } from "../../src/lib/contract.gen";
@@ -325,4 +325,65 @@ test("a view link shows only its tickets and marks itself current with a zero ne
 test("an unknown filter lists every ticket as no filter does", async () => {
   await mount("#/tickets?filter=nonsense", fleet(demo, writer).fetch);
   expect(countLine()).toBe("9 tickets · 2 in flight · 2 need you · 3 ready");
+});
+
+test("the board's column grid carries min-w-[960px] and no min-w-[1160px]", async () => {
+  await mount("#/tickets?project=demo", fleet(demo).fetch);
+  const classes = document.querySelector("[data-board-scroll]")!.firstElementChild!.classList;
+  expect(classes).toContain("min-w-[960px]");
+  expect(classes).not.toContain("min-w-[1160px]");
+});
+
+test("focusing a board card link scrolls it into view with nearest alignment on both axes", async () => {
+  await mount("#/tickets?project=demo", fleet(demo).fetch);
+  const own = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+  const scroll = spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(() => {});
+  try {
+    const link = document.getElementById("card-demo-DEMO-10")!;
+    await act(async () => link.focus());
+    expect(scroll.mock.contexts).toHaveLength(1);
+    expect(scroll.mock.contexts[0]).toBe(link);
+    expect(scroll.mock.calls).toEqual([[{ block: "nearest", inline: "nearest" }]]);
+  } finally {
+    scroll.mockRestore();
+    if (own == null) delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView;
+  }
+});
+
+test("pressing a pointer down on a board card link does not scroll it before release, and later non-pointer focus still scrolls it", async () => {
+  await mount("#/tickets?project=demo", fleet(demo).fetch);
+  const own = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+  const scroll = spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(() => {});
+  try {
+    const link = document.getElementById("card-demo-DEMO-10")!;
+    const other = document.getElementById("card-demo-DEMO-1")!;
+    await act(async () => other.focus());
+    scroll.mockClear();
+
+    await act(async () => {
+      fireEvent.pointerDown(link);
+      fireEvent.mouseDown(link);
+      link.focus();
+    });
+    expect(scroll.mock.calls).toEqual([]);
+
+    await act(async () => {
+      fireEvent.pointerUp(link);
+      fireEvent.mouseUp(link);
+      fireEvent.click(link);
+    });
+    expect(screen.getByRole("dialog").querySelector("[data-peek-key]")?.textContent).toBe("DEMO-10");
+
+    await act(async () => {
+      other.focus();
+      scroll.mockClear();
+      link.focus();
+    });
+    expect(scroll.mock.contexts).toHaveLength(1);
+    expect(scroll.mock.contexts[0]).toBe(link);
+    expect(scroll.mock.calls).toEqual([[{ block: "nearest", inline: "nearest" }]]);
+  } finally {
+    scroll.mockRestore();
+    if (own == null) delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView;
+  }
 });

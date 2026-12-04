@@ -9,15 +9,15 @@ from pathlib import Path
 from time import time
 from typing import get_args
 
-from holophyte.serve.contract_prefs import DayLogPrefs
+from holophyte.serve.contract_prefs import DayLogPrefs, MergedRows
 from holophyte.serve.server import authorized
 
 PREFS_PATH = "/prefs"
 PREFS_FILE = "console-prefs.json"
 MAX_PREFS_BODY = 16 * 1024
-KEYS = ("day_log",)
 PRESETS = get_args(DayLogPrefs.__annotations__["preset"])
 DAY_LOG_FIELDS = tuple(DayLogPrefs.__annotations__)
+MERGED_ROWS = get_args(MergedRows)
 MAX_ENTRIES = 64
 MAX_PROJECT_NAME = 128
 ITEM_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -56,14 +56,26 @@ def check_day_log(day_log):
               f"a project name (up to {MAX_PROJECT_NAME} characters)")
 
 
+def check_merged_rows(value):
+    if any(type(value) is type(choice) and value == choice
+           for choice in MERGED_ROWS):
+        return
+    choices = ", ".join(json.dumps(choice) for choice in MERGED_ROWS)
+    raise ValueError(f"merged_rows must be one of {choices}, or null")
+
+
+CHECKS = {"day_log": check_day_log, "merged_rows": check_merged_rows}
+
+
 def check_body(body):
     if not isinstance(body, dict):
         raise ValueError("body must be a JSON object")
     for key, value in body.items():
-        if key not in KEYS:
-            raise ValueError(f"{key} is not a preference; only day_log is")
+        if key not in CHECKS:
+            allowed = ", ".join(CHECKS)
+            raise ValueError(f"{key} is not a preference; only {allowed}")
         if value is not None:
-            check_day_log(value)
+            CHECKS[key](value)
     return body
 
 
@@ -101,8 +113,8 @@ def read_prefs(home):
     try:
         document = stored(home)
     except ValueError as bad:
-        return {"day_log": None, "updated_ms": None, "error": str(bad)}
-    return {"day_log": document.get("day_log"),
+        return {**dict.fromkeys(CHECKS), "updated_ms": None, "error": str(bad)}
+    return {**{key: document.get(key) for key in CHECKS},
             "updated_ms": document.get("updated_ms")}
 
 

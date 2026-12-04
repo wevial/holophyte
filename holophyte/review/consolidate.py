@@ -35,11 +35,15 @@ ID_RE = re.compile(r"F(\d+)", re.I)
 
 
 def _note(finding):
+    if finding.get("target") is not None:
+        return ""
     found = EVIDENCE_RE.search(finding["message"])
     return finding["message"][found.start():].strip() if found else ""
 
 
 def _body(finding):
+    if finding.get("target") is not None:
+        return (finding.get("message") or "").strip()
     text = EVIDENCE_RE.split(finding["message"], maxsplit=1)[0]
     text = BULLET_RE.sub("", VERDICT_RE.sub("", text), count=1).lstrip("`*_")
     line = finding.get("line")

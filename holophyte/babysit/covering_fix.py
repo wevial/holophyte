@@ -13,6 +13,7 @@ from holophyte.babysit.description_review import (
 )
 from holophyte.board.projection import ledger
 from holophyte.config.config_tables import merge_config, sweep_config
+from holophyte.review.json_reply import kept_message
 from holophyte.review.reply_parsing import UNPARSED_PATH, parse_findings
 from holophyte.stages import record
 
@@ -114,6 +115,12 @@ def _code_goal(conn, run_id, pull, ticket, verdict, label, note):
 def _code_findings(findings):
     code = []
     for finding in findings:
+        target = finding.get("target")
+        if target == "description":
+            continue
+        if target is not None:
+            code.append(finding)
+            continue
         message = str(finding.get("message", ""))
         kept = without_description_items(message)
         if kept == message:
@@ -156,22 +163,30 @@ def fix_note_of(findings):
                               " the ticket's verify commands passing."])
 
 
+def _fixed(path, line, text):
+    if not path or path.startswith(UNPARSED_PATH):
+        return f"Fix \u2014 {text}"
+    return f"Fix {path}{f':{line}' if line else ''} \u2014 {text}"
+
+
 def _change(finding):
-    message = " ".join(str(finding.get("message", "")).split())
+    raw = str(finding.get("message") or "")
     path, line = finding.get("path", ""), finding.get("line")
+    if finding.get("target") is not None:
+        return _fixed(path, line, kept_message(raw))
+    message = " ".join(raw.split())
     if path == store.CRITERIA_PATH:
-        criterion = str(finding.get("message", "")).partition("\n")[2]
+        criterion = raw.partition("\n")[2]
         return (f"Meet acceptance criterion C{line} and name the test that"
                 f" witnesses it: {' '.join(criterion.split()) or message}")
     if message.startswith(f"SCOPE {path}:"):
         return (f"Keep {path} to what the ticket needs, or take its change"
                 " off this branch.")
     rest = LEAD_RE.sub("", message, count=1)
-    if not path or path.startswith(UNPARSED_PATH):
-        return f"Fix \u2014 {rest}"
-    rest = re.sub(rf"^[`*\"']*{re.escape(path)}(?::\d+)?[`*\"']*\s*[:,\u2014-]?\s*",
-                  "", rest, count=1)
-    return f"Fix {path}{f':{line}' if line else ''} \u2014 {rest}"
+    if path and not path.startswith(UNPARSED_PATH):
+        rest = re.sub(rf"^[`*\"']*{re.escape(path)}(?::\d+)?[`*\"']*\s*[:,\u2014-]?\s*",
+                      "", rest, count=1)
+    return _fixed(path, line, rest)
 
 
 def _allowance_spent(conn, run_id):
@@ -188,4 +203,5 @@ def _covering_findings(conn, run_id, rnd):
 
 def _unmet(findings):
     return {finding.get("line") for finding in findings
-            if finding.get("path") == store.CRITERIA_PATH}
+            if finding.get("target") is None
+            and finding.get("path") == store.CRITERIA_PATH}
