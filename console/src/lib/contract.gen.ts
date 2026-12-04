@@ -424,6 +424,7 @@ export type DayLogPrefs = z.infer<typeof dayLogPrefsSchema>;
 
 export const prefsSchema = z.looseObject({
   day_log: dayLogPrefsSchema.nullable(),
+  merged_rows: z.union([z.literal(5), z.literal(10), z.literal(20), z.literal("all")]).nullable().optional(),
   updated_ms: z.int().nullable(),
   error: z.string().optional(),
 });
