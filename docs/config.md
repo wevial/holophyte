@@ -694,7 +694,9 @@ opaque non-empty string of at most 200 characters with no whitespace (including
 no trailing newline). Missing, unreadable or invalid ids are silently ignored.
 The factory reads it before removing the scratch directory and records an
 `agent_session` event with `session_id`, `role`, `route`, and review `round`.
-It does not replace the implementer's recorded session.
+It does not replace the implementer's recorded session. The startup probe of a
+configured review-family command sets both `HOLOPHYTE_REVIEW_CANDIDATE` and
+`HOLOPHYTE_REVIEW_SCRATCH` the same way, without `HOLOPHYTE_REVIEW_RESUME`.
 
 With `review_session = "resume"`, round two and later on the primary route
 receive round one's primary reviewer id in `HOLOPHYTE_REVIEW_RESUME`. The
@@ -2329,9 +2331,9 @@ after `implement` run there. An advisory check's output goes only into its
 attempt: no prompt, ledger entry or finding carries it, and the run goes on
 whatever it returns. Its output and errors are scrubbed of every
 credential either config file or the pin held, cut fragments of one
-included. A check whose read or run fails records
-`stage_record_failed` and never stops the run; a refused entry is named
-without its rejected values.
+included. In an ordinary stage run (during review rounds or after `trim`), a
+check whose read or run fails records `stage_record_failed` and never stops the
+run; a refused entry is named without its rejected values.
 
 With `mode = "required"`, a failed check contributes a blocking finding to
 the next review round, even if the reviewer approves. The fix turn receives
@@ -2340,13 +2342,33 @@ against the ticket's existing review round cap. A check after `trim` reports
 to round 1. If a required check after `implement` still fails on the final
 candidate, the run stops at the cap and preserves the branch for the maintainer.
 
+Every required check whose `paths` match the diff, whatever its `after`, runs
+again at the merge gate on the head it merges into `main` (or, under `[merge]
+mode = "pr"`, on the head it pushes to open the pull request and on the head a
+resumed pull-request run lands), after its verify passes, unless that check
+already passed at that head in this run under the definition pinned for this
+run. A required check with `paths` set that matches no file changed from the
+review base to that head does not run at the gate and records no `skipped`
+attempt there, unlike an ordinary stage run. A failure at the gate, or a read,
+pinning or execution failure that leaves the run's required checks unpinned or
+incomplete there (which also records `stage_record_failed`), fails closed
+without falling back to the live or cached config: it preserves the branch,
+parks the ticket and stops the run with failure kind `verify`, the way a red
+verify at the gate does. Post-open babysitter fix commits pushed in a run whose
+gate already checked the pull request do not rerun these gate checks before
+merging; GitHub's required checks gate those. A retire commit that fails a
+required check, or whose required checks cannot complete because of a read,
+pinning or execution failure (which also records `stage_record_failed`), is
+reverted, like one with red verify (and unmatched `paths` checks likewise do
+not run or record a `skipped` attempt there).
+
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `id` | Default: none (required) | The stage's id: a non-empty string no other check and no standard stage (`critic`, `implement`, `trim`, `verify`, `review`, `merge_gate`, `capture`, `covering_fix`, `check_fix`, `capture_fix`, `waiting`) uses. |
 | `after` | Default: none (required) | `implement` or `trim`: the Build stage the check follows. |
 | `commands` | Default: none (required) | A non-empty list of non-empty shell commands. |
 | `mode` | Default: none (required) | `required` sends failures to the review round for a fix. `advisory` records the result and continues. `off` skips the check with reason `mode off`. |
-| `paths` | Default: `[]` (every change) | Repository-relative globs, matched like `[review] high_paths`; when set, the check runs only if a file changed from the round's review base to the head matches one, and is recorded `skipped` with a reason naming the globs otherwise. |
+| `paths` | Default: `[]` (every change) | Repository-relative globs, matched like `[review] high_paths`; when set, the check runs only if a file changed from the round's review base to the head matches one. Ordinary stage runs record `skipped` with a reason naming the globs otherwise; merge-gate and retire checks do not run and record no `skipped` attempt. |
 
 ```toml
 [[pipeline.check]]

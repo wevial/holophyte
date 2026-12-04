@@ -9,6 +9,14 @@ from pathlib import Path
 from holophyte.review import citations, review_runner
 from holophyte.review.briefs import REFUTED_CLOSE, REFUTED_OPEN, _changed_files
 from holophyte.review.criterion_ids import numbered, parse
+from holophyte.review.js_titles import (
+    _JS_SUFFIXES,
+    _declared_titles,
+    _template_patterns,
+)
+from holophyte.review.js_titles import (
+    _JS_TITLE as _JS_TITLE,
+)
 from store import CRITERIA_PATH
 
 # A CSI opens with ESC-[ or with the single C1 byte \x9b.
@@ -403,7 +411,8 @@ def _scan_witness(file, cls, name):
         text = file.read_text(errors="replace")
         found = (any(spelling in text for spelling in _quoted_spellings(name))
                  or file.suffix != ".go" and any(
-                     form.fullmatch(name) for form in _template_patterns(text)))
+                     form.fullmatch(name)
+                     for form in _template_patterns(text, file.suffix)))
         return None if found else f'no test named "{name}"'
     lines = file.read_text(errors="replace").splitlines()
     if cls is None:
@@ -418,96 +427,6 @@ def _scan_witness(file, cls, name):
 def _quoted_spellings(name):
     doubled = name.replace("\\", "\\\\")
     return [name, *(doubled.replace(quote, "\\" + quote) for quote in "\"'`")]
-
-
-_JS_QUOTED = re.compile(r"""(['"])(?:(?!\1)[^\\\n]|\\.)*\1""")
-
-
-_JS_SKIPPED = re.compile(_JS_QUOTED.pattern + r"|//[^\n]*|/\*.*?\*/", re.S)
-
-
-_JS_REGEX = re.compile(r"/(?![/*])(?:[^/\\\n\[]|\\.|\[(?:[^\]\\\n]|\\.)*\])+/")
-
-
-_REGEX_AFTER = frozenset([*"(,=:[!&|?{};", "return", "typeof", "case", "do", "else",
-                          "in", "of", "new", "delete", "void", "throw",
-                          "instanceof", "yield", "await"])
-
-
-_CONDITIONS = frozenset(["if", "while", "for", "with"])
-
-
-_JS_TITLE = re.compile(r"(?<![.\w$])(?:it|test)\s*\(\s*(?:(['\"])"
-                       r"((?:(?!\1)[^\\\n]|\\.)*)\1|`((?:[^`\\]|\\.)*)`)")
-
-
-def _template_patterns(text):
-    patterns = []
-    _code_end(text, 0, patterns, depth=None)
-    return patterns
-
-
-def _code_end(text, i, patterns, depth=1, titles=None):
-    parens, condition = [], False
-    while i < len(text) and depth != 0:
-        title = titles is not None and _JS_TITLE.match(text, i)
-        skipped = not title and (_JS_SKIPPED.match(text, i) or (
-            text[i] == "/" and _regex_starts(text, i, condition)
-            and _JS_REGEX.match(text, i)))
-        if title:
-            titles.append(title[2] if title[2] is not None else title[3])
-            parens.append(False)
-            i = title.end()
-        elif skipped:
-            i = skipped.end()
-        elif text[i] == "`":
-            literals, i = _template_literals(text, i + 1, patterns, titles)
-            i += 1
-            if len(literals) > 1:
-                patterns.append(re.compile("[^\n]+?".join(map(re.escape, literals))))
-        else:
-            if text[i] == "(":
-                parens.append(_previous_token(text, i) in _CONDITIONS)
-            elif text[i] == ")":
-                condition = parens.pop() if parens else False
-            if depth is not None:
-                depth += {"{": 1, "}": -1}.get(text[i], 0)
-            i += 1
-    return i
-
-
-def _regex_starts(text, i, condition):
-    token = _previous_token(text, i)
-    return token in _REGEX_AFTER or condition and token == ")"
-
-
-def _spec_titles(text):
-    titles = []
-    _code_end(text, 0, [], depth=None, titles=titles)
-    return titles
-
-
-def _previous_token(text, i):
-    stripped = text[max(0, i - 200):i].rstrip()
-    word = re.search(r"\w+$", stripped)
-    return word.group() if word else stripped[-1:] or "("
-
-
-def _template_literals(text, i, patterns, titles=None):
-    literals, piece = [], []
-    while i < len(text) and text[i] != "`":
-        if text[i] == "\\":
-            piece.append(text[i + 1:i + 2])
-            i += 2
-        elif text.startswith("${", i):
-            literals.append("".join(piece))
-            piece = []
-            i = _code_end(text, i + 2, patterns, titles=titles)
-        else:
-            piece.append(text[i])
-            i += 1
-    literals.append("".join(piece))
-    return literals, i
 
 
 _GO_STRING = r'"((?:[^"\\\n]|\\.)*)"'
@@ -555,11 +474,13 @@ def _go_table_titles(text, parent):
             if token.group(1) is not None}
 
 
-def test_names(text, suffix):
+def test_names(text, suffix, *, include_each=False):
     if suffix == ".go":
         return _go_test_names(text)
     if suffix != ".py":
-        return _spec_titles(text)
+        mode = ("active" if include_each and suffix.lower() in _JS_SUFFIXES
+                else "direct")
+        return _declared_titles(text, mode, suffix=suffix)
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):

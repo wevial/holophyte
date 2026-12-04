@@ -215,6 +215,31 @@ class ServeTicketCheckTests(ServeBoardCase):
         self.assertEqual(self.check({"body": body()})[0], 503)
         self.assertFalse(target.exists())
 
+    def test_dependency_matching_active_private_pattern_is_redacted(self):
+        import store
+        import store.stages
+        import store.tickets
+        target = Project.locate(self.paths["native"]).config_path
+        target.write_text(NATIVE + '\n[merge]\nprivate_patterns = ["NAT-99"]\n')
+        with self.store("linear") as (conn, project):
+            ticket = store.tickets.mirror_ticket(
+                conn, project, linear_issue_id="issue-1",
+                linear_identifier="LIN-1", title="linear")
+            run = store.claim(conn, project, ticket)
+            store.stages.open_stage(conn, run, "implement",
+                                    detail={"error": "ordinary NAT-99"})
+        self.start_host()
+        status, answer = self.check({"body": body(depends="NAT-99"),
+                                     "column": "backlog"})
+        self.assertEqual(status, 200)
+        self.assertNotIn("NAT-99", json.dumps(answer))
+        self.assertIn("'Depends on' names no ticket of this project: [redacted]",
+                      answer["problems"])
+        code, stages, _ = self.request(
+            "GET", f"/projects/linear/runs/{run}/stages", revision=None)
+        self.assertEqual(code, 200)
+        self.assertEqual(stages["attempts"][0]["detail"]["error"], "ordinary NAT-99")
+
 
 if __name__ == "__main__":
     unittest.main()

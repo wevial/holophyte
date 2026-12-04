@@ -29,6 +29,8 @@ from fake_agent import (  # noqa: E402 - after the sys.path insert above
     no_agent_processes,
 )
 from loop_fixture import Boom, LoopFixture, StubProvider, a_task  # noqa: E402
+from pause_fixture import PauseEdit  # noqa: E402
+from test_pipeline_checks import check_table  # noqa: E402
 
 import holophyte.host.startup  # noqa: E402 - after the sys.path insert above
 import holophyte.loop.adjudicate  # noqa: E402 - after the sys.path insert above
@@ -36,10 +38,11 @@ import holophyte.loop.gate_build  # noqa: E402 - after the sys.path insert above
 import holophyte.loop.implement  # noqa: E402 - after the sys.path insert above
 import holophyte.loop.pool  # noqa: E402 - after the sys.path insert above
 import holophyte.loop.review_round  # noqa: E402 - after the sys.path insert above
+import holophyte.loop.stop  # noqa: E402 - after the sys.path insert above
 import store  # noqa: E402 - after the sys.path insert above
 import store.pipelines  # noqa: E402 - after the sys.path insert above
 import store.schema  # noqa: E402 - after the sys.path insert above
-from holophyte.stages import standard  # noqa: E402 - after the sys.path insert
+from holophyte.stages import record, standard  # noqa: E402 - after the sys.path insert
 
 CONFIG = """\
 [agents]
@@ -206,8 +209,9 @@ class PinnedPipelineTests(LoopFixture):
                           side_effect=refused):
             self.loop()
 
-        self.assertEqual(self.read("SELECT id, outcome FROM runs ORDER BY id"),
-                         [(1, "abandoned"), (2, "merged")])
+        self.assertEqual(
+            self.read("SELECT id, outcome, failureKind FROM runs ORDER BY id"),
+            [(1, "abandoned", None), (2, "failed", "verify")])
         self.assertEqual(self.pins(), [(1, 1), (2, None)])
         (summary, payload), = self.read(
             "SELECT summary, payload FROM runEvents"
@@ -229,15 +233,18 @@ class PinnedPipelineTests(LoopFixture):
                 patch.object(sys, "stdout", io.StringIO()):
             return holophyte.loop.pool.worker(self.project, self.provider)
 
-    def reexecuted(self):
-        self.configure(UNTRIMMED)
-        self.provider = StubProvider(a_task(1))
-        (self.target / "store").mkdir()
+    def schema_head(self):
+        (self.target / "store").mkdir(exist_ok=True)
         (self.target / "store" / "schema.py").write_text(
             f"SCHEMA_VERSION = {store.schema.SCHEMA_VERSION}\n")
         self.git("add", "store/schema.py")
         self.git("commit", "-q", "-m", "the schema at the checkout's HEAD")
-        head = self.git("rev-parse", "HEAD").strip()
+        return self.git("rev-parse", "HEAD").strip()
+
+    def reexecuted(self, config=UNTRIMMED):
+        self.configure(config)
+        self.provider = StubProvider(a_task(1))
+        head = self.schema_head()
         with patch.object(holophyte.loop.gate_build, "EXEC", lambda *a: None):
             self.worker(Commit("the scripted work"), APPROVE, build=self.base)
         return head
@@ -262,10 +269,144 @@ class PinnedPipelineTests(LoopFixture):
 
         rc = self.worker(build=head, env={"HOLOPHYTE_GATE_RUN": "1"})
 
-        self.assertEqual(rc, holophyte.loop.pool.WORKER_MERGED)
-        self.assertEqual(self.read("SELECT pipelineId, outcome FROM runs"),
-                         [(None, "merged")])
+        self.assertEqual(rc, holophyte.loop.pool.WORKER_FAILED)
+        self.assertEqual(
+            self.read("SELECT pipelineId, outcome, failureKind FROM runs"),
+            [(None, "failed", "verify")])
         self.assertEqual(self.read("SELECT COUNT(*) FROM pipelines"), [(0,)])
+
+    def test_a_gate_reexec_fails_closed_when_check_pin_and_event_write_both_fail(
+            self):
+        real_event = store.record_event
+
+        def refuse_failed_event(conn, run_id, kind, *args, **kwargs):
+            if kind == record.FAILED:
+                raise sqlite3.OperationalError("database is locked")
+            return real_event(conn, run_id, kind, *args, **kwargs)
+
+        with patch.object(record, "pinned_checks",
+                          side_effect=OSError("config read failed")), \
+                patch.object(store, "record_event",
+                             side_effect=refuse_failed_event):
+            head = self.reexecuted(
+                UNTRIMMED + check_table("lint", "implement", ["true"],
+                                        "required"))
+
+        with patch.dict(record.PINNED_CHECKS, clear=True):
+            rc = self.worker(build=head, env={"HOLOPHYTE_GATE_RUN": "1"})
+
+        self.assertEqual(rc, holophyte.loop.pool.WORKER_FAILED)
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertEqual(self.git("rev-parse", "main").strip(), head)
+        self.assertEqual(
+            self.read("SELECT id FROM stageAttempts WHERE stageId = 'lint'"),
+            [])
+
+    def test_a_requeued_run_after_a_failed_check_pin_merges_after_gate_reexec(
+            self):
+        self.configure(UNTRIMMED)
+        self.provider = StubProvider(a_task(1))
+        head = self.schema_head()
+        with patch.object(record, "pinned_checks",
+                          side_effect=OSError("transient config read failure")):
+            self.worker(Boom(), build=self.base)
+        self.assertEqual(
+            self.read("SELECT outcome, resumePhase FROM runs"),
+            [("failed", "working")])
+        with sqlite3.connect(self.db) as conn:
+            store.requeue(conn, 1, "try again")
+        self.provider = StubProvider(a_task(1))
+
+        with patch.object(holophyte.loop.gate_build, "EXEC", lambda *a: None):
+            self.worker(Commit("the scripted work"), APPROVE, build=self.base)
+        with patch.dict(record.PINNED_CHECKS, clear=True):
+            rc = self.worker(build=head, env={"HOLOPHYTE_GATE_RUN": "2"})
+
+        self.assertEqual(rc, holophyte.loop.pool.WORKER_MERGED)
+        self.assertEqual(
+            self.read("SELECT id, outcome, failureKind FROM runs ORDER BY id"),
+            [(1, "failed", "unclassified"), (2, "merged", None)])
+        self.assertEqual(self.pins(), [(1, 1), (2, 2)])
+
+    def test_a_resumed_run_inheriting_a_failed_check_pin_fails_closed_after_reexec(
+            self):
+        self.configure(
+            UNTRIMMED + check_table("lint", "implement", ["true"], "required"))
+        self.provider = StubProvider(a_task(1))
+        head = self.schema_head()
+        with patch.object(record, "pinned_checks",
+                          side_effect=OSError("transient config read failure")):
+            self.worker(PauseEdit(self.db), build=head)
+        holophyte.loop.stop.command(self.project, "KO-131", None, resume=True)
+        self.provider = StubProvider(a_task(1))
+
+        with patch.dict(record.PINNED_CHECKS, clear=True):
+            with patch.object(holophyte.loop.gate_build, "EXEC",
+                              lambda *a: None):
+                self.worker(APPROVE, build=self.base)
+            rc = self.worker(build=head, env={"HOLOPHYTE_GATE_RUN": "2"})
+
+        self.assertEqual(rc, holophyte.loop.pool.WORKER_FAILED)
+        self.assertEqual(
+            self.read("SELECT id, outcome, failureKind FROM runs ORDER BY id"),
+            [(1, "paused", None), (2, "failed", "verify")])
+        self.assertEqual(self.pins(), [(1, 1), (2, 1)])
+        self.assertEqual(self.git("rev-parse", "main").strip(), head)
+
+    def _legacy_pin_failure(self):
+        real_guarded = record.guarded
+        real_pin = store.pipelines.pin_pipeline
+
+        def legacy_guarded(conn, run_id, write, fn, **extra):
+            return real_guarded(conn, run_id, write, fn)
+
+        def legacy_pin(conn, run_id, name, document, now=None):
+            stripped = {k: v for k, v in document.items()
+                        if k != "checks_unpinned"}
+            return real_pin(conn, run_id, name, stripped, now=now)
+
+        return (patch.object(record, "guarded", side_effect=legacy_guarded),
+                patch.object(store.pipelines, "pin_pipeline",
+                             side_effect=legacy_pin),
+                patch.object(record, "pinned_checks",
+                             side_effect=OSError("config unreadable")))
+
+    def test_a_requeued_run_after_a_legacy_failed_check_pin_merges_with_empty_pin(
+            self):
+        self.configure(UNTRIMMED)
+        self.provider = StubProvider(a_task(1))
+        head = self.schema_head()
+        guarded_p, pin_p, checks_p = self._legacy_pin_failure()
+        with guarded_p, pin_p, checks_p:
+            self.worker(Boom(), build=self.base)
+        with sqlite3.connect(self.db) as conn:
+            store.requeue(conn, 1, "try again")
+        self.provider = StubProvider(a_task(1))
+
+        with patch.object(holophyte.loop.gate_build, "EXEC", lambda *a: None):
+            self.worker(Commit("the scripted work"), APPROVE, build=self.base)
+        with patch.dict(record.PINNED_CHECKS, clear=True):
+            rc = self.worker(build=head, env={"HOLOPHYTE_GATE_RUN": "2"})
+
+        self.assertEqual(rc, holophyte.loop.pool.WORKER_MERGED)
+        self.assertEqual(
+            self.read("SELECT id, outcome, failureKind FROM runs ORDER BY id"),
+            [(1, "failed", "unclassified"), (2, "merged", None)])
+        self.assertEqual(self.pins(), [(1, 1), (2, 1)])
+
+    def test_a_legacy_failed_check_pin_fails_closed_on_gate_reexec(self):
+        guarded_p, pin_p, checks_p = self._legacy_pin_failure()
+        with guarded_p, pin_p, checks_p:
+            head = self.reexecuted(UNTRIMMED)
+
+        with patch.dict(record.PINNED_CHECKS, clear=True):
+            rc = self.worker(build=head, env={"HOLOPHYTE_GATE_RUN": "1"})
+
+        self.assertEqual(rc, holophyte.loop.pool.WORKER_FAILED)
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertEqual(self.git("rev-parse", "main").strip(), head)
 
 
 class FailedPinTests(LoopFixture):
@@ -279,11 +420,12 @@ class FailedPinTests(LoopFixture):
                   for kind, text in self.read(
                       "SELECT kind, text FROM ledger ORDER BY id")]
         return (phases, ledger,
-                self.read("SELECT outcome, pipelineId IS NOT NULL FROM runs"),
+                self.read("SELECT outcome, failureKind, pipelineId IS NOT NULL"
+                          " FROM runs"),
                 self.read("SELECT summary, payload FROM runEvents"
                           " WHERE kind = 'stage_record_failed'"))
 
-    def test_a_pin_the_store_refuses_leaves_the_run_unchanged(self):
+    def test_a_pin_the_store_refuses_fails_closed_at_the_merge_gate(self):
         phases, ledger, runs, failures = self.walked()
         self.doCleanups()
         self.setUp()
@@ -292,10 +434,12 @@ class FailedPinTests(LoopFixture):
                           side_effect=refused):
             broken = self.walked()
 
-        self.assertEqual((runs, failures), ([("merged", 1)], []))
+        self.assertEqual((runs, failures), ([("merged", None, 1)], []))
         self.assertTrue(any(kind == "merge" for kind, _ in ledger), ledger)
-        self.assertEqual(broken[:2], (phases, ledger))
-        self.assertEqual(broken[2], [("merged", 0)])
+        gate_at = next(i for i, (summary,) in enumerate(phases)
+                       if "-> merge_gate:" in summary)
+        self.assertEqual(broken[0][:gate_at + 1], phases[:gate_at + 1])
+        self.assertEqual(broken[2], [("failed", "verify", 0)])
         (summary, payload), = broken[3]
         self.assertIn("pin_pipeline", summary)
         self.assertEqual(json.loads(payload)["write"], "pin_pipeline")

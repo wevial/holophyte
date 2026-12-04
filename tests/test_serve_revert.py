@@ -23,6 +23,7 @@ from phase_fixture import finish_run  # noqa: E402 - after the sys.path insert
 
 import holophyte.cli.entry  # noqa: E402
 import holophyte.config.project  # noqa: E402
+import holophyte.revert.checks  # noqa: E402
 import holophyte.revert.command  # noqa: E402
 import holophyte.serve.server  # noqa: E402
 import store  # noqa: E402
@@ -68,8 +69,9 @@ class RevertActionTests(ConfigTestCase):
                           "[revert]\nenabled = true\n"
                           f'[serve]\ntoken_file = "{token}"\nactions = true\n')
         self.git("init", "-q", "-b", "main")
-        self.commit({"tests/test_thing.py": "", "src/header.py": "header\n",
-                     "README.md": "readme\n"}, "base")
+        self.base_sha = self.commit(
+            {"tests/test_thing.py": "", "src/header.py": "header\n",
+             "README.md": "readme\n"}, "base")
         for title in ("Header", "Footer"):
             path = self.root / f"{title}.md"
             path.write_text(body(title))
@@ -272,3 +274,43 @@ class RevertActionTests(ConfigTestCase):
                 self.assertEqual((code, reply), (401, {}))
         self.assertEqual(self.tickets(), [("NAT-1",), ("NAT-2",)])
         self.assertEqual(self.reverts(), [])
+
+    def test_a_stalled_origin_fetch_ends_at_the_bound_and_answers_preview(self):
+        self.serve({"src/header.py": "broken\n"},
+                   {"src/header.py": "fixed\n", "README.md": "later\n"})
+        self.git("reset", "-q", "--hard", self.base_sha)
+        self.git("config", "remote.origin.uploadpack",
+                 "sleep 120; git-upload-pack")
+
+        started = time.monotonic()
+        with patch.object(holophyte.revert.checks, "FETCH_TIMEOUT_S", 1):
+            code, reply = self.post({"key": "NAT-1", "reason": REASON,
+                                     "dry_run": True})
+        elapsed = time.monotonic() - started
+
+        self.assertEqual(code, 200, reply)
+        self.assertLess(elapsed, 10)
+        self.assertGreaterEqual(elapsed, 0.8)
+        self.assertIs(reply["enabled"], True)
+        self.assertIsNone(reply["refused"])
+        self.assertEqual(reply["dependents"], [
+            {"key": "NAT-2", "sha": self.later_sha, "paths": ["src/header.py"]}])
+        self.assertEqual(self.tickets(), [("NAT-1",), ("NAT-2",)])
+        self.assertEqual(self.reverts(), [])
+
+    def test_fetch_origin_names_the_bound_when_a_stalled_fetch_times_out(self):
+        self.locate()
+        self.git("init", "-q", "-b", "main")
+        self.commit({"README.md": "readme\n"}, "base")
+        self.git("init", "-q", "--bare", str(self.root / "origin.git"))
+        self.git("remote", "add", "origin", str(self.root / "origin.git"))
+        self.git("push", "-q", "origin", "main")
+        self.git("config", "remote.origin.uploadpack",
+                 "sleep 120; git-upload-pack")
+
+        with patch.object(holophyte.revert.checks, "FETCH_TIMEOUT_S", 1):
+            reason = holophyte.revert.checks.fetch_origin(self.target)
+
+        self.assertIsNotNone(reason)
+        self.assertIn("1s", reason)
+        self.assertIn("git fetch origin", reason)

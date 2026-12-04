@@ -47,10 +47,11 @@ class CheckFix:
                     check.name for check in state.optional_failures))
 
 
-def rerun_failed_jobs(target, pull, workflow_run_id):
+def rerun_failed_jobs(target, pull, workflow_run_id, *, timeout=None):
     return github.rest(target, pull, "POST",
-                   f"repos/{pull.owner}/{pull.name}/actions/runs"
-                   f"/{workflow_run_id}/rerun-failed-jobs")
+                       f"repos/{pull.owner}/{pull.name}/actions/runs"
+                       f"/{workflow_run_id}/rerun-failed-jobs",
+                       timeout=timeout)
 
 
 def log_tail(log):

@@ -37,6 +37,7 @@ from holophyte.review.reply_parsing import (
     _JS_TITLE,
     test_references,
 )
+from holophyte.stages import checks, record
 
 SUBJECT = "retire: run-added tests"
 NO_CANDIDATE = "no run-added test outside the protected set"
@@ -104,24 +105,27 @@ def retire(project, conn, run_id, beat_s, wt, base_sha, sha, ticket,
         record("skipped", reason)
         return sha
     untracked = _untracked(wt)
+    ref = _symbolic_head(wt)
     goal = RETIRE_BRIEF.format(
         candidates="\n".join(f"- `{test}`" for test in candidates),
         gate=TEST_VALUE_GATE, subject=SUBJECT,
         commands=_commands_brief(project, verify_cmd).strip())
     out, reason = _turn(project, conn, run_id, beat_s, wt, config.budget_min,
                         goal)
-    _land(wt, _below_swept_wip(wt, sha), untracked)
-    if not reason and not _commits(wt, sha) and _head(wt) == sha:
-        record("nothing", None, out=out)
-        return sha
-    green = partial(_green, project, conn, run_id, beat_s, wt, verify_cmd,
-                    contracts)
-    reason = reason or _unsound(wt, base, sha, ticket, candidates, green)
+    reason = reason or _branch_drift(wt, ref)
+    if not reason:
+        _land(wt, _below_swept_wip(wt, sha), untracked)
+        head = _head(wt)
+        if not _commits(wt, sha) and head == sha:
+            record("nothing", None, out=out)
+            return sha
+        green = partial(_retire_green, project, conn, run_id, beat_s, wt,
+                        base_sha, head, verify_cmd, contracts)
+        reason = _unsound(wt, base, sha, head, ticket, candidates, green)
     if reason:
-        _land(wt, sha, untracked)
+        _restore_branch(wt, ref, sha, untracked)
         record("reverted", reason, out=out)
         return sha
-    head = _head(wt)
     record("kept", None, retired=_retired(wt, sha, head), final=head, out=out)
     return head
 
@@ -208,11 +212,10 @@ def _reproduced_sha(conn, run_id):
     return json.loads(row[0]).get("sha") if row else None
 
 
-def _unsound(wt, base, sha, ticket, candidates, green):
-    shape = _shape(wt, sha)
+def _unsound(wt, base, sha, head, ticket, candidates, green):
+    shape = _shape(wt, sha, head)
     if shape:
         return shape
-    head = _head(wt)
     changed = _changed(wt, sha, head)
     removed = _removed(wt, sha, head, changed)
     reasons = [f"the commit changed {path}, not a test file"
@@ -241,17 +244,77 @@ def _unsound(wt, base, sha, ticket, candidates, green):
         reasons.append("the commit body has no RETIRED line for: "
                        + ", ".join(unexplained))
     reasons += removed_outside_scope(wt, base, head, ticket)
-    if not reasons and not green():
-        reasons.append("verify was red at the retire commit")
+    if not reasons and (failed := green()):
+        reasons.append(failed)
     return "; ".join(reasons) or None
 
 
-def _shape(wt, sha):
-    if subprocess.run(["git", "merge-base", "--is-ancestor", sha, "HEAD"],
+def _symbolic_head(wt):
+    return subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=wt,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def _branch_drift(wt, ref):
+    current = _symbolic_head(wt)
+    if not ref:
+        return None if not current else f"the turn switched HEAD to {current}"
+    if current == ref:
+        return None
+    if not current:
+        return f"the turn detached HEAD from {ref}"
+    return f"the turn switched HEAD from {ref} to {current}"
+
+
+def _restore_branch(wt, ref, sha, untracked):
+    if ref and _symbolic_head(wt) != ref:
+        sh(["git", "symbolic-ref", "HEAD", ref], cwd=wt)
+    _land(wt, sha, untracked)
+
+
+def _ref_state(wt):
+    ref = _symbolic_head(wt)
+    return _head(wt), ref, (sh(["git", "rev-parse", ref], cwd=wt) if ref else "")
+
+
+def _ref_drift(before, after, head, label):
+    if after == before and after[0] == head:
+        return None
+    if after[1] != before[1]:
+        return f"{label} changed HEAD ref at the retire commit"
+    return (f"{label} moved HEAD from {head[:12]} to {after[0][:12]}"
+            " at the retire commit")
+
+
+def _retire_green(project, conn, run_id, beat_s, wt, base_sha, head,
+                  verify_cmd, contracts):
+    before = _ref_state(wt)
+    if not _green(project, conn, run_id, beat_s, wt, verify_cmd, contracts):
+        return "verify was red at the retire commit"
+    if drift := _ref_drift(before, _ref_state(wt), head, "verify"):
+        return drift
+    findings, incomplete = [], []
+    done = record.checks_guarded(conn, run_id, lambda: findings.extend(
+        checks.run_required(project, conn, run_id, beat_s, wt, base_sha,
+                            head, incomplete=incomplete, retire=True)))
+    reasons = []
+    if findings:
+        names = ", ".join(finding["path"] for finding in findings)
+        reasons.append(f"required check {names} failed at the retire commit")
+    if done is record.REFUSED or incomplete:
+        missing = f" ({', '.join(incomplete)})" if incomplete else ""
+        reasons.append(
+            f"required checks did not complete{missing} at the retire commit")
+    if drift := _ref_drift(before, _ref_state(wt), head, "required checks"):
+        reasons.append(drift)
+    return "; ".join(reasons) or None
+
+
+def _shape(wt, sha, head):
+    if subprocess.run(["git", "merge-base", "--is-ancestor", sha, head],
                       cwd=wt, capture_output=True).returncode:
         return f"the turn rewrote history below {sha[:12]}"
-    head, *parents = sh(["git", "rev-list", "--parents", "-n", "1", "HEAD"],
-                        cwd=wt).split()
+    _, *parents = sh(["git", "rev-list", "--parents", "-n", "1", head],
+                     cwd=wt).split()
     if parents != [sha]:
         return f"the turn made more than one commit on {sha[:12]}"
     subject = sh(["git", "log", "-1", "--format=%s", head], cwd=wt)

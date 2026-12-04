@@ -149,6 +149,9 @@ class CommitHygieneTests(unittest.TestCase):
         self.assertEqual(self.git('ls-remote', 'origin', 'refs/heads/task'), '')
 
     def test_local_merge_cleans_attribution_without_a_remote(self):
+        import store
+        import store.pipelines
+        import store.tickets
         from holophyte.loop.merge_gate import _merge
         self.git('remote', 'remove', 'origin')
         original = self.commit('Local change\n\n🤖 Generated with Claude Code\n\n'
@@ -157,10 +160,20 @@ class CommitHygieneTests(unittest.TestCase):
         self.git('checkout', 'main')
         wt = self.root / 'task-worktree'
         self.git('worktree', 'add', str(wt), 'task')
-        with patch('holophyte.loop.merge_gate.commit_findings'), \
-                patch('holophyte.loop.merge_gate.set_phase'):
-            _merge(self.target, None, None, None, 'KO-560', 'Local task',
-                   'task', wt, original)
+        with store.open(str(self.root / 'store.db')) as conn:
+            project_id = store.tickets.ensure_project(conn, 'team', self.repo)
+            ticket_id = store.tickets.mirror_ticket(
+                conn, project_id, linear_issue_id='KO-560',
+                linear_identifier='KO-560', title='Local task',
+                acceptance_criteria=[], verification_commands=[],
+                time_box_ms=60_000)
+            run_id = store.claim(conn, project_id, ticket_id)
+            store.pipelines.pin_pipeline(
+                conn, run_id, 'Holophyte standard', {'format': 1, 'stages': []})
+            with patch('holophyte.loop.merge_gate.commit_findings'), \
+                    patch('holophyte.loop.merge_gate.set_phase'):
+                _merge(self.target, conn, run_id, None, 'KO-560', 'Local task',
+                       'task', wt, original)
         self.assertEqual(self.git('show', '-s', '--format=%B', 'main^2'),
                          'Local change')
         self.assertEqual(self.git('rev-parse', 'main^{tree}'), tree)

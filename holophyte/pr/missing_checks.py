@@ -6,7 +6,7 @@ from holophyte.environment_git import factory_identity
 from holophyte.loop.gates import sh
 from holophyte.loop.stop import stop_if_requested
 from holophyte.note_privacy import private_texts
-from holophyte.pr import github
+from holophyte.pr import github, pr_activity
 from holophyte.pr.pr_head import _just_pushed_state
 from holophyte.redact import safe_print as print
 
@@ -32,6 +32,7 @@ class Retrigger:
         github.push_branch(run.project, run.branch, notes=private_texts(
             run.conn, run.run_id))
         sha = sh(["git", "rev-parse", run.branch], run.wt)
+        pr_activity.mark_checks_pending(run.conn, run.run_id, self.sha, sha)
         if run.conn is not None and run.run_id is not None:
             store.record_event(run.conn, run.run_id, "pull_request",
                                f"required checks never reported on {self.sha}:"

@@ -35,6 +35,7 @@ export function patchLines(values: ConfigValues | null, edits: Record<string, Se
 export const SETTINGS_TABS = [
   { id: "appearance", label: "Appearance", group: "You" },
   { id: "log", label: "Today's log", group: "You" },
+  { id: "overview", label: "Overview", group: "You" },
   { id: "hosts", label: "Hosts", group: "Factory" },
   { id: "general", label: "General", group: "Project" },
   { id: "review", label: "Review", group: "Project" },

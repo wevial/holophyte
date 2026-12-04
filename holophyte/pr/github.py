@@ -1,8 +1,14 @@
+import contextlib
+import http.client
+import io
 import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -306,19 +312,11 @@ def edit_pr_body(target, pull, body):
         raise InfraFailure(f"{GH} pr edit failed: {detail}")
 
 
-def push_branch(target, branch, notes=()):
-    from holophyte.commit_hygiene import strip_attribution
-    from holophyte.environment_git import refuse_environment_history
-    from holophyte.leak_guard import refuse_private_history
-    from holophyte.note_privacy import withhold_history
-    from holophyte.pr.capture_files import untrack_capture_files
+def push_branch(target, branch, notes=(), sha=None):
+    from holophyte.pr.pullrequest import _prepare_push
 
-    strip_attribution(target, target.path, branch)
-    untrack_capture_files(target, branch)
-    withhold_history(target.path, branch, notes)
-    checked = refuse_environment_history(target, branch, action="push")
-    refuse_private_history(target, branch)
-    refspec = f"{checked}:refs/heads/{branch}" if checked != branch else branch
+    ref = _prepare_push(target, branch, notes, sha)
+    refspec = f"{ref}:refs/heads/{branch}" if ref != branch else branch
     try:
         r = subprocess.run(["git", "push", REMOTE, refspec], cwd=target.path,
                            capture_output=True, text=True, timeout=PR_TIMEOUT)
@@ -548,8 +546,10 @@ def graphql(target, pull, query, variables):
     return answer.get("data") or {}
 
 
-def rest(target, pull, method, path, payload=None):
-    return _call(target, pull.host, method, path, payload)
+def rest(target, pull, method, path, payload=None, *, timeout=None):
+    if timeout is None:
+        return _call(target, pull.host, method, path, payload)
+    return _call(target, pull.host, method, path, payload, timeout=timeout)
 
 
 def pull_body_html(target, pull):
@@ -590,10 +590,11 @@ def artifact_zip(target, pull, artifact_id):
     return r.stdout
 
 
-def _call(target, host, method, path, payload, accept=JSON):
+def _call(target, host, method, path, payload, accept=JSON, timeout=None):
     if shutil.which(GH) is not None:
-        return _call_with_gh(target, host, method, path, payload, accept)
-    return _call_with_api(host, method, path, payload, _route_token(), accept)
+        return _call_with_gh(target, host, method, path, payload, accept, timeout)
+    return _call_with_api(host, method, path, payload, _route_token(), accept,
+                          timeout)
 
 
 def _route_token():
@@ -604,8 +605,8 @@ def _route_token():
     return token
 
 
-def _call_with_gh(target, host, method, path, payload, accept):
-    stdout = _gh_output(target, host, method, path, payload, accept)
+def _call_with_gh(target, host, method, path, payload, accept, timeout=None):
+    stdout = _gh_output(target, host, method, path, payload, accept, timeout=timeout)
     try:
         return json.loads(stdout) if stdout.strip() else {}
     except ValueError:
@@ -613,7 +614,8 @@ def _call_with_gh(target, host, method, path, payload, accept):
                            f" JSON: {_short(stdout)}") from None
 
 
-def _gh_output(target, host, method, path, payload, accept=JSON, flags=()):
+def _gh_output(target, host, method, path, payload, accept=JSON, flags=(),
+               timeout=None):
     deadline.admit(f"GitHub's {method} {path} request")
     argv = [GH, "api", *flags, "--hostname", host, "--method", method, path]
     if accept != JSON:
@@ -622,11 +624,16 @@ def _gh_output(target, host, method, path, payload, accept=JSON, flags=()):
     if payload is not None:
         argv += ["--input", "-"]
         body = json.dumps(payload)
+    end = None if timeout is None else time.monotonic() + timeout
     for wait in (*GH_RETRY_S, None):
-        r = _gh_run(target, argv, body, path)
+        r = (_gh_run(target, argv, body, path) if end is None else
+             _gh_run(target, argv, body, path,
+                     timeout=end - time.monotonic(), bound=timeout))
         if not r.returncode:
             return r.stdout
         if wait is None or not _never_connected(r.stderr):
+            break
+        if end is not None and end - time.monotonic() <= wait:
             break
         SLEEP(wait)
         deadline.admit(f"GitHub's {method} {path} request")
@@ -644,14 +651,18 @@ def _graphql_errors(stdout):
     return isinstance(answer, dict) and bool(answer.get("errors"))
 
 
-def _gh_run(target, argv, body, path):
+def _gh_run(target, argv, body, path, timeout=None, bound=None):
+    limit = PR_TIMEOUT if timeout is None else timeout
+    shown = limit if bound is None else bound
+    message = f"{GH} api {path} did not answer in {shown:g}s"
+    if limit <= 0:
+        raise InfraFailure(message)
     try:
         return subprocess.run(argv, cwd=target.path, input=body or "",
                               capture_output=True, text=True,
-                              timeout=PR_TIMEOUT)
+                              timeout=limit)
     except subprocess.TimeoutExpired:
-        raise InfraFailure(f"{GH} api {path} did not answer in"
-                           f" {PR_TIMEOUT}s") from None
+        raise InfraFailure(message) from None
 
 
 def _never_connected(stderr):
@@ -661,8 +672,8 @@ def _never_connected(stderr):
     return any(pattern in text for pattern in GH_NEVER_CONNECTED)
 
 
-def _call_with_api(host, method, path, payload, token, accept):
-    text = _api_output(host, method, path, payload, token, accept)
+def _call_with_api(host, method, path, payload, token, accept, timeout=None):
+    text = _api_output(host, method, path, payload, token, accept, timeout)
     try:
         return json.loads(text) if text.strip() else {}
     except ValueError:
@@ -684,12 +695,278 @@ class _TokenStaysHome(urllib.request.HTTPRedirectHandler):
         return new
 
 
-def _api_output(host, method, path, payload, token, accept=JSON):
-    return _api_bytes(host, method, path, payload, token,
-                      accept).decode("utf-8", "replace")
+class _BoundedRedirectHandler(_TokenStaysHome):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme.lower() not in ("http", "https"):
+            raise urllib.error.HTTPError(
+                newurl, code,
+                f"{msg} - Redirection to url '{newurl}' is not allowed",
+                headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _api_bytes(host, method, path, payload, token, accept):
+def _remaining(end):
+    left = end - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("timed out")
+    return left
+
+
+class _DeadlineStream(io.RawIOBase):
+    def __init__(self, sock, raw, end):
+        self._sock, self._raw, self._end = sock, raw, end
+
+    def readable(self):
+        return True
+
+    def readinto(self, b):
+        self._sock.settimeout(_remaining(self._end))
+        return self._raw.readinto(b)
+
+    def fileno(self):
+        return self._raw.fileno()
+
+    def close(self):
+        if not self.closed:
+            try:
+                self._raw.close()
+            finally:
+                super().close()
+
+
+class _DeadlineSocket:
+    def __init__(self, sock, end):
+        self._sock, self._end = sock, end
+
+    def sendall(self, data):
+        with memoryview(data) as view, view.cast("B") as raw:
+            pos = 0
+            while pos < len(raw):
+                self._sock.settimeout(_remaining(self._end))
+                sent = self._sock.send(raw[pos:])
+                if not sent:
+                    raise ConnectionResetError("socket connection broken")
+                pos += sent
+
+    def makefile(self, mode="r", buffering=None, *args, **kwargs):
+        if mode != "rb" or args or kwargs:
+            return self._sock.makefile(mode, buffering, *args, **kwargs)
+        raw = self._sock.makefile("rb", buffering=0)
+        stream = _DeadlineStream(self._sock, raw, self._end)
+        if buffering == 0:
+            return stream
+        size = io.DEFAULT_BUFFER_SIZE if buffering in (None, -1) else buffering
+        return io.BufferedReader(stream, size)
+
+    def close(self):
+        self._sock.close()
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+def _quiet(fn, *args):
+    with contextlib.suppress(OSError):
+        fn(*args)
+
+
+def _call_deadline(fn, end, *, on_timeout=lambda: None,
+                   on_discard=lambda: None):
+    lock = threading.Lock()
+    done = timed_out = False
+    result, error = [], []
+
+    def run():
+        nonlocal done
+        try:
+            value = fn()
+        except BaseException as exc:
+            with lock:
+                on_discard()
+                error.append(exc)
+                done = True
+        else:
+            with lock:
+                if timed_out:
+                    on_discard()
+                else:
+                    result.append(value)
+                done = True
+
+    try:
+        wait = _remaining(end)
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+    except BaseException:
+        on_discard()
+        raise
+    try:
+        thread.join(wait)
+    finally:
+        with lock:
+            if not done:
+                timed_out = True
+                on_timeout()
+    if timed_out:
+        raise TimeoutError("timed out")
+    if error:
+        raise error[0]
+    return result[0]
+
+
+def _https_context(end):
+    return _call_deadline(
+        lambda: urllib.request.HTTPSHandler()._context
+        or ssl._create_default_https_context(), end)
+
+
+def _connect_deadline(address, _timeout=None, source_address=None, *, end):
+    host, port = address
+    infos = _call_deadline(
+        lambda: socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM), end)
+    if not infos:
+        raise OSError("getaddrinfo returns an empty list")
+    last_err = None
+    for af, socktype, proto, _canon, sa in infos:
+        left = _remaining(end)
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            sock.settimeout(left)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sa)
+            return _DeadlineSocket(sock, end)
+        except BaseException as exc:
+            if sock is not None:
+                sock.close()
+            if not isinstance(exc, OSError):
+                raise
+            last_err = exc
+    raise last_err
+
+
+class _DeadlineHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args, end, **kwargs):
+        self._end = end
+        super().__init__(*args, **kwargs)
+        self._create_connection = (
+            lambda *a, **kw: _connect_deadline(*a, end=end, **kw))
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, end, context=None, **kwargs):
+        self._end = end
+        super().__init__(*args, context=context or _https_context(end),
+                         **kwargs)
+        self._create_connection = (
+            lambda *a, **kw: _connect_deadline(*a, end=end, **kw))
+
+    def connect(self):
+        http.client.HTTPConnection.connect(self)
+        raw = self.sock._sock
+        raw.settimeout(_remaining(self._end))
+        wrapped = self._context.wrap_socket(
+            raw, server_hostname=self._tunnel_host or self.host,
+            do_handshake_on_connect=False)
+        self.sock = None
+        _call_deadline(
+            wrapped.do_handshake, self._end,
+            on_timeout=lambda: _quiet(socket.socket.shutdown, wrapped,
+                                      socket.SHUT_RDWR),
+            on_discard=lambda: _quiet(wrapped.close))
+        self.sock = _DeadlineSocket(wrapped, self._end)
+
+
+class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, end):
+        super().__init__()
+        self._end = end
+
+    def http_open(self, req):
+        return self.do_open(_DeadlineHTTPConnection, req, end=self._end)
+
+
+class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, end):
+        urllib.request.AbstractHTTPHandler.__init__(
+            self, http.client.HTTPSConnection.debuglevel)
+        self._end, self._context = end, None
+
+    def https_open(self, req):
+        self._context = self._context or _https_context(self._end)
+        return self.do_open(_DeadlineHTTPSConnection, req, end=self._end,
+                            context=self._context)
+
+
+def _bounded_opener(end):
+    proxies = {k: v for k, v in urllib.request.getproxies().items()
+               if k.lower() in ("http", "https")}
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+            urllib.request.ProxyHandler(proxies),
+            urllib.request.UnknownHandler(),
+            _DeadlineHTTPHandler(end), _DeadlineHTTPSHandler(end),
+            urllib.request.HTTPDefaultErrorHandler(),
+            _BoundedRedirectHandler(), urllib.request.HTTPErrorProcessor()):
+        opener.add_handler(handler)
+    return opener
+
+
+def _timeout_detail(err, limit):
+    reason = err.reason if isinstance(err, urllib.error.URLError) else err
+    if isinstance(reason, TimeoutError):
+        return f"timed out in {limit:g}s"
+    return str(err)
+
+
+def _api_output(host, method, path, payload, token, accept=JSON, timeout=None):
+    return _api_bytes(host, method, path, payload, token, accept,
+                      timeout=timeout).decode("utf-8", "replace")
+
+
+def _api_read_default(request, method, path):
+    try:
+        opener = urllib.request.build_opener(_TokenStaysHome)
+        with opener.open(request, timeout=PR_TIMEOUT) as response:
+            return response.read()
+    except urllib.error.HTTPError as e:
+        try:
+            detail = " ".join(
+                e.read().decode("utf-8", "replace").split())[-500:]
+        finally:
+            e.close()
+        raise InfraFailure(f"GitHub refused {method} {path} ({e.code}):"
+                           f" {detail}") from None
+    except (urllib.error.URLError, OSError) as e:
+        raise InfraFailure(f"GitHub did not answer {method} {path}:"
+                           f" {e}") from None
+
+
+def _api_read_bounded(request, method, path, timeout):
+    try:
+        if timeout <= 0:
+            raise TimeoutError("timed out")
+        with _bounded_opener(time.monotonic() + timeout).open(
+                request, timeout=timeout) as response:
+            return response.read()
+    except urllib.error.HTTPError as e:
+        try:
+            detail = (" ".join(
+                e.read().decode("utf-8", "replace").split())[-500:]
+                      or e.reason)
+        except (OSError, http.client.HTTPException) as err:
+            detail = _timeout_detail(err, timeout)
+        finally:
+            e.close()
+        raise InfraFailure(f"GitHub refused {method} {path} ({e.code}):"
+                           f" {detail}") from None
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        raise InfraFailure(f"GitHub did not answer {method} {path}:"
+                           f" {_timeout_detail(e, timeout)}") from None
+
+
+def _api_bytes(host, method, path, payload, token, accept, timeout=None):
     deadline.admit(f"GitHub's {method} {path} request")
     base = API if host == "github.com" else f"https://{host}/api/v3"
     if path == "graphql":
@@ -704,17 +981,9 @@ def _api_bytes(host, method, path, payload, token, accept):
                  "Accept": accept,
                  "Content-Type": "application/json",
                  "User-Agent": "holophyte"})
-    try:
-        opener = urllib.request.build_opener(_TokenStaysHome)
-        with opener.open(request, timeout=PR_TIMEOUT) as response:
-            return response.read()
-    except urllib.error.HTTPError as e:
-        detail = " ".join(e.read().decode("utf-8", "replace").split())[-500:]
-        raise InfraFailure(f"GitHub refused {method} {path} ({e.code}):"
-                           f" {detail}") from None
-    except (urllib.error.URLError, OSError) as e:
-        raise InfraFailure(f"GitHub did not answer {method} {path}:"
-                           f" {e}") from None
+    if timeout is None:
+        return _api_read_default(request, method, path)
+    return _api_read_bounded(request, method, path, timeout)
 
 
 def _short(value):

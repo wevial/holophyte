@@ -188,7 +188,7 @@ def _protected(conn, run_id, wt, base_sha, sha, criteria):
                 or PurePosixPath(path).suffix in SOURCE_SUFFIXES}
     return sorted(path for path in criterion_files(conn, run_id, wt, sha,
                                                    criteria) | runnable
-                  if _test_ids(wt, sha, path))
+                  if _test_ids(wt, sha, path, include_each=True))
 
 
 def criterion_files(conn, run_id, wt, sha, criteria):
@@ -210,8 +210,8 @@ def _witnessed(wt, sha, commits, protected):
     parent = sha
     for n, (commit, subject) in enumerate(commits):
         removed = [f"{path}::{name}" for path in protected
-                   for name in (_test_ids(wt, parent, path)
-                                - _test_ids(wt, commit, path))]
+                   for name in (_test_ids(wt, parent, path, include_each=True)
+                                - _test_ids(wt, commit, path, include_each=True))]
         if removed:
             return commits[:n], (f"criterion witness: {subject} removed "
                                  + ", ".join(removed))
@@ -219,14 +219,15 @@ def _witnessed(wt, sha, commits, protected):
     return commits, None
 
 
-def _test_ids(wt, commit, path):
+def _test_ids(wt, commit, path, *, include_each=False):
     shown = subprocess.run(["git", "show", f"{commit}:{path}"], cwd=wt,
                            capture_output=True)
     if shown.returncode or b"\0" in shown.stdout:
         return Counter()
     try:
         return Counter(test_names(shown.stdout.decode(errors="replace"),
-                                  PurePosixPath(path).suffix))
+                                  PurePosixPath(path).suffix,
+                                  include_each=include_each))
     except (RecursionError, MemoryError):
         return Counter()
 

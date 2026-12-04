@@ -1,6 +1,6 @@
-import { useContext } from "react";
+import { useContext, useLayoutEffect, useRef } from "react";
 import { fetchConfig, pathMatchesPath, TRACKED_TREE_PATH } from "../lib/config";
-import { keepPreviousData, useQueries, useQuery } from "@tanstack/react-query";
+import { keepPreviousData, type QueryClient, useQueries, useQuery } from "@tanstack/react-query";
 import type { z } from "zod";
 import type { ReadinessMap } from "../lib/attention";
 import { SHIPPED_PAGE } from "../hooks/useShipped";
@@ -460,21 +460,61 @@ export function usePeerList(origin: string, enabled: boolean, deps: { fetch: Fet
   return data ?? null;
 }
 
+function mergeShippedPages(fresh: readonly ShippedWireRow[], cached: readonly ShippedWireRow[]): ShippedWireRow[] {
+  const oldest = fresh.at(-1);
+  if (oldest == null || cached.length === 0) return [...fresh];
+  const seen = new Set(fresh.map((row) => row.id));
+  const tail = cached.filter(
+    (row) => !seen.has(row.id) && (row.ended_ms < oldest.ended_ms || (row.ended_ms === oldest.ended_ms && row.id < oldest.id)),
+  );
+  return [...fresh, ...tail];
+}
+
+async function shippedToday(
+  fetch: Fetch,
+  base: string,
+  midnight: number,
+  cached: readonly ShippedWireRow[],
+  publish: (rows: ShippedWireRow[]) => void,
+  signal: AbortSignal,
+): Promise<ShippedWireRow[]> {
+  const rows: ShippedWireRow[] = [];
+  let before: number | undefined;
+  for (;;) {
+    const page = await fetchRoute(fetch, shippedUrl(base, SHIPPED_PAGE, before, "merged"), shippedSchema);
+    rows.push(...page.rows);
+    const oldest = page.rows.at(-1);
+    if (page.next_before == null || page.next_before === before || oldest == null || oldest.ended_ms < midnight) return rows;
+    if (signal.aborted) return rows;
+    publish(mergeShippedPages(rows, cached));
+    before = page.next_before;
+  }
+}
+
 /** Every host's merges since local midnight before `now`, newest first:
  *  one `/shipped` query per host, shared by every page that reads it. */
 export function useMergedToday(hosts: HostRecord<PollBodies>[], now: number, fetch: Fetch): ShippedRow[] {
   const path = shippedUrl("", SHIPPED_PAGE, undefined, "merged");
+  const midnight = localMidnight(now);
   const results = useQueries({
     queries: hosts.map((host) => ({
-      queryKey: routeKey(host.base, path),
-      queryFn: () => fetchRoute(fetch, `${host.base}${path}`, shippedSchema),
+      queryKey: [...routeKey(host.base, path), midnight] as const,
+      queryFn: ({ client, queryKey, signal }) =>
+        shippedToday(
+          fetch,
+          host.base,
+          midnight,
+          client.getQueryData<ShippedWireRow[]>(queryKey) ?? [],
+          (rows) => client.setQueryData(queryKey, rows),
+          signal,
+        ),
       refetchInterval: POLL_INTERVAL_MS,
       staleTime: POLL_INTERVAL_MS,
     })),
   });
   const rows = hosts.flatMap((host, index) => {
-    const result = results[index];
-    return result?.status === "success" ? tagRows(host, result.data.rows) : [];
+    const data = results[index]?.data;
+    return data ? tagRows(host, data) : [];
   });
   return todayMerges(rows, now);
 }
@@ -496,6 +536,27 @@ async function shippedSince(fetch: Fetch, base: string, since: number): Promise<
   }
 }
 
+function mergedSinceQuery(base: string, since: number, fetch: Fetch) {
+  return {
+    queryKey: [...routeKey(base, shippedUrl("", WEEK_PAGE)), since] as const,
+    queryFn: () => shippedSince(fetch, base, since),
+    staleTime: POLL_INTERVAL_MS,
+  };
+}
+
+/** Warm `useMergedSince`'s queries for `since` on each status-answering host. */
+export function prefetchMergedSince(
+  client: QueryClient,
+  hosts: HostRecord<PollBodies>[],
+  since: number | null,
+  fetch: Fetch,
+): void {
+  if (since == null) return;
+  for (const host of hosts) {
+    if (host.status != null) void client.prefetchQuery(mergedSinceQuery(host.base, since, fetch));
+  }
+}
+
 /** Every status-answering host's merges at or after `since`, newest first;
  *  a host without `/shipped`, or whose read failed, adds none. Idle when
  *  `since` is null. */
@@ -505,14 +566,23 @@ export function useMergedSince(
   fetch: Fetch,
 ): { rows: ShippedRow[]; settled: boolean } {
   const asked = since == null ? [] : hosts.filter((host) => host.status != null);
-  const path = shippedUrl("", WEEK_PAGE);
   const results = useQueries({
     queries: asked.map((host) => ({
-      queryKey: [...routeKey(host.base, path), since],
-      queryFn: () => shippedSince(fetch, host.base, since!),
+      ...mergedSinceQuery(host.base, since!, fetch),
       refetchInterval: POLL_INTERVAL_MS,
-      staleTime: POLL_INTERVAL_MS,
     })),
+  });
+  const settledKeys = useRef(new Set<string>());
+  const keys = since == null ? [] : asked.map((host) => `${host.base}\0${since}`);
+  const nextSettled = new Set<string>();
+  keys.forEach((key, index) => {
+    const result = results[index];
+    if (settledKeys.current.has(key) || (result != null && result.status !== "pending" && result.fetchStatus === "idle")) {
+      nextSettled.add(key);
+    }
+  });
+  useLayoutEffect(() => {
+    settledKeys.current = nextSettled;
   });
   if (since == null) return { rows: [], settled: false };
   const rows = asked.flatMap((host, index) => {
@@ -523,7 +593,7 @@ export function useMergedSince(
     rows: mergedRows(rows)
       .filter((row) => row.ended_ms >= since)
       .sort((a, b) => b.ended_ms - a.ended_ms || b.id - a.id),
-    settled: results.every((result) => result.status !== "pending"),
+    settled: keys.every((key) => nextSettled.has(key)),
   };
 }
 

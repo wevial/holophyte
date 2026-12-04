@@ -161,23 +161,23 @@ const sections = () => screen.getByRole("navigation", { name: "Settings sections
 const switcher = () => sidebar().getByRole("button", { name: /Switch project$/ });
 const before = (first: Node, second: Node) => (first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
 
-test("the Settings sidebar leads with a back link named Settings, then the nine tabs in order with an icon each and the current one marked, under no group headings", async () => {
+test("the Settings sidebar leads with a back link named Settings, then the ten tabs in order with an icon each and the current one marked, under no group headings", async () => {
   await mount("general", {});
   const back = sidebar().getAllByRole("link", { name: "Settings" })[0]!;
   expect(before(back, sections())).toBe(true);
   const links = within(sections()).getAllByRole("link");
-  expect(links.map((link) => link.textContent)).toEqual(["Appearance", "Today's log", "Hosts", "General", "Review", "Agents", "Capture", "Hold", "Raw TOML"]);
+  expect(links.map((link) => link.textContent)).toEqual(["Appearance", "Today's log", "Overview", "Hosts", "General", "Review", "Agents", "Capture", "Hold", "Raw TOML"]);
   expect(links.every((link) => link.querySelector("svg") != null)).toBe(true);
   expect(links.filter((link) => link.getAttribute("aria-current") === "page").map((link) => link.textContent)).toEqual(["General"]);
   for (const heading of ["You", "Factory", "Project"]) expect(sidebar().queryByText(heading)).toBeNull();
 });
 
-test("hairlines split Today's log from Hosts and Hosts from the project switcher", async () => {
+test("hairlines split Overview from Hosts and Hosts from the project switcher", async () => {
   await mount("general", {});
   const link = (name: string) => within(sections()).getByRole("link", { name });
   const [first, second] = within(sections()).getAllByRole("separator");
   expect(within(sections()).getAllByRole("separator")).toHaveLength(2);
-  const order = [link("Today's log"), first!, link("Hosts"), second!, switcher(), link("General")];
+  const order = [link("Today's log"), link("Overview"), first!, link("Hosts"), second!, switcher(), link("General")];
   expect(order.slice(1).every((node, at) => before(order[at]!, node))).toBe(true);
 });
 

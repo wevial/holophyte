@@ -4,11 +4,13 @@ import shlex
 from pathlib import Path
 
 from holophyte.agents.agent_output import AgentOutput
+from holophyte.redact import redact_document
 from holophyte.review.briefs import REFUTED_CLOSE, REFUTED_OPEN
 from holophyte.review.reply_parsing import (
     UNPARSED_PATH,
     WORKSPACE_PREFIXES,
     parse_findings,
+    unparsed_path,
 )
 
 SCHEMA_FILE = Path(__file__).with_name("review_reply.schema.json")
@@ -17,12 +19,14 @@ CONSOLIDATED_SCHEMA_FILE = Path(__file__).with_name(
     "consolidated_reply.schema.json")
 
 TARGET_FIELD = "target"
+DESCRIBED = "PR description"
 
 TOKEN_COUNT_TAIL_RE = re.compile(r"\s*(?:tokens used\s+[\d,]+\s*)?")
 
 MD_LINK_RE = re.compile(r"(`[^`]*`)|\[([^\]\n]*)\]\(([^)\s]+)\)")
 
 LINE_BREAK_RE = re.compile(r"[ \t]*[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]+[ \t]*")
+LINE_END_RE = re.compile(r"\r\n?|[\v\f\x1c-\x1e\x85\u2028\u2029]")
 
 UNPLACED = "[unplaced](#)"
 
@@ -180,6 +184,10 @@ def kept_line(text):
     return LINE_BREAK_RE.sub(" ", text or "").strip()
 
 
+def kept_message(text):
+    return LINE_END_RE.sub("\n", text or "")
+
+
 def candidate_path(path):
     for prefix in WORKSPACE_PREFIXES:
         if path.startswith(prefix):
@@ -199,7 +207,7 @@ def place(path, line):
 def finding_line(finding):
     severity, message = finding["severity"], message_line(finding["message"])
     if finding[TARGET_FIELD] == "description":
-        tagged = f'- path: "PR description" [{severity}]'
+        tagged = f'- path: "{DESCRIBED}" [{severity}]'
         rendered_line = f"{tagged} {message}"
         if parsed_place(rendered_line)[0].startswith(f"{UNPARSED_PATH}:"):
             return rendered_line
@@ -301,6 +309,24 @@ def read_reply(reply):
 
 def json_reply(reply):
     return getattr(reply, "json_reply", None)
+
+
+def stored_findings(findings):
+    stored = []
+    for finding in findings:
+        message = kept_message(finding["message"])
+        path = (DESCRIBED if finding["target"] == "description" else
+                candidate_path(kept_line(finding["path"])))
+        entry = {"path": path or unparsed_path(message_line(finding["message"])),
+                 "severity": finding["severity"], "message": message,
+                 "category": finding["category"],
+                 "target": finding["target"]}
+        if finding["line"] is not None and finding["line"] > 0:
+            entry["line"] = finding["line"]
+        if "raised_by" in finding:
+            entry["raised_by"] = finding["raised_by"]
+        stored.append(entry)
+    return redact_document(stored)
 
 
 def record_format(conn, run_id, reply_format, review_round):

@@ -27,12 +27,22 @@ from fake_agent import (  # noqa: E402 - after the sys.path insert above
     Reply,
     block_until_killed,
 )
-from loop_fixture import VALID_BODY, LoopFixture, StubProvider, a_task  # noqa: E402
+from loop_fixture import VALID_BODY, a_task  # noqa: E402
+from retire_fixture import (  # noqa: E402 - after the sys.path insert above
+    COPY,
+    NEW,
+    OLD,
+    SOUND_RETIRE,
+    TRIMMED,
+    Files,
+    RetireFixture,
+    TrimFixture,
+    unittest_module,
+)
 
 import holophyte.config.project  # noqa: E402 - after the sys.path insert above
 import holophyte.loop.gates  # noqa: E402 - after the sys.path insert above
 import holophyte.loop.implement  # noqa: E402
-import holophyte.loop.pipeline  # noqa: E402
 import store  # noqa: E402 - after the sys.path insert above
 import store.board  # noqa: E402
 import store.criteria  # noqa: E402
@@ -43,6 +53,8 @@ from holophyte.agents.roles import agent  # noqa: E402
 from holophyte.loop.retire import SUBJECT, retire  # noqa: E402
 from holophyte.loop.test_removal import removed_outside_scope  # noqa: E402
 from holophyte.loop.trim import trim  # noqa: E402
+from holophyte.review.briefs import test_name_listing  # noqa: E402
+from holophyte.review.reply_parsing import test_names  # noqa: E402
 from tests.test_harness import CONFIG, FAKE_CLAUDE  # noqa: E402
 from tests.test_ticket_criteria_rows import COMMANDS, ticket_body  # noqa: E402
 
@@ -51,7 +63,6 @@ def lines(count):
     return "".join(f"line {n}\n" for n in range(count))
 
 
-TRIMMED = "[trim]\nbudget_min = 1\n"
 WORK = Commit("work", path="work.txt", body=lines(60))
 PAIR = ("def test_a():\n    assert {a}\n\n\ndef test_b():\n    value = {b}\n"
         "    assert value\n")
@@ -64,6 +75,9 @@ SPACED_PAIR = ('test ("test_a", () => expect({a}));\n'
                'test ("test_b", () => expect({b}));\n')
 CONDITION_PAIR = ('test("test_a", () => {{ if (true) /"/.test("text"); '
                   'expect({a}); }}); test("test_b", () => expect({b}));\n')
+EACH_PAIR = ('test("a", () => expect({a}));\n'
+             'it.each([[1], [2]])("doubles %i", (n) => expect(n * {b}));\n')
+TYPED_EACH_PAIR = EACH_PAIR.replace("it.each(", "it.each<[number]>(")
 GO_PAIR = ("package pair\n\nfunc TestFooBar(t *testing.T) {{ _ = {a} }}\n\n"
            "func TestFoo(t *testing.T) {{ _ = {b} }}\n")
 ASYNC_PAIR = ("async def test_a(): assert {a}\n\n\n"
@@ -216,39 +230,6 @@ def in_scope(path):
     return VALID_BODY.replace("* The thing.", f"* `{path}`")
 
 
-class TrimFixture(LoopFixture):
-    def trimmed(self, *script, config=TRIMMED, task=None):
-        self.configure(config)
-        fake, _ = self.loop(*script, provider=StubProvider(task or a_task()))
-        return fake
-
-    def shas(self, rev="main"):
-        return {subject: sha for sha, subject in (
-            line.split(" ", 1) for line in
-            self.git("log", rev, "--format=%H %s").splitlines())}
-
-    def results(self):
-        return [json.loads(payload) for (payload,) in self.read(
-            "SELECT payload FROM runEvents WHERE kind = 'trim_result'"
-            " ORDER BY seq")]
-
-    def trim_summaries(self):
-        return [summary for (summary,) in self.read(
-            "SELECT summary FROM runEvents WHERE kind = 'trim' ORDER BY seq")]
-
-    def assert_merged(self):
-        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
-
-    def review_candidates(self, fake):
-        return [turn.candidate_sha for turn in fake.turns if turn.role == "review"]
-
-    def on_main(self, path, body):
-        (self.target / path).parent.mkdir(parents=True, exist_ok=True)
-        (self.target / path).write_text(body)
-        self.git("add", "--", path)
-        self.git("commit", "-q", "-m", f"add {path}")
-
-
 class TrimLoopTests(TrimFixture):
     def test_kept_passes_are_the_first_reviews_candidate_and_trim_runs_once(self):
         fake = self.trimmed(
@@ -377,7 +358,10 @@ class TrimLoopTests(TrimFixture):
                                  "witnesses it.)", trimmed_pair, path, pair)
         self.assertEqual(self.review_candidates(fake), [self.shas()["work tests"]])
         [result] = self.results()
+        self.assertEqual(result["outcome"], "reverted")
         self.assertIn("criterion witness", result["reason"])
+        self.assertEqual(self.git("show", f"main:{path}"),
+                         pair.format(a="3", b="4"))
 
     def test_deleting_a_multiline_js_test_from_a_named_file_is_reverted(self):
         self.assert_witness_reverted(
@@ -396,6 +380,98 @@ class TrimLoopTests(TrimFixture):
         self.assert_witness_reverted(
             "pair.test.js", CONDITION_PAIR,
             'test("test_a", () => { if (true) /"/.test("text"); expect(3); });\n')
+
+    def test_deleting_an_it_each_test_from_a_named_js_file_is_reverted(self):
+        self.assert_witness_reverted(
+            "pair.test.js", EACH_PAIR, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_typed_it_each_test_from_a_named_ts_file_is_reverted(self):
+        self.assert_witness_reverted(
+            "pair.test.ts", TYPED_EACH_PAIR, 'test("a", () => expect(3));\n')
+
+    def test_deleting_an_it_each_with_a_nested_template_paren_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each([[`outer ${{`open(`}}`]])("doubles %i", '
+                '(s) => expect(s, {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.js", pair, 'test("a", () => expect(3));\n')
+
+    def test_dropping_a_nested_template_holding_an_it_each_example_is_kept(self):
+        pair = ('test("a", () => {{ const sample = '
+                '`outer ${{`it.each([[1]])("fake", () => {{}})`}}`; '
+                'expect({a}, {b}); }});\n')
+        fake = self.trimmed_pair(
+            "Given a spec, then it holds. (`pair.test.js` witnesses it.)",
+            'test("a", () => { expect(3, 4); });\n', "pair.test.js", pair)
+        self.assertEqual(self.review_candidates(fake), [self.shas()["trim: tests"]])
+        self.assertEqual(self.results()[0]["outcome"], "kept")
+
+    def test_deleting_an_it_each_with_comments_before_table_and_title_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each<[number]> /* rows */ ([[1], [2]])'
+                '(/* runner title */ "doubles %i", (n) => expect(n * {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.ts", pair, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_tsx_it_each_holding_a_jsx_paren_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each([[<span>)</span>]])("renders %s", '
+                '(el) => expect(el, {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.tsx", pair, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_tsx_it_each_with_boolean_extends_prop_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each([[<Code extends>)</Code>]])("renders %s", '
+                '(el) => expect(el, {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.tsx", pair, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_js_it_each_with_a_regex_after_plus_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each([[prefix + /[)]/.source]])("matches %s", '
+                '(s) => expect(s, {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.js", pair, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_ts_it_each_dividing_a_generic_as_cast_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each([[value as NonNullable<number> / (a / b)]])'
+                '("scales %i", (n) => expect(n, {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.ts", pair, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_tsx_it_each_with_non_ascii_jsx_tag_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                'it.each([[<Étiquette>)</Étiquette>]])("renders %s", '
+                '(el) => expect(el, {b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.tsx", pair, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_tsx_template_title_with_jsx_apostrophe_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\n'
+                "test(`renders ${{(<code>isn't</code>).props.children}}`, "
+                "() => {{ expect('x', {b}); }});\n")
+        self.assert_witness_reverted(
+            "pair.test.tsx", pair, 'test("a", () => expect(3));\n')
+
+    def test_deleting_a_js_test_after_a_trailing_dot_number_is_reverted(self):
+        pair = ('test("a", () => expect({a}));\nconst threshold = 1.\n'
+                'test("boundary", () => expect({b}));\n')
+        self.assert_witness_reverted(
+            "pair.test.js", pair, 'test("a", () => expect(3));\n')
+
+    def test_dropping_an_it_each_example_from_tests_readme_is_kept(self):
+        fake = self.trimmed(
+            Commits(WORK, CommitInDir("work js", "tests/a.test.js",
+                                      EACH_PAIR.format(a="1", b="2")),
+                    CommitInDir("work doc", "tests/README.md",
+                                'Run:\n\n    it.each([[1]])("ex %i", fn);\n')),
+            Commits(CommitInDir("trim: comments", "tests/README.md", "Run.\n")),
+            APPROVE, task=dict(a_task(), criteria=[
+                "Given a spec, then it holds. (`tests/a.test.js` witnesses it.)"]))
+        self.assert_merged()
+        self.assertEqual(self.review_candidates(fake), [self.shas()["trim: comments"]])
 
     def test_deleting_a_test_from_a_named_file_with_glob_characters_is_reverted(self):
         path = "app/[id]/route.test.ts"
@@ -637,47 +713,8 @@ class TrimLoopTests(TrimFixture):
             [(0,)])
 
 
-def unittest_module(cls, *names, helper=False):
-    head = "import unittest\n\n\n" + ("def value():\n    return 1\n\n\n"
-                                       if helper else "")
-    body = "".join(f"    def {name}(self):\n        self.assertTrue("
-                   f"{'value()' if helper else 'True'})\n\n" for name in names)
-    return f"{head}class {cls}(unittest.TestCase):\n{body}"
-
-
-class Files:
-    """One turn that writes, or with a None body removes, files in one commit."""
-
-    role = "implement"
-
-    def __init__(self, message, files):
-        self.message, self.files = message, files
-
-    def play(self, cwd, turn):
-        for path, body in self.files.items():
-            path = cwd / path
-            if body is None:
-                path.unlink()
-                continue
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(body)
-        subprocess.run(["git", "add", "--", *self.files], cwd=cwd, check=True)
-        subprocess.run(["git", "commit", "-q", "-m", self.message], cwd=cwd,
-                       check=True)
-        return "committed"
-
-
-RETIRE_VERIFY = "python3 -m unittest discover -s tests -p 'test_*.py'"
-WITNESS = "Given the thing, then it lands. (`tests/test_new.py` witnesses it.)"
-OLD = unittest_module("OldTests", "test_one", "test_two")
-NEW = ("import unittest\nfrom pathlib import Path\n\n\n"
-       "class NewTests(unittest.TestCase):\n    def test_it(self):\n"
-       "        self.assertTrue(Path('thing.txt').exists())\n")
 ADOPTED_V1 = "python3 -m unittest discover -s tests -p 'test_a.py'"
 ADOPTED_V2 = "python3 -m unittest discover -s tests -p 'test_b.py'"
-COPY = unittest_module("CopyTests", "test_kept", "test_dropped")
-RETIRE_BODY = ("RETIRED tests/test_old.py::test_three: pins a one-off label\n"
-               "RETIRED tests/test_copy.py::test_dropped: protects nothing")
 
 
 class NotReproduced(Commit):
@@ -688,53 +725,9 @@ class NotReproduced(Commit):
         return f"{super().play(cwd, turn)}\nOUTCOME: NOT_REPRODUCED"
 
 
-def approving(*cited):
-    return Reply("Reviewed the diff; no blockers.\nCRITERION 1: met \u2014 "
-                 + ", ".join(("tests/test_new.py::NewTests::test_it", *cited))
-                 + "\nVERDICT: APPROVE")
-
-
-class RetireLoopTests(TrimFixture):
-    def retired(self, *turns, config=TRIMMED, cited=(), work=None,
-                body=VALID_BODY):
-        self.on_main("tests/test_old.py", OLD)
-        self.base = self.git("rev-parse", "main").strip()
-        self.task = dict(a_task(), verify=RETIRE_VERIFY, criteria=[WITNESS],
-                         body=body)
-        self.gated, real = [], holophyte.loop.pipeline._merge_gate
-
-        def merge_gate(*args, **kwargs):
-            self.gated.append(args[9])
-            return real(*args, **kwargs)
-
-        with patch.object(holophyte.loop.pipeline, "_merge_gate", merge_gate):
-            fake = self.trimmed(
-                *(work or (Files("work", {
-                    "thing.txt": "the thing\n", "tests/test_new.py": NEW,
-                    "tests/test_old.py": unittest_module(
-                        "OldTests", "test_one", "test_two", "test_three"),
-                    "tests/test_copy.py": COPY}),)),
-                approving(*cited), *turns, config=config, task=self.task)
-        self.assert_merged()
-        [self.approved] = self.review_candidates(fake)
-        return fake
-
-    def retire_results(self):
-        return [json.loads(payload) for (payload,) in self.read(
-            "SELECT payload FROM runEvents WHERE kind = 'retire_result'"
-            " ORDER BY seq")]
-
-    def assert_reverted(self, named):
-        self.assertEqual(self.gated, [self.approved])
-        self.assertNotIn(SUBJECT, self.shas())
-        [result] = self.retire_results()
-        self.assertEqual(result["outcome"], "reverted")
-        self.assertIn(named, result["reason"])
-
+class RetireLoopTests(RetireFixture):
     def test_a_sound_retire_commit_is_what_the_merge_gate_lands(self):
-        fake = self.retired(Files(f"{SUBJECT}\n\n{RETIRE_BODY}", {
-            "tests/test_old.py": OLD,
-            "tests/test_copy.py": unittest_module("CopyTests", "test_kept")}))
+        fake = self.retired(SOUND_RETIRE)
         retire_sha = self.shas()[SUBJECT]
         self.assertEqual(self.gated, [retire_sha])
         self.assertEqual(self.git("rev-parse", f"{retire_sha}^").strip(), self.approved)
@@ -775,6 +768,47 @@ class RetireLoopTests(TrimFixture):
         self.assertEqual((result["outcome"], result["retired"]), ("kept", [
             {"test": "tests/labels.test.js::parse: old label",
              "reason": "pins a one-off label"}]))
+
+    def test_retiring_a_js_test_with_a_nested_template_title_is_kept(self):
+        kept = 'test("kept", () => {});\n'
+        nested = 'test(`outer ${`inner`}`, () => {\n  expect(1);\n});\n'
+        self.retired(
+            Files(f"{SUBJECT}\n\nRETIRED tests/labels.test.js::outer ${{:"
+                  " pins nothing",
+                  {"tests/labels.test.js": kept}),
+            work=(Files("work", {"thing.txt": "the thing\n",
+                                 "tests/test_new.py": NEW,
+                                 "tests/labels.test.js": kept + nested}),))
+        [result] = self.retire_results()
+        self.assertEqual((result["outcome"], result["retired"]), ("kept", [
+            {"test": "tests/labels.test.js::outer ${",
+             "reason": "pins nothing"}]))
+
+    def test_retiring_past_a_commented_computed_title_stays_linear(self):
+        computed = (
+            "test(\n"
+            "        // first\n"
+            "        // second\n"
+            "        // third\n"
+            "        computedTitle,\n"
+            "        () => {},\n"
+            ");\n"
+            'test(/* a */ computed /* b */ "fake", () => {});\n'
+        )
+        dropped = 'test("dropped", () => {});\n'
+        started = time.monotonic()
+        self.retired(
+            Files(f"{SUBJECT}\n\nRETIRED tests/labels.test.js::dropped:"
+                  " pins nothing",
+                  {"tests/labels.test.js": computed}),
+            work=(Files("work", {"thing.txt": "the thing\n",
+                                 "tests/test_new.py": NEW,
+                                 "tests/labels.test.js": computed + dropped}),))
+        self.assertLess(time.monotonic() - started, 5.0)
+        [result] = self.retire_results()
+        self.assertEqual((result["outcome"], result["retired"]), ("kept", [
+            {"test": "tests/labels.test.js::dropped",
+             "reason": "pins nothing"}]))
 
     def test_a_not_reproduced_run_records_the_skip(self):
         self.configure(TRIMMED)
@@ -1127,6 +1161,16 @@ class RetireLoopTests(TrimFixture):
         self.assertEqual((result["outcome"], result["reason"]),
                          ("skipped", "no run-added test outside the protected set"))
 
+    def test_run_added_it_each_is_not_advertised_as_a_retirement_candidate(self):
+        table = 'it.each([[1], [2]])("doubles %i", () => {});\n'
+        fake = self.retired(work=(Files("work", {
+            "thing.txt": "the thing\n", "tests/test_new.py": NEW,
+            "tests/table.test.js": table}),))
+        self.assertEqual(fake.roles, ["implement", "review"])
+        [result] = self.retire_results()
+        self.assertEqual((result["outcome"], result["candidates"]),
+                         ("skipped", []))
+
     def test_disabled_trim_records_no_retire_and_lands_the_approved_sha(self):
         fake = self.retired(config="[trim]\nenabled = false\n")
         self.assertEqual(fake.roles, ["implement", "review"])
@@ -1289,6 +1333,60 @@ class TrimStepTests(unittest.TestCase):
         [result] = self.payloads("trim_result")
         self.assertEqual((result["outcome"], result["reason"]),
                          ("skipped", "the worktree is mid-merge with main"))
+
+
+class EachTitleTests(unittest.TestCase):
+    def test_js_each_counting_excludes_disabled_modifiers_and_lists_typed(self):
+        active = (
+            'test("plain", () => { if (true) /"/.test("text"); });\n'
+            'test.each([[1]])("table %i", () => {});\n'
+            'it.each<[string, Record<string, () => void>]>([["x", {}]])'
+            '("nested %s", () => {});\n'
+            'test.skip("skipped", () => {});\n'
+            'test.todo("todo");\n'
+            'test.only("only", () => {});\n'
+            'it.skip.each([[1]])("skipped each %i", () => {});\n'
+            'it.only.each([[1]])("only each %i", () => {});\n'
+            'it.todo.each([[1]])("todo each %i", () => {});\n'
+        )
+        self.assertEqual(test_names(active, ".ts", include_each=True),
+                         ["plain", "table %i", "nested %s"])
+        self.assertEqual(test_names(active, ".ts"), ["plain"])
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "typed.test.ts").write_text(
+                TYPED_EACH_PAIR.format(a="1", b="2"))
+            self.assertIn('- typed.test.ts::"doubles %i"\n',
+                          test_name_listing(tmp, ["typed.test.ts"]))
+
+    def test_js_each_operators_and_tsx_generic_arrows(self):
+        source = (
+            'it.each([[x++ / 2]])("postinc %i", () => y / 2);\n'
+            'it.each([[.../[)]/.source]])("spread %s", () => {});\n'
+            'it.each([[<T extends object>(v: T) => <Code extends>)</Code>]])'
+            '("generic %s", () => {});\n'
+            'test(/* a */ computed /* b */ "not a title", () => {});\n'
+        )
+        self.assertEqual(test_names(source, ".tsx", include_each=True),
+                         ["postinc %i", "spread %s", "generic %s"])
+        self.assertEqual(test_names(source, ".tsx"), [])
+
+    def test_js_each_type_assertions_numbers_and_suffix_boundaries(self):
+        ts_src = (
+            'it.each([[v as Array<Map<string, number>> / (a / b)]])("nest %i", fn);\n'
+            'it.each([[v satisfies Box<number> / (a / b)]])("sat %i", fn);\n'
+            'it.each([[a > /[)]/.source.length, a < b && c > /[)]/.source.length,'
+            ' a < b ? c : d > /[)]/.source.length,'
+            ' a < (b + c) > /[)]/.source.length, a < b - 1 > /[)]/.source.length]])'
+            '("cmp %s", fn);\n'
+            'it.each([[<RegExp>/[)]/]])("cast %s", fn);\n'
+        )
+        self.assertEqual(test_names(ts_src, ".ts", include_each=True),
+                         ["nest %i", "sat %i", "cmp %s", "cast %s"])
+        num_src = ('1..test("a", fn); 0x10.\ntest("b", fn); 1e5.\ntest("c", fn);\n'
+                   '1n.\ntest("d", fn); 1.5.\ntest("e", fn); 0.\ntest("ok", fn);\n')
+        self.assertEqual(test_names(num_src, ".js", include_each=True), ["ok"])
+        self.assertEqual(test_names('    it.each([[1]])("ex", fn);\n', ".md",
+                                    include_each=True), [])
 
 
 if __name__ == "__main__":
