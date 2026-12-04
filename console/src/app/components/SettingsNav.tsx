@@ -15,6 +15,7 @@ import {
   HoldIcon,
   HostsIcon,
   LogIcon,
+  OverviewIcon,
   ReviewIcon,
   TomlIcon,
 } from "./icons";
@@ -24,6 +25,7 @@ type Tab = (typeof SETTINGS_TABS)[number];
 const TAB_ICONS: Record<Tab["id"], () => ReactNode> = {
   appearance: AppearanceIcon,
   log: LogIcon,
+  overview: OverviewIcon,
   hosts: HostsIcon,
   general: GeneralIcon,
   review: ReviewIcon,
