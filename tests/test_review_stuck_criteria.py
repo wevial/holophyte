@@ -123,6 +123,40 @@ class CodeFindingOverlapTests(StuckCriteriaTestCase):
         self.rounds(run_id, earlier, later, third)
         self.assertEqual(self.sweep(run_id).trips, [])
 
+    def test_distinct_json_description_complaints_do_not_trip_review_stuck(self):
+        first = [
+            {"path": "src/a.py", "line": 4, "severity": "p1",
+             "category": "correctness", "target": "code",
+             "message": "drops the empty-input default"},
+            {"path": "PR description", "severity": "p1", "category": "docs",
+             "target": "description", "message": "omits the contract route"},
+            {"path": "PR description", "severity": "p2", "category": "docs",
+             "target": "description", "message": "lists the old flag name"},
+        ]
+        second = [
+            {"path": "src/b.py", "line": 9, "severity": "p1",
+             "category": "correctness", "target": "code",
+             "message": "reads past the buffer end"},
+            {"path": "PR description", "severity": "p1", "category": "docs",
+             "target": "description", "message": "claims a retry that is absent"},
+            {"path": "PR description", "severity": "p2", "category": "docs",
+             "target": "description", "message": "misstates the verify command"},
+        ]
+        self.assertEqual(store.findings_overlap(first, second), 0.0)
+        self.assertIsNone(store.findings_overlap(first[1:], second[1:]))
+        code_named_desc = [{"path": "PR description", "line": 3, "severity": "p1",
+                            "category": "correctness", "target": "code",
+                            "message": "leaks a socket"}]
+        self.assertEqual(store.findings_overlap(code_named_desc, code_named_desc),
+                         1.0)
+        run_id = self.a_run(phase="reviewing")
+        self.rounds(run_id, first, second)
+        self.assertEqual(self.sweep(run_id).trips, [])
+
+        desc_only = self.a_run(phase="reviewing")
+        self.rounds(desc_only, first[1:], second[1:])
+        self.assertEqual(self.sweep(desc_only).trips, [])
+
 
 class PersistentCriterionTests(StuckCriteriaTestCase):
     def test_a_criterion_unmet_three_rounds_running_trips_naming_it(self):

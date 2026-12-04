@@ -183,6 +183,10 @@ def kept_line(text):
     return LINE_BREAK_RE.sub(" ", text or "").strip()
 
 
+def kept_message(text):
+    return "\n".join((text or "").splitlines()).strip()
+
+
 def candidate_path(path):
     for prefix in WORKSPACE_PREFIXES:
         if path.startswith(prefix):
@@ -309,7 +313,7 @@ def json_reply(reply):
 def stored_findings(findings):
     stored = []
     for finding in findings:
-        message = message_line(finding["message"])
+        message = kept_message(finding["message"])
         path = (DESCRIBED if finding["target"] == "description" else
                 candidate_path(kept_line(finding["path"])))
         entry = {"path": path or unparsed_path(message),

@@ -211,6 +211,55 @@ class CoveringFixRoundTests(cases.BabysitHelpers, MergeModeFixture):
         self.assertNotIn(description_message, fix_note)
         self.assertNotIn(description_message, fake.turns[6].goal)
 
+    def test_json_code_message_preserves_fenced_line_breaks_in_fix_note(self):
+        code_message = (
+            "Restore the two-line error copy:\n\n"
+            "```text\n"
+            "Contract not found.\n"
+            "Try a different ID.\n"
+            "```"
+        )
+        description_message = "The pull request summary omits the contract route."
+        review = json_changes(
+            {"path": "app/(client)/contracts/[id]/page.tsx", "line": 12,
+             "severity": "p1", "category": "correctness", "target": "code",
+             "message": code_message},
+            {"path": None, "line": None, "severity": "p2", "category": "docs",
+             "target": "description", "message": description_message},
+        )
+        fake = self.rejected_fix('approve = "auto"\n',
+                                 Commit("fix: restore two-line error copy"),
+                                 APPROVE, Idle("Updated summary."),
+                                 review=review)
+
+        fix_note = fake.turns[6].goal.partition(
+            "Fix note from the review of the fix at")[2]
+        self.assertIn(
+            f"Fix app/(client)/contracts/[id]/page.tsx:12 \u2014 {code_message}",
+            fix_note)
+        self.assertNotIn(description_message, fix_note)
+        self.assertNotIn(description_message, fake.turns[6].goal)
+
+    def test_json_covering_review_repeats_a_legacy_parsed_sole_finding(self):
+        from holophyte.review.json_reply import read_reply
+
+        loader = {"path": "src/loader.py", "line": 4, "severity": "p1",
+                  "category": "correctness", "target": "code",
+                  "message": "drops the empty-input default."}
+        legacy_rendered, _ = read_reply(json_changes(loader).text)
+        fake = self.rejected_fix(
+            'approve = "auto"\n',
+            Commit("fix: keep the empty-input default", path="scripted-5.txt"),
+            json_changes(loader, scope=("scripted-1.txt", "scripted-5.txt")),
+            review=Reply(str(legacy_rendered)))
+
+        self.assertEqual(fake.roles[4:], ["implement", "review", "implement",
+                                          "review"])
+        self.assertIn("repeated its findings (round 5 shares 1.00 of round 4's)",
+                      self.question())
+        self.assertEqual(self.automatic_rounds(), 1)
+        self.assertFalse(self.merges())
+
     def test_json_code_finding_on_criteria_file_formats_as_code_and_advances(self):
         first = json_changes(
             {"path": "criteria", "line": 12, "severity": "p1",

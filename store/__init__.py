@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import socket
 import time
 
@@ -472,8 +473,58 @@ def _finding_keys(findings):
     return keys
 
 
+_BULLET_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
+_SEVERITY_PREFIX_RE = re.compile(
+    r"^(?:\*\*)?(?:[\[(]\s*(?:p[0-3]|nit|blocker)\s*[\])]"
+    r"|(?:p[0-3]|nit|blocker)\s*[:\u2014\u2013-])(?:\*\*)?\s*",
+    re.I,
+)
+_CATEGORY_PREFIX_RE = re.compile(
+    r"^\[\s*(?:correctness|security|tests|performance|maintainability|docs)\s*\]\s*",
+    re.I,
+)
+_LEAD_SEP_RE = re.compile(r"^[:\u2014\u2013]\s+")
+_MD_LINK_RE = re.compile(r"(`[^`]*`)|\[([^\]\n]*)\]\(([^)\s]+)\)")
+
+
+def _strip_location(text, path, line):
+    places = [f"{path}:{line}", path] if line is not None else [path]
+    for where in places:
+        if not where:
+            continue
+        escaped = re.escape(where)
+        matched = re.match(
+            rf"^(?:\[[^\]\n]*\]\({escaped}\)|[`*\"']*{escaped}[`*\"']*)"
+            r"(?:\s*[:,]\s+|\s+|$)",
+            text,
+        )
+        if matched is not None:
+            return text[matched.end():], True
+    return text, False
+
+
+def _legacy_body(finding, text):
+    body = _BULLET_RE.sub("", text, count=1)
+    body = _SEVERITY_PREFIX_RE.sub("", body, count=1)
+    body = _CATEGORY_PREFIX_RE.sub("", body, count=1)
+    keyed = finding.get("fingerprint", finding)
+    body, stripped = _strip_location(body, keyed.get("path", ""),
+                                     keyed.get("line"))
+    if not stripped:
+        return text
+    body = _SEVERITY_PREFIX_RE.sub("", body, count=1)
+    body = _CATEGORY_PREFIX_RE.sub("", body, count=1)
+    body = _LEAD_SEP_RE.sub("", body, count=1)
+    return body or text
+
+
 def _message_digest(finding):
-    return " ".join(str(finding.get("message", "")).split()).lower()
+    text = " ".join(str(finding.get("message", "")).split())
+    if finding.get("target") is None:
+        text = _legacy_body(finding, text)
+    text = _MD_LINK_RE.sub(
+        lambda link: link[1] or f"{link[2]} ({link[3]})", text)
+    return text.lower()
 
 
 def findings_fingerprint(findings):
@@ -490,22 +541,29 @@ def _criteria_finding(finding):
             and finding.get("fingerprint", finding)["path"] == CRITERIA_PATH)
 
 
+def _description_finding(finding):
+    return (finding.get("evidence_only") is not True
+            and finding.get("target") == "description")
+
+
 def _code_finding(finding):
     return (finding.get("evidence_only") is not True
-            and not _criteria_finding(finding))
+            and not _criteria_finding(finding)
+            and not _description_finding(finding))
 
 
 def findings_overlap(earlier, later):
     _finding_keys(earlier)
     _finding_keys(later)
-    restated = any(_criteria_finding(f) for f in (*earlier, *later))
+    non_code = any(_criteria_finding(f) or _description_finding(f)
+                   for f in (*earlier, *later))
     earlier = [f for f in earlier if _code_finding(f)]
     later = [f for f in later if _code_finding(f)]
     earlier_keys = _finding_keys(earlier)
     later_keys = _finding_keys(later)
     union = earlier_keys | later_keys
     if not union:
-        return None if restated else 1.0
+        return None if non_code else 1.0
     # One coarse key can stand for two different complaints; compare messages.
     if len(union) == 1 and earlier and later:
         earlier_messages = {_message_digest(f) for f in earlier}

@@ -510,6 +510,27 @@ class StuckReviewTests(unittest.TestCase):
                                         "review", "fix"])
         self.assertEqual(self.trips, [None] * 6)
 
+    def test_json_sole_finding_repeating_a_legacy_parsed_round_is_adjudicated(
+            self):
+        from holophyte.review.json_reply import read_reply
+
+        loader = {"path": "src/loader.py", "line": 4, "severity": "p1",
+                  "category": "correctness", "target": "code",
+                  "message": "drops the empty-input default."}
+        delta = {"path": "orders/export.py", "line": 4, "severity": "p1",
+                 "category": "correctness", "target": "code",
+                 "message": "delta misnames a column"}
+        raw = json_review(loader)
+        legacy_rendered, _ = read_reply(raw)
+
+        self.drive([str(legacy_rendered), raw, json_review(delta)],
+                   "THREAD 1: DROP -- loader default is out of scope",
+                   cap=3, criteria=[])
+
+        self.assertEqual(self.roles(), ["review", "fix", "review", "adjudicate",
+                                        "review", "fix"])
+        self.assertEqual(self.trips, [None] * 6)
+
 
 if __name__ == "__main__":
     unittest.main()

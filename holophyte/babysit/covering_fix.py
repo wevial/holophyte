@@ -13,7 +13,7 @@ from holophyte.babysit.description_review import (
 )
 from holophyte.board.projection import ledger
 from holophyte.config.config_tables import merge_config, sweep_config
-from holophyte.review.json_reply import kept_line
+from holophyte.review.json_reply import kept_message
 from holophyte.review.reply_parsing import UNPARSED_PATH, parse_findings
 from holophyte.stages import record
 
@@ -173,7 +173,7 @@ def _change(finding):
     raw = str(finding.get("message") or "")
     path, line = finding.get("path", ""), finding.get("line")
     if finding.get("target") is not None:
-        return _fixed(path, line, kept_line(raw))
+        return _fixed(path, line, kept_message(raw))
     message = " ".join(raw.split())
     if path == store.CRITERIA_PATH:
         criterion = raw.partition("\n")[2]

@@ -181,6 +181,27 @@ class OverlapTests(unittest.TestCase):
             store.findings_fingerprint([first]),
             store.findings_fingerprint([second]))
 
+    def test_one_key_legacy_rendered_and_structured_findings_compare_alike(self):
+        legacy = finding(
+            "src/loader.py", "p1", line=4, category="correctness",
+            message="- src/loader.py:4 drops the empty-input default.")
+        linked = finding(
+            "src/loader.py", "p1", line=4, category="correctness",
+            message=("- [src/loader.py:4](src/loader.py:4)"
+                     " calls `[a](other.py:9)` on empty."))
+        structured = finding(
+            "src/loader.py", "p1", line=4, category="correctness",
+            target="code", message="drops the empty-input default.")
+        structured_linked = finding(
+            "src/loader.py", "p1", line=4, category="correctness",
+            target="code", message="calls `[a](other.py:9)` on empty.")
+        different = finding(
+            "src/loader.py", "p1", line=4, category="correctness",
+            target="code", message="raises KeyError on empty input.")
+        self.assertEqual(store.findings_overlap([legacy], [structured]), 1.0)
+        self.assertEqual(store.findings_overlap([linked], [structured_linked]), 1.0)
+        self.assertEqual(store.findings_overlap([legacy], [different]), 0.0)
+
     def test_repeated_round_overlaps_completely(self):
         """The same findings twice is total overlap — §6's stuck review."""
         self.assertEqual(store.findings_overlap(ROUND, list(reversed(ROUND))), 1.0)
