@@ -299,14 +299,8 @@ def _gate(project, conn, run_id, provider, task_id, issue_id, branch, wt,
                                conn, run_id, before_merge=True)
     stop_if_requested(conn, run_id, "merge_gate")
     if not ok:
-        print(f"[holo2] verify FAILED before merge; leaving branch {branch} "
-              f"at {sha} for a human:\n{out}")
-        merged = _merged_tree(wt, reviewed, sha)
-        _park_at_gate(conn, run_id, provider, task_id, branch, sha,
-                      f"verify failed at the merge gate{merged}:\n{out[-2000:]}",
-                      f"FAILED verify before merge.\n\n{out}\n")
-        raise RunFailure(f"verify failed before merge{merged}; branch {branch}"
-                         f" preserved at {sha[:12]}", "verify")
+        _fail_gate_verify(conn, run_id, provider, task_id, branch, wt,
+                          reviewed, sha, "verify", out)
     print("[holo2] verify ok before merge")
     _gate_checks(project, conn, run_id, provider, task_id, branch, wt, beat_s,
                  reviewed, sha)
@@ -354,6 +348,19 @@ def _has_required_checks(project, conn, run_id):
                for stage in stages)
 
 
+def _fail_gate_verify(conn, run_id, provider, task_id, branch, wt, reviewed,
+                      sha, label, detail, extra=""):
+    merged = _merged_tree(wt, reviewed, sha)
+    print(f"[holo2] {label} FAILED before merge; leaving branch {branch} "
+          f"at {sha} for a human:\n{detail}")
+    _park_at_gate(conn, run_id, provider, task_id, branch, sha,
+                  f"{label} failed at the merge gate{merged}:\n"
+                  f"{detail[-2000:]}",
+                  f"FAILED {label} before merge.\n\n{detail}\n")
+    raise RunFailure(f"{label} failed before merge{merged}{extra}; "
+                     f"branch {branch} preserved at {sha[:12]}", "verify")
+
+
 def _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
                  beat_s, reviewed, sha):
     if not _has_required_checks(project, conn, run_id):
@@ -367,18 +374,9 @@ def _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
         return
     names = ", ".join(finding["path"] for finding in findings)
     report = "\n\n".join(finding["message"] for finding in findings)
-    merged = _merged_tree(wt, reviewed, sha)
-    print(f"[holo2] required check {names} FAILED before merge; leaving "
-          f"branch {branch} at {sha} for a human:\n{report}")
-    _park_at_gate(
-        conn, run_id, provider, task_id, branch, sha,
-        f"required check {names} failed at the merge gate{merged}:\n"
-        f"{report[-2000:]}",
-        f"FAILED required check {names} before merge.\n\n{report}\n")
-    raise RunFailure(
-        f"required check {names} failed before merge{merged};"
-        f" {findings[0]['title']}; branch {branch} preserved at {sha[:12]}",
-        "verify")
+    _fail_gate_verify(conn, run_id, provider, task_id, branch, wt, reviewed,
+                      sha, f"required check {names}", report,
+                      f"; {findings[0]['title']}")
 
 
 def _end_if_canceled(conn, run_id, provider, task_id):

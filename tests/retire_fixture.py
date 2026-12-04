@@ -54,8 +54,12 @@ NEW = ("import unittest\nfrom pathlib import Path\n\n\n"
        "class NewTests(unittest.TestCase):\n    def test_it(self):\n"
        "        self.assertTrue(Path('thing.txt').exists())\n")
 COPY = unittest_module("CopyTests", "test_kept", "test_dropped")
-RETIRE_BODY = ("RETIRED tests/test_old.py::test_three: pins a one-off label\n"
-               "RETIRED tests/test_copy.py::test_dropped: protects nothing")
+SOUND_RETIRE = Files(
+    f"{SUBJECT}\n\n"
+    "RETIRED tests/test_old.py::test_three: pins a one-off label\n"
+    "RETIRED tests/test_copy.py::test_dropped: protects nothing",
+    {"tests/test_old.py": OLD,
+     "tests/test_copy.py": unittest_module("CopyTests", "test_kept")})
 
 
 def approving(*cited):

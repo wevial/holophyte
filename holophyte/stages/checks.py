@@ -57,28 +57,28 @@ def run(project, conn, run_id, beat_s, wt, base_sha, sha, after, *,
 
 
 def run_required(project, conn, run_id, beat_s, wt, base_sha, sha, **detail):
-    findings = []
-    entries = []
+    findings, entries = [], []
     for after in CHECK_AFTER:
         record.checks_guarded(conn, run_id, lambda after=after: entries.extend(
             configured(project, conn, run_id, after)))
     for check in entries:
-        if check["mode"] != "required" or _passed_here(
-                conn, run_id, check["id"], sha):
+        if check["mode"] != "required":
             continue
-        record.checks_guarded(conn, run_id, lambda check=check: (
-            None if skip_reason(check, wt, base_sha, sha) else _run_one(
-                project, conn, run_id, beat_s, wt, base_sha, sha, check,
-                detail, findings)))
+        prior = _prior(conn, run_id, check["id"], sha)
+        if prior and prior[0] == "pass":
+            continue
+        record.checks_guarded(conn, run_id, lambda check=check: _run_one(
+            project, conn, run_id, beat_s, wt, base_sha, sha, check,
+            detail, findings, record_skip=False))
     return findings
 
 
-def _passed_here(conn, run_id, stage_id, sha):
+def _prior(conn, run_id, stage_id, sha):
     if conn is None or run_id is None:
-        return False
+        return None
     previous = record.guarded(conn, run_id, "stage_read", lambda: _prior_result(
         conn, run_id, stage_id, sha))
-    return previous not in (None, record.REFUSED) and previous[0] == "pass"
+    return None if previous is record.REFUSED else previous
 
 
 def _after_trim(conn, run_id, wt):
@@ -99,10 +99,11 @@ def _after_trim(conn, run_id, wt):
 
 
 def _run_one(project, conn, run_id, beat_s, wt, base_sha, sha, check, detail,
-             findings):
+             findings, *, record_skip=True):
     reason = skip_reason(check, wt, base_sha, sha)
     if reason:
-        record.skip(conn, run_id, check["id"], reason, sha, verbatim=True)
+        if record_skip:
+            record.skip(conn, run_id, check["id"], reason, sha, verbatim=True)
         return
     with record.Attempt(conn, run_id, check["id"], sha,
                         {**detail, "mode": check["mode"]},
@@ -158,11 +159,9 @@ def _prior_result(conn, run_id, stage_id, sha):
 
 def _ran_bound(project, conn, run_id, check, wt, sha):
     if check.get("redacted"):
-        if check["mode"] == "required":
-            previous = record.guarded(conn, run_id, "stage_read", lambda: _prior_result(
-                conn, run_id, check["id"], sha))
-            if previous is not None and previous is not record.REFUSED:
-                return previous
+        if check["mode"] == "required" and (
+                previous := _prior(conn, run_id, check["id"], sha)):
+            return previous
         return "error", {"error": UNBOUND}
     try:
         return ran(project, check, wt, sha)

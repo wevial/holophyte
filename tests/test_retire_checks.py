@@ -15,12 +15,9 @@ sys.path.insert(0, str(HERE))
 from fake_agent import APPROVE, Commit  # noqa: E402 - after the sys.path insert
 from loop_fixture import BRANCH, UNTRIMMED  # noqa: E402
 from retire_fixture import (  # noqa: E402
-    OLD,
-    RETIRE_BODY,
+    SOUND_RETIRE,
     TRIMMED,
-    Files,
     RetireFixture,
-    unittest_module,
 )
 from test_pipeline_checks import check_table  # noqa: E402
 
@@ -46,14 +43,9 @@ class RetireCheckTests(RetireFixture):
                     "SELECT inputSha, outcome, edge, detail FROM stageAttempts"
                     f" WHERE stageId = '{stage_id}' ORDER BY id")]
 
-    def sound_retire(self):
-        return Files(f"{SUBJECT}\n\n{RETIRE_BODY}", {
-            "tests/test_old.py": OLD,
-            "tests/test_copy.py": unittest_module("CopyTests", "test_kept")})
-
     def test_a_retire_commit_failing_a_required_check_reverts_and_lands_approved(self):
         self.retired(
-            self.sound_retire(),
+            SOUND_RETIRE,
             config=TRIMMED + check_table(
                 "lint", "implement", ["grep -q test_dropped tests/test_copy.py"],
                 "required"))
@@ -67,7 +59,7 @@ class RetireCheckTests(RetireFixture):
 
     def test_a_sound_retire_commit_runs_a_passing_required_check_once_per_head(self):
         self.retired(
-            self.sound_retire(),
+            SOUND_RETIRE,
             config=TRIMMED + check_table("lint", "implement", ["true"], "required"))
 
         retire_sha = self.shas()[SUBJECT]

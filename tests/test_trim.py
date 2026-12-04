@@ -32,7 +32,7 @@ from retire_fixture import (  # noqa: E402 - after the sys.path insert above
     COPY,
     NEW,
     OLD,
-    RETIRE_BODY,
+    SOUND_RETIRE,
     TRIMMED,
     Files,
     RetireFixture,
@@ -727,9 +727,7 @@ class NotReproduced(Commit):
 
 class RetireLoopTests(RetireFixture):
     def test_a_sound_retire_commit_is_what_the_merge_gate_lands(self):
-        fake = self.retired(Files(f"{SUBJECT}\n\n{RETIRE_BODY}", {
-            "tests/test_old.py": OLD,
-            "tests/test_copy.py": unittest_module("CopyTests", "test_kept")}))
+        fake = self.retired(SOUND_RETIRE)
         retire_sha = self.shas()[SUBJECT]
         self.assertEqual(self.gated, [retire_sha])
         self.assertEqual(self.git("rev-parse", f"{retire_sha}^").strip(), self.approved)
