@@ -86,7 +86,7 @@ export function Overview() {
   const deps = useContext(PollDepsContext);
   const client = useQueryClient();
   const [range, setRange] = useState<MergedRange>("today");
-  const scopeKey = `${range}\0${view.project == null ? "" : `p:${view.project}`}`;
+  const scopeKey = `${range}\0${view.project ?? ""}`;
   const [mergedPage, setMergedPage] = useState({ key: scopeKey, limit: MERGED_PAGE_SIZE });
   if (mergedPage.key !== scopeKey) setMergedPage({ key: scopeKey, limit: MERGED_PAGE_SIZE });
   const mergedLimit = mergedPage.key === scopeKey ? mergedPage.limit : MERGED_PAGE_SIZE;
@@ -210,7 +210,7 @@ export function Overview() {
               )}
             >
               <MergedRows rows={visibleMerged} colours={colours} now={view.now} />
-              {loaded && mergedReady && more > 0 && (
+              {mergedReady && more > 0 && (
                 <button
                   type="button"
                   onClick={() => setMergedPage({ key: scopeKey, limit: mergedLimit + MERGED_PAGE_SIZE })}
