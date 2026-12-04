@@ -64,7 +64,7 @@ def run_required(project, conn, run_id, beat_s, wt, base_sha, sha, **detail):
     for check in entries:
         if check["mode"] != "required":
             continue
-        prior = _prior(conn, run_id, check["id"], sha)
+        prior = _prior(conn, run_id, check["id"], sha, current_only=True)
         if prior and prior[0] == "pass":
             continue
         record.checks_guarded(conn, run_id, lambda check=check: _run_one(
@@ -73,11 +73,11 @@ def run_required(project, conn, run_id, beat_s, wt, base_sha, sha, **detail):
     return findings
 
 
-def _prior(conn, run_id, stage_id, sha):
+def _prior(conn, run_id, stage_id, sha, *, current_only=False):
     if conn is None or run_id is None:
         return None
     previous = record.guarded(conn, run_id, "stage_read", lambda: _prior_result(
-        conn, run_id, stage_id, sha))
+        conn, run_id, stage_id, sha, current_only=current_only))
     return None if previous is record.REFUSED else previous
 
 
@@ -133,8 +133,9 @@ def _finding(check, result):
             "message": f"{title}\n{tail}" if tail else title}
 
 
-def _prior_result(conn, run_id, stage_id, sha):
-    for previous in reversed(continued_runs(conn, run_id)):
+def _prior_result(conn, run_id, stage_id, sha, *, current_only=False):
+    runs = (run_id,) if current_only else reversed(continued_runs(conn, run_id))
+    for previous in runs:
         row = conn.execute(
             "SELECT s.id, s.outcome, s.detail FROM stageAttempts s"
             " JOIN runs r ON r.id = s.runId"

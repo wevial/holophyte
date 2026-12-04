@@ -38,6 +38,7 @@ from holophyte.loop.merge_gate import (
     _gate_lock,
     _merge_gate,
     _park_for_approval,
+    _prepare_push_gate,
     _resume_at_merge_gate,
 )
 from holophyte.loop.retire import retire
@@ -234,6 +235,8 @@ def _merge_stage(run, beat_s, sha, rnd, ticket, verify_cmd, contracts, body,
                                   issue_url)
         with _gate_lock(project, conn, run_id, provider, task_id, branch, sha,
                         beat_s):
+            sha = _prepare_push_gate(project, conn, run_id, provider, task_id,
+                                     branch, wt, beat_s, sha)
             url = _push_and_open(project, conn, run_id, branch, title, text,
                                  beat_s, _opens_draft(project, wt))
         sha = sh(["git", "rev-parse", branch], wt)

@@ -117,6 +117,8 @@ def _resume_at_merge_gate(run, carried, verify_cmd,
                                   lead=tests_only_line(conn, carried.run_id))
         with _gate_lock(project, conn, run_id, provider, task_id, branch, sha,
                         beat_s):
+            sha = _prepare_push_gate(project, conn, run_id, provider, task_id,
+                                     branch, wt, beat_s, sha)
             url = _push_and_open(project, conn, run_id, branch, title, text,
                                  beat_s, _opens_draft(project, wt))
         sha = sh(["git", "rev-parse", branch], wt)
@@ -246,8 +248,8 @@ def rerun_setup_after_merge(project, conn, run_id, beat_s, wt, before, after):
         store.record_event(conn, run_id, "merge_gate", summary)
 
 
-def _merged_tree(wt, reviewed, sha):
-    if reviewed == sha:
+def _merged_tree(wt, synced):
+    if not synced:
         return ""
     return (" on the candidate merged with main at"
             f" {sh(['git', 'rev-parse', 'main'], wt)[:12]}")
@@ -291,6 +293,7 @@ def _gate(project, conn, run_id, provider, task_id, issue_id, branch, wt,
                                      branch, wt, sha, beat_s, ticket,
                                      budget_min)
         rerun_setup_after_merge(project, conn, run_id, beat_s, wt, reviewed, sha)
+    synced = sha != reviewed
     with heartbeat_while(conn, run_id, beat_s):
         ok, out = run_verify(verify_cmd, wt, contracts,
                              verify_config(project).timeout_sec, conn=conn,
@@ -300,13 +303,17 @@ def _gate(project, conn, run_id, provider, task_id, issue_id, branch, wt,
     stop_if_requested(conn, run_id, "merge_gate")
     if not ok:
         _fail_gate_verify(conn, run_id, provider, task_id, branch, wt,
-                          reviewed, sha, "verify", out)
+                          synced, sha, "verify", out)
     print("[holo2] verify ok before merge")
-    _gate_checks(project, conn, run_id, provider, task_id, branch, wt, beat_s,
-                 reviewed, sha)
     if shared:
+        _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
+                     beat_s, synced, sha)
         review_refresh(project, conn, run_id, provider, task_id, branch, wt,
                        reviewed, sha, beat_s, ticket, verify_cmd, out, shared)
+    if sync_main:
+        sha = _clean_local_head(project, conn, run_id, beat_s, wt, branch)
+    _gate_checks(project, conn, run_id, provider, task_id, branch, wt, beat_s,
+                 synced, sha)
 
     # A body edited since the claim is a contract this candidate never answered.
     store_mode = getattr(provider, "store_mode", False) is True
@@ -348,11 +355,11 @@ def _has_required_checks(project, conn, run_id):
                for stage in stages)
 
 
-def _fail_gate_verify(conn, run_id, provider, task_id, branch, wt, reviewed,
+def _fail_gate_verify(conn, run_id, provider, task_id, branch, wt, synced,
                       sha, label, detail, extra=""):
-    merged = _merged_tree(wt, reviewed, sha)
     print(f"[holo2] {label} FAILED before merge; leaving branch {branch} "
           f"at {sha} for a human:\n{detail}")
+    merged = _merged_tree(wt, synced)
     _park_at_gate(conn, run_id, provider, task_id, branch, sha,
                   f"{label} failed at the merge gate{merged}:\n"
                   f"{detail[-2000:]}",
@@ -361,8 +368,33 @@ def _fail_gate_verify(conn, run_id, provider, task_id, branch, wt, reviewed,
                      f"branch {branch} preserved at {sha[:12]}", "verify")
 
 
+def _clean_local_head(project, conn, run_id, beat_s, wt, branch):
+    from holophyte.commit_hygiene import strip_attribution
+
+    with heartbeat_while(conn, run_id, beat_s):
+        strip_attribution(project, wt, branch)
+    return sh(["git", "rev-parse", branch], wt)
+
+
+def _prepare_push_gate(project, conn, run_id, provider, task_id, branch, wt,
+                       beat_s, sha):
+    from holophyte.commit_hygiene import strip_attribution
+    from holophyte.note_privacy import private_texts, withhold_history
+    from holophyte.pr.capture_files import untrack_capture_files
+
+    with heartbeat_while(conn, run_id, beat_s):
+        strip_attribution(project, project.path, branch)
+        untrack_capture_files(project, branch)
+        withhold_history(project.path, branch, private_texts(conn, run_id))
+    cleaned = sh(["git", "rev-parse", branch], wt)
+    if cleaned != sha:
+        _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
+                     beat_s, False, cleaned)
+    return cleaned
+
+
 def _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
-                 beat_s, reviewed, sha):
+                 beat_s, synced, sha):
     if not _has_required_checks(project, conn, run_id):
         return
     findings = []
@@ -374,7 +406,7 @@ def _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
         return
     names = ", ".join(finding["path"] for finding in findings)
     report = "\n\n".join(finding["message"] for finding in findings)
-    _fail_gate_verify(conn, run_id, provider, task_id, branch, wt, reviewed,
+    _fail_gate_verify(conn, run_id, provider, task_id, branch, wt, synced,
                       sha, f"required check {names}", report,
                       f"; {findings[0]['title']}")
 
