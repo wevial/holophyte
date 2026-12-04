@@ -363,8 +363,16 @@ class UnrecordedRunTests(StageQueries, LoopFixture):
         return self.walked()
 
     def test_a_head_naming_a_missing_ref_at_verify_runs_as_unrecorded(self):
+        real_guarded = holophyte.stages.record.guarded
+
+        def refuse_stage_recording(conn, run_id, write, fn, **extra):
+            if write in {"open_stage", "close_stage", "skip_stage",
+                         "stage_head", "stage_read"}:
+                return holophyte.stages.record.REFUSED
+            return real_guarded(conn, run_id, write, fn, **extra)
+
         with patch.object(holophyte.stages.record, "guarded",
-                          return_value=holophyte.stages.record.REFUSED):
+                          side_effect=refuse_stage_recording):
             unrecorded = self.lost_head_run()
         self.fresh_fixture()
 

@@ -667,26 +667,44 @@ class ReviewLoopTests(unittest.TestCase):
             self.git("commit", "-q", "-m", f"work {n}", cwd=cwd)
             return f"committed work {n}"
 
+        import store
+        import store.tickets
+        self._store_seq = getattr(self, "_store_seq", 0) + 1
         with patch.object(holophyte.loop.implement, "agent", fake_agent), \
                 patch.object(holophyte.loop.review_round, "agent", fake_agent), \
                 patch.object(holophyte.loop.adjudicate, "agent", fake_agent):
-            try:
-                return holophyte.loop.pipeline.run_task(self.project, {
+            with store.open(
+                str(self.project.holo_dir / f"store-{self._store_seq}.db")
+            ) as conn:
+                project_id = store.tickets.ensure_project(
+                    conn, "team", self.target)
+                ticket = {
                     "id": "KO-116", "title": "add a thing",
                     "verify": "echo ok", "budget_min": budget_min,
                     "contracts": [], **task,
-                }, provider=self.linear)
-            except holophyte.loop.gates.RunFailure:
-                # run_task's failure exits raise so their reasons reach the
-                # close-out; a direct call answers False the way main() does.
-                return False
+                }
+                ticket_id = store.tickets.mirror_ticket(
+                    conn, project_id, linear_issue_id=ticket["id"],
+                    linear_identifier=ticket["id"], title=ticket["title"],
+                    acceptance_criteria=ticket.get("criteria") or [],
+                    verification_commands=[ticket["verify"]],
+                    time_box_ms=budget_min * 60_000)
+                run_id = store.claim(conn, project_id, ticket_id)
+                try:
+                    return holophyte.loop.pipeline.run_task(
+                        self.project, ticket, conn=conn, run_id=run_id,
+                        provider=self.linear)
+                except holophyte.loop.gates.RunFailure:
+                    # run_task's failure exits raise so their reasons reach the
+                    # close-out; a direct call answers False the way main() does.
+                    return False
 
     def records(self):
         """The run's records as the ticket archive holds them.
 
         Linear, not FINDINGS.md: that file is rendered from the store's rows
         at close-out (`tests/test_wiring_findings.py`), and these tests drive
-        `run_task()` without a store.
+        `run_task()` directly without close-out.
         """
         return "\n".join(body for _, body in self.linear.comments)
 
@@ -766,14 +784,13 @@ class ReviewLoopTests(unittest.TestCase):
 
         self.assertTrue(merged)
         # Round 2's findings buy a third implementer turn, and the verify gate
-        # runs over that fix commit before the adjudicator is dispatched; each
-        # fix turn's self-check verifies its head first.
+        # runs over each commit before the next review or adjudication turn;
+        # a recorded pass at the same head is reused by later checks.
         self.assertEqual(self.events, [
             "implement",
             "verify", "review", "implement",
-            "verify", "verify", "review", "implement",
-            "verify", "verify", "adjudicate",
-            "verify",  # pre-merge
+            "verify", "review", "implement",
+            "verify", "adjudicate",
         ])
 
     def test_terminal_pass_merges_and_leaves_the_linear_state_alone(self):
@@ -782,7 +799,7 @@ class ReviewLoopTests(unittest.TestCase):
         Ticket status lives in the store and is projected onto Linear by
         `main()` through `mirror_push()`, so a run that merges makes no state
         call of its own — a direct one here would be a second writer of the
-        same fact, from a frame with no store to be right about."""
+        same fact."""
         merged = self.run_task("VERDICT: REQUEST_CHANGES",
                                "VERDICT: REQUEST_CHANGES",
                                "VERDICT: PASS")
