@@ -1,6 +1,6 @@
 import { useContext } from "react";
 import { fetchConfig, pathMatchesPath, TRACKED_TREE_PATH } from "../lib/config";
-import { keepPreviousData, useQueries, useQuery } from "@tanstack/react-query";
+import { keepPreviousData, type QueryClient, useQueries, useQuery } from "@tanstack/react-query";
 import type { z } from "zod";
 import type { ReadinessMap } from "../lib/attention";
 import { SHIPPED_PAGE } from "../hooks/useShipped";
@@ -496,6 +496,27 @@ async function shippedSince(fetch: Fetch, base: string, since: number): Promise<
   }
 }
 
+function mergedSinceQuery(base: string, since: number, fetch: Fetch) {
+  return {
+    queryKey: [...routeKey(base, shippedUrl("", WEEK_PAGE)), since] as const,
+    queryFn: () => shippedSince(fetch, base, since),
+    staleTime: POLL_INTERVAL_MS,
+  };
+}
+
+/** Warm `useMergedSince`'s queries for `since` on each status-answering host. */
+export function prefetchMergedSince(
+  client: QueryClient,
+  hosts: HostRecord<PollBodies>[],
+  since: number | null,
+  fetch: Fetch,
+): void {
+  if (since == null) return;
+  for (const host of hosts) {
+    if (host.status != null) void client.prefetchQuery(mergedSinceQuery(host.base, since, fetch));
+  }
+}
+
 /** Every status-answering host's merges at or after `since`, newest first;
  *  a host without `/shipped`, or whose read failed, adds none. Idle when
  *  `since` is null. */
@@ -505,13 +526,10 @@ export function useMergedSince(
   fetch: Fetch,
 ): { rows: ShippedRow[]; settled: boolean } {
   const asked = since == null ? [] : hosts.filter((host) => host.status != null);
-  const path = shippedUrl("", WEEK_PAGE);
   const results = useQueries({
     queries: asked.map((host) => ({
-      queryKey: [...routeKey(host.base, path), since],
-      queryFn: () => shippedSince(fetch, host.base, since!),
+      ...mergedSinceQuery(host.base, since!, fetch),
       refetchInterval: POLL_INTERVAL_MS,
-      staleTime: POLL_INTERVAL_MS,
     })),
   });
   if (since == null) return { rows: [], settled: false };
