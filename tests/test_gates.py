@@ -554,7 +554,7 @@ class ImportingTestsTests(unittest.TestCase):
             'def helper():\n    if True:\n        return 1\n  return 2\n'))
         self.write("tests/test_a.py", (
             'def helper():\n    if True:\n        return 1\n  return 2\n\n\n'
-            'from pkg.a import (\n    VALUE,\n)\n'))
+            'from pkg import (\n    a,\n)\n'))
         self.onto_main()
         self.change_a("1  # touched")
         ok, out = self.gate()
@@ -594,13 +594,13 @@ class ImportingTestsTests(unittest.TestCase):
         cases = (
             ("dedent_on_from",
              'def helper():\n    if True:\n        return 1\n'
-             '  from pkg.a import (\n    VALUE,\n)\n',
+             '  from pkg import (\n    a,\n)\n',
              "IndentationError"),
             ("unterminated_string",
-             'BROKEN = "unterminated\nfrom pkg.a import (\n    VALUE,\n)\n',
+             'BROKEN = "unterminated\nfrom pkg import (\n    a,\n)\n',
              "SyntaxError"),
             ("broken_triple_fstring",
-             'BROKEN = f"""\n}\n"""\nfrom pkg.a import (\n    VALUE,\n)\n',
+             'BROKEN = f"""\n}\n"""\nfrom pkg import (\n    a,\n)\n',
              "SyntaxError"),
             ("fstring_then_multiline_string",
              'DOC = f"}" """\nhello\n"""\nfrom pkg import (\n    a,\n)\n',
@@ -876,6 +876,76 @@ class ImportingTestsTests(unittest.TestCase):
                 self.assertFalse(ok, out)
                 self.assertIn(f"FAILED: {path} imports a changed module", out)
                 self.assertIn("FAIL: test_value", out)
+
+    def test_unicode_escape_line_shifts_preserve_unreached_fallback_and_skip_quoted(
+            self):
+        (self.wt / "tests/test_00_unicode_escape_quoted_expanded.py").write_bytes(
+            b'# coding: unicode_escape\n'
+            b'X = """a\\nb\\nc"""\n'
+            b'DOC = """\n'
+            b'from pkg.a import (\n'
+            b'    VALUE,\n'
+            b')\n'
+            b'"""\n'
+        )
+        (self.wt / "tests/test_00_unicode_escape_quoted_collapsed.py").write_bytes(
+            b'# coding: unicode_escape\n'
+            b'X = "a\\\n'
+            b'b\\\n'
+            b'c\\\n'
+            b'd\\\n'
+            b'e"\n'
+            b'DOC = """\n'
+            b'from pkg.a import (\n'
+            b'    VALUE,\n'
+            b')\n'
+            b'"""\n'
+        )
+        (self.wt / "tests/test_a.py").write_bytes(
+            b'# coding: unicode_escape\n'
+            b'X = """a\\nb\\nc"""\n'
+            b'DOC = """\n'
+            b'from pkg.a import (\n'
+            b'    VALUE,\n'
+            b')\n'
+        )
+        self.onto_main()
+        self.change_a("1  # touched")
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+        self.assertNotIn("test_00_unicode_escape_", out)
+        self.assertIn("SyntaxError", out)
+
+    def test_moving_head_after_grep_still_reads_the_searched_commits_blobs(self):
+        self.add_test("test_a", "a", import_stmt="from pkg import (\n    a,\n)")
+        self.onto_main()
+        self.change_a(2)
+        self.git("checkout", "-q", "-b", "next_commit")
+        self.write("tests/test_a.py", "import unittest\n")
+        self.git("commit", "-q", "-am", "drop importer on next commit")
+        moved_to = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=self.wt, text=True).strip()
+        self.git("checkout", "-q", "task")
+
+        real_run = subprocess.run
+        moved = False
+
+        def move_head_after_grep(*args, **kwargs):
+            nonlocal moved
+            result = real_run(*args, **kwargs)
+            if not moved and args and args[0][:2] == ["git", "grep"]:
+                moved = True
+                real_run(["git", "update-ref", "HEAD", moved_to],
+                         cwd=self.wt, check=True, capture_output=True)
+            return result
+
+        with patch.object(subprocess, "run", side_effect=move_head_after_grep):
+            ok, out = self.gate()
+        self.assertTrue(moved)
+        self.assertFalse(ok, out)
+        self.assertEqual(set(self.ran()), {"test_a", "test_unrelated"})
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
 
 
 class MergeLockTests(unittest.TestCase):

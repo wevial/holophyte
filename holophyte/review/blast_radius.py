@@ -1,4 +1,5 @@
 """A review round's blast-radius tier: set from the diff, raised, never lowered."""
+import codecs
 import fnmatch
 import io
 import json
@@ -136,13 +137,28 @@ def _open_from_module(line):
     return parts[0] if ")" not in parts[1].split("#", 1)[0] else None
 
 
+def _decode_chunks(data, encoding):
+    b" ".decode(encoding, "replace")
+    decoder = codecs.getincrementaldecoder(encoding)("replace")
+    parts = data.split(b"\n")
+    chunks = [part + b"\n" for part in parts[:-1]]
+    if parts[-1]:
+        chunks.append(parts[-1])
+    last = len(chunks) - 1
+    return [
+        decoder.decode(chunk, final=index == last)
+        .encode("utf-8", "replace").decode("utf-8")
+        .replace("\x00", " ")
+        for index, chunk in enumerate(chunks)
+    ]
+
+
 def _decode_blob(data):
     try:
         encoding, _ = tokenize.detect_encoding(iter(data.splitlines(True)).__next__)
-        text = data.decode(encoding, "replace")
-    except (SyntaxError, LookupError, UnicodeError):
-        text = data.decode("utf-8-sig", "replace")
-    return text.encode("utf-8", "replace").decode("utf-8")
+        return _decode_chunks(data, encoding)
+    except (SyntaxError, LookupError, UnicodeError, TypeError):
+        return _decode_chunks(data, "utf-8-sig")
 
 
 def _read_blobs(root, sha, paths):
@@ -165,12 +181,21 @@ def _read_blobs(root, sha, paths):
             pos += size + 1
 
 
-def _source_lines(text):
-    lines, lf_start = [], {}
-    for lf_lineno, raw_line in enumerate(
-            io.StringIO(text.replace("\x00", " "), newline="\n"), 1):
-        lf_start[lf_lineno] = len(lines) + 1
-        lines.extend(io.StringIO(raw_line, newline=None))
+def _source_lines(pieces):
+    lines = list(io.StringIO("".join(pieces), newline=None))
+    lf_start, line_no, col, prev_cr = {}, 1, 0, False
+    for lf_lineno, piece in enumerate(pieces, 1):
+        lf_start[lf_lineno] = (line_no, col)
+        if not piece:
+            continue
+        rest = piece[1:] if prev_cr and piece.startswith("\n") else piece
+        breaks = rest.count("\n") + rest.count("\r") - rest.count("\r\n")
+        if breaks:
+            line_no += breaks
+            col = len(rest) - max(rest.rfind("\n"), rest.rfind("\r")) - 1
+        else:
+            col += len(rest)
+        prev_cr = rest.endswith("\r") if rest else False
     return lines, lf_start
 
 
@@ -301,11 +326,17 @@ def _record_reached(reached, offset, col, prefix, token, fstrings):
             or (fstrings and token.type not in _STRING_TOKENS)):
         return
     start_line = offset + token.start[0]
-    end_line = offset + token.end[0] - (
-        token.end[1] == 0 and token.end[0] > token.start[0])
+    trailing = token.end[1] == 0 and token.end[0] > token.start[0]
+    end_line = offset + token.end[0] - trailing
     if (col or prefix) and token.start[0] == 1:
         start_line += 1
-    reached.update(range(start_line, end_line + 1))
+    if start_line > end_line:
+        return
+    for lineno in range(start_line, end_line):
+        reached[lineno] = float("inf")
+    end_col = (float("inf") if trailing
+               else _file_pos(offset, col, len(prefix), *token.end)[1])
+    reached[end_line] = max(reached.get(end_line, 0), end_col)
 
 
 def _scan_imports(lines, offset, col, prefix, found, reached):
@@ -341,7 +372,7 @@ def _scan_imports(lines, offset, col, prefix, found, reached):
 
 
 def _import_lines(lines):
-    found, reached, offset, col, prefix = set(), set(), 0, 0, ""
+    found, reached, offset, col, prefix = set(), {}, 0, 0, ""
     while offset < len(lines):
         offset, col, prefix = _scan_imports(
             lines, offset, col, prefix, found, reached)
@@ -382,9 +413,16 @@ def _scan_grep_record(record, modules, targets, found, pending):
             pending.setdefault(source, {})
 
 
+def _pin_revision(root, sha):
+    return subprocess.run(
+        ["git", "rev-parse", "--verify", "--end-of-options", f"{sha}^{{tree}}"],
+        cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+
+
 def importers(root, sha, modules):
+    rev = _pin_revision(root, sha)
     run = subprocess.run(
-        ["git", "grep", "-z", "-n", "-I", "-E", "-e", IMPORT_LINE, sha, "--", "*.py"],
+        ["git", "grep", "-z", "-n", "-I", "-E", "-e", IMPORT_LINE, rev, "--", "*.py"],
         cwd=root, capture_output=True)
     if run.returncode not in (0, 1):
         raise subprocess.CalledProcessError(run.returncode, run.args,
@@ -395,15 +433,16 @@ def importers(root, sha, modules):
     pending = {}
     for record in run.stdout.split(b"\n"):
         _scan_grep_record(record, modules, targets, found, pending)
-    for source, text in _read_blobs(root, sha, pending):
-        lines, lf_start = _source_lines(text)
+    for source, pieces in _read_blobs(root, rev, pending):
+        lines, lf_start = _source_lines(pieces)
         found_lines, reached = _import_lines(lines)
         for lineno in found_lines:
             line = lines[lineno - 1].rstrip("\n")
             stmt = _statement(lines, lineno) if _open_from_module(line) else line
             _record_imports(found, modules, imported(stmt, source), source)
         for lf_lineno, names in pending[source].items():
-            if lf_start.get(lf_lineno) not in reached:
+            pos = lf_start.get(lf_lineno)
+            if pos is None or reached.get(pos[0], 0) <= pos[1]:
                 _record_imports(found, modules, names, source)
     return found
 
