@@ -329,7 +329,8 @@ def restart_daemon(home, body):
 
 def _request_scope(scope):
     return project_scope(
-        None if scope.project is None else scope.project.config_path)
+        None if scope is None or scope.project is None
+        else scope.project.config_path)
 
 
 class HostHandler(StatusHandler):
@@ -397,25 +398,20 @@ class HostHandler(StatusHandler):
         except (Exception, SystemExit) as bad:
             self.answer(*self.failure(scope, path, bad))
 
-    def _post_project(self, scope, path):
-        board = post_path(path)
-        if board is not None:
-            return post_ticket(self, scope, path, *board)
-        if path in MACHINE_ONLY and self.server.actions \
-                and not self.admitted(self.server.write_token):
-            return self.answer(401, {})
-        return self.post(scope, path)
-
     def do_POST(self):
         found = self.route(urlsplit(self.path).path)
         if found is None:
             return
         scope, path = found
         if scope is not None:
-            if path in UNSCOPED_POSTS:
-                return self._post_project(scope, path)
-            with _request_scope(scope):
-                return self._post_project(scope, path)
+            with _request_scope(None if path in UNSCOPED_POSTS else scope):
+                board = post_path(path)
+                if board is not None:
+                    return post_ticket(self, scope, path, *board)
+                if path in MACHINE_ONLY and self.server.actions \
+                        and not self.admitted(self.server.write_token):
+                    return self.answer(401, {})
+                return self.post(scope, path)
         if not path.startswith(ACTIONS_PREFIX):
             return self.refuse()
         server = self.server

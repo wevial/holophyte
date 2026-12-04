@@ -356,21 +356,15 @@ def _normalized_values(values):
 
 
 def _document_private_patterns(document):
-    if not isinstance(document, dict):
-        return ()
-    merge = document.get("merge")
-    if not isinstance(merge, dict):
-        return ()
-    patterns = merge.get("private_patterns")
-    if not isinstance(patterns, (list, tuple)):
-        return ()
-    return tuple(p for p in patterns if isinstance(p, str))
+    merge = document.get("merge") if isinstance(document, dict) else None
+    patterns = merge.get("private_patterns") if isinstance(merge, dict) else ()
+    return (tuple(p for p in patterns if isinstance(p, str))
+            if isinstance(patterns, (list, tuple)) else ())
 
 
 def _active_values():
     with _environment_lock:
-        shared = _environment_values | frozenset(_process_held_counts)
-    return shared | _held_values.get()
+        return _environment_values.union(_process_held_counts, _held_values.get())
 
 
 @contextlib.contextmanager
@@ -448,11 +442,10 @@ def known_secrets(document, environ=None):
     patterns = _normalized_values(_document_private_patterns(document))
     scope = _project_scope.get()
     with _environment_lock:
-        shared = _environment_values | frozenset(_process_held_counts)
-        scoped = frozenset(_project_values.get(scope, ()))
-        own_held = patterns & frozenset(_held_counts)
-    return (frozenset(v for v in values if v.strip())
-            | shared | scoped | _held_values.get() | own_held)
+        held = _environment_values.union(
+            _process_held_counts, _project_values.get(scope, ()),
+            patterns.intersection(_held_counts), _held_values.get())
+    return frozenset(v for v in values if v.strip()) | held
 
 
 _SECRETS_SEEN = {}
@@ -473,8 +466,7 @@ def seen_secrets(config_path):
 
 def redact_prose(text, secrets=(), *, assignments=True):
     """Outbound payloads disable assignment matching to preserve unrelated links."""
-    values = _active_values() | frozenset(v for v in secrets if v)
-    text = _replace_values(text, values)
+    text = _replace_values(text, _active_values().union(v for v in secrets if v))
     return (PROSE_PAIR.sub(lambda m: m.group(1) + REDACTED, text)
             if assignments else text)
 
