@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import type { Fetch } from "../../src/lib/poll";
+import { BAND_HEIGHT_PX } from "../../src/app/components/Haze";
 import { consoleQueryClient } from "../../src/app/fleet";
 import { ConsoleApp } from "../../src/app/router";
 import type { ShippedRow, Status } from "../../src/lib/contract.gen";
@@ -26,6 +27,7 @@ beforeAll(() => happyDOM.setURL(`${DEMO}/`));
 afterAll(() => happyDOM.setURL("about:blank"));
 afterEach(() => {
   cleanup();
+  localStorage.clear();
   window.location.hash = "";
 });
 
@@ -577,4 +579,39 @@ test("Merged's header wraps its overflow link and range control, and merge rows 
   expect(classes(ticket)).toEqual(expect.arrayContaining(["max-[720px]:hidden", "@max-[400px]:hidden"]));
   const meta = row.querySelector("time")!.parentElement!;
   expect(classes(meta)).toEqual(expect.arrayContaining(["@max-[400px]:col-start-2", "@max-[400px]:flex-wrap"]));
+});
+
+const weekContainer = () => within(column("landed")).getByRole("heading", { name: "This week" }).closest("[data-week]")!.parentElement!;
+
+test("with the header effect set to Lava, the week-chart container and log column carry the band offset derived from Haze's band height while keeping sticky positioning", async () => {
+  localStorage.setItem("holophyte.next.effect", "lava");
+  await mount("#/", fleet({ items: [], runs: threeRuns }, { items: [] }));
+
+  const band = screen.getByRole("main").querySelector<HTMLElement>("[data-haze]")!;
+  const page = column("now").parentElement!.parentElement!;
+  const weekWrap = weekContainer();
+  const mergedWrap = within(column("landed")).getByRole("region", { name: "Merged" }).parentElement!;
+  const log = column("log");
+
+  expect(band.style.height).toBe(`${BAND_HEIGHT_PX}px`);
+  expect(classes(band)).not.toContain(`h-[${BAND_HEIGHT_PX}px]`);
+  expect(page.style.getPropertyValue("--band-offset")).toBe(`calc(${BAND_HEIGHT_PX}px - 0.875rem)`);
+  expect(classes(weekWrap)).toEqual(expect.arrayContaining(["min-[1200px]:mt-(--band-offset)", "min-[1200px]:sticky", "min-[1200px]:top-(--column-top)"]));
+  expect(classes(log)).toEqual(expect.arrayContaining(["min-[1200px]:mt-(--band-offset)", "min-[1200px]:sticky", "min-[1200px]:top-(--column-top)"]));
+  expect(classes(column("now"))).not.toContain("min-[1200px]:mt-(--band-offset)");
+  expect(classes(mergedWrap)).not.toContain("min-[1200px]:mt-(--band-offset)");
+});
+
+test("with the header effect set to none, neither the week-chart container nor the log column carries the band offset", async () => {
+  localStorage.setItem("holophyte.next.effect", "none");
+  await mount("#/", fleet({ items: [], runs: threeRuns }, { items: [] }));
+
+  const page = column("now").parentElement!.parentElement!;
+  const weekWrap = weekContainer();
+  const log = column("log");
+
+  expect(screen.getByRole("main").querySelector("[data-haze]")).toBeNull();
+  expect(page.style.getPropertyValue("--band-offset")).toBe("");
+  expect(classes(weekWrap).some((name) => name.includes("--band-offset"))).toBe(false);
+  expect(classes(log).some((name) => name.includes("--band-offset"))).toBe(false);
 });
