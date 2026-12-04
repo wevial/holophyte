@@ -237,6 +237,42 @@ class DeliveryTests(LiveSteerFixture):
             "SELECT text FROM ledger WHERE kind = 'failure'")
         self.assertIn("lint", failure_text)
 
+    def test_a_main_tag_at_steered_head_cannot_skip_a_path_filtered_gate_check(self):
+        self.configure(check_table(
+            "lint", "implement", ["! grep -q BROKEN app.txt"], "required",
+            paths=["app.txt"]))
+        test = self
+
+        class TaggedSteer(Commit):
+            def play(self, cwd, turn):
+                reply = super().play(cwd, turn)
+                test.git("tag", "main", "HEAD", cwd=cwd)
+                return reply
+
+        fake, _ = self.loop(
+            Commit("the thing", path="app.txt"), REQUEST_CHANGES,
+            Commit("the fix", path="app.txt", body="fixed\n"),
+            REQUEST_CHANGES_AGAIN,
+            Steering(self, Commit("the second fix", path="app.txt",
+                                  body="fixed again\n"), "-n", NOTE),
+            TaggedSteer("the steer", path="app.txt", body="BROKEN\n"), PASS)
+
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertEqual(self.git("rev-parse", "refs/heads/main").strip(),
+                         self.base)
+        self.assertFalse((self.target / "app.txt").exists())
+        steered = self.git("rev-parse", f"refs/heads/{BRANCH}").strip()
+        self.assertEqual(fake.turns[-1].candidate_sha, steered)
+        sha, outcome, edge, detail = self.read(
+            "SELECT inputSha, outcome, edge, detail FROM stageAttempts"
+            " WHERE stageId = 'lint' ORDER BY id")[-1]
+        self.assertEqual((sha, outcome, edge), (steered, "fail", "on_fail"))
+        self.assertTrue(json.loads(detail)["gate"])
+        [(failure_text,)] = self.read(
+            "SELECT text FROM ledger WHERE kind = 'failure'")
+        self.assertIn("lint", failure_text)
+
     def test_a_hint_a_steer_turn_carried_reaches_no_later_reviewer_or_adjudicator(self):
         fake, _ = self.loop(
             Steering(self, Commit("the thing", path="app.txt"), "--hint",

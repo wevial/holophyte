@@ -4,7 +4,6 @@ from dataclasses import replace
 
 import store
 import store.read
-from holophyte.agents.review_workspace import cut_base
 from holophyte.babysit.babysitter import _babysit
 from holophyte.board.projection import block_ticket, ledger, merge_drift, mirror_task
 from holophyte.commit_hygiene import strip_attribution
@@ -528,8 +527,9 @@ def _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
     findings, incomplete = [], []
     done = record.checks_guarded(conn, run_id, lambda: findings.extend(
         checks.run_required(project, conn, run_id, beat_s, wt,
-                            cut_base(wt), sha, incomplete=incomplete,
-                            gate=True)))
+                            sh(["git", "merge-base", sha, "refs/heads/main"],
+                               cwd=wt),
+                            sha, incomplete=incomplete, gate=True)))
     stop_if_requested(conn, run_id, "merge_gate")
     after = _head_refs(wt, branch)
     moved = _head_drift(before, after, branch, "required checks")
