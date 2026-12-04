@@ -18,6 +18,14 @@ def shown(path):
     return plain(path) if PLACEHOLDER_RE.search(path) else f"`{path}`"
 
 
+def html_code(text):
+    return (text.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace("`", "&#96;")
+            .replace("{{", "{&#123;")
+            .replace("~~~", "&#126;~~"))
+
+
 def multiline_note(command, why):
     lines = command.split("\n")
     unsafe = (any(_prose_paths(command))
@@ -26,10 +34,12 @@ def multiline_note(command, why):
                          and PLACEHOLDER_RE.search(line))
                      for line in lines))
     if unsafe:
-        quoted = "\n".join(
-            f"  > {escaped}" if (escaped := plain(line).replace("`", "&#96;"))
-            else "  >" for line in lines)
-        return f"- Dropped verify command ({why}):\n{quoted}"
+        escaped = [html_code(line) for line in lines]
+        body = "\n".join(
+            f"  <pre><code>{line}" if index == 0
+            else (f"  {line}" if line else "")
+            for index, line in enumerate(escaped))
+        return f"- Dropped verify command ({why}):\n{body}\n  </code></pre>"
     body = "\n".join(f"  {line}" if line else "" for line in lines)
     return f"- Dropped verify command ({why}):\n  ```\n{body}\n  ```"
 

@@ -5,6 +5,7 @@ repository whose `origin/main` holds the merges and a native board's store.
 Run: python3 -m unittest discover -s tests -p 'test_cli_revert*.py' -v
 """
 import contextlib
+import html
 import io
 import json
 import os
@@ -779,3 +780,105 @@ class RevertCliTests(ConfigTestCase):
                          "removes scripts/check.sh")
         self.assertFalse(any("`" in n and "&lt;" in n for n in parsed.notes),
                          parsed.notes)
+
+    def test_a_verify_command_traversing_a_removed_directory_via_dotdot_is_dropped(
+            self):
+        dropped = "grep -q later helper/../README.md"
+        kept = "grep -q later src/../README.md"
+        self.project_with(
+            ENABLED,
+            {"src/header.py": "broken\n", "helper/only.txt": "x\n"})
+        with contextlib.closing(sqlite3.connect(self.project.store_path)) as conn:
+            conn.execute(
+                "UPDATE tickets SET verificationCommands = ?"
+                " WHERE linearIdentifier = 'NAT-1'",
+                (json.dumps([dropped, kept]),))
+            conn.commit()
+
+        parsed = self.filed_revert()
+
+        self.assertEqual(parsed.verify_commands, [kept])
+        self.assert_note(parsed, dropped, "removes helper")
+        self.run_filed_verify("clone-dotdot")
+        failed = subprocess.run(dropped, shell=True,
+                                cwd=self.root / "clone-dotdot",
+                                capture_output=True)
+        self.assertNotEqual(failed.returncode, 0)
+
+    def test_a_directory_verify_command_tracks_restored_directory_symlinks(self):
+        self.project_with(ENABLED, {"src/header.py": "broken\n"})
+        (self.target / "shared").mkdir()
+        (self.target / "shared/ok.txt").write_text("ok\n")
+        (self.target / "checks").symlink_to("shared")
+        (self.target / "filelink").symlink_to("README.md")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "add symlinks")
+        (self.target / "checks").unlink()
+        (self.target / "filelink").unlink()
+        self.key_sha = self.commit(
+            {"checks/check.txt": "c\n", "filelink/check.txt": "f\n",
+             "tests/test_new.py": "import unittest\n"},
+            "NAT-1: replace symlinks with dirs")
+        self.git("push", "-q", "origin", "main")
+        verify = ["test -d checks/", "test -d filelink/", NEW_TEST]
+        with contextlib.closing(sqlite3.connect(self.project.store_path)) as conn:
+            conn.execute("UPDATE runs SET mergeSha = ? WHERE id = ?",
+                         (self.key_sha, self.runs["NAT-1"]))
+            conn.execute(
+                "UPDATE tickets SET verificationCommands = ?"
+                " WHERE linearIdentifier = 'NAT-1'",
+                (json.dumps(verify),))
+            conn.commit()
+
+        parsed = self.filed_revert()
+
+        self.assertEqual(parsed.verify_commands, ["test -d checks/"])
+        self.assert_note(parsed, "test -d filelink/", "removes filelink")
+        self.assert_note(parsed, NEW_TEST, "removes tests/test_new.py")
+        self.assertFalse(any("removes checks" in n for n in parsed.notes),
+                         parsed.notes)
+        self.run_filed_verify("clone-symlink")
+        clone = self.root / "clone-symlink"
+        self.assertTrue((clone / "checks").is_symlink())
+        self.assertNotEqual(
+            subprocess.run("test -d filelink/", shell=True, cwd=clone,
+                           capture_output=True).returncode, 0)
+
+    def test_a_dropped_heredoc_with_backticked_path_preserves_line_breaks(self):
+        heredoc = (
+            "python3 - <<'EOF'\n"
+            "from pathlib import Path\n"
+            "if True:\n"
+            "    assert Path('scripts/old.sh').exists(),"
+            " 'missing `scripts/old.sh`'\n"
+            "EOF"
+        )
+        self.project_with(
+            ENABLED,
+            {"src/header.py": "broken\n", "scripts/old.sh": "exit 0\n"})
+        self.git("rm", "-q", "scripts/old.sh")
+        self.git("commit", "-q", "-m", "remove scripts/old.sh")
+        self.git("push", "-q", "origin", "main")
+        with contextlib.closing(sqlite3.connect(self.project.store_path)) as conn:
+            conn.execute(
+                "UPDATE tickets SET verificationCommands = ?"
+                " WHERE linearIdentifier = 'NAT-1'",
+                (json.dumps([f"{heredoc}\ngrep -q later README.md"]),))
+            conn.commit()
+
+        parsed = self.filed_revert()
+
+        self.assertEqual(parsed.verify_commands, ["grep -q later README.md"])
+        self.assert_note(parsed, "origin/main no longer has scripts/old.sh")
+        notes = parsed.sections["Implementation notes"]
+        self.assertIn("  <pre><code>", notes)
+        self.assertIn("\n  </code></pre>", notes)
+        inner = notes.split("  <pre><code>", 1)[1].split("\n  </code></pre>", 1)[0]
+        raw_lines = inner.split("\n")
+        decoded = html.unescape("\n".join(
+            raw_lines[:1] + [line[2:] if line.startswith("  ") else line
+                             for line in raw_lines[1:]]))
+        self.assertEqual(decoded, heredoc)
+        checked = subprocess.run(["bash", "-n"], input=decoded, text=True,
+                                 capture_output=True)
+        self.assertEqual(checked.returncode, 0, checked.stderr)

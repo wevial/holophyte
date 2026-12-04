@@ -4,6 +4,8 @@ import os
 import posixpath
 import re
 import subprocess
+from collections import deque
+from functools import lru_cache
 from typing import NamedTuple
 
 from holophyte.tickets.ticket_template import _verify_paths
@@ -16,6 +18,8 @@ OPEN_STATUSES = ("needs_spec", "ready", "in_flight", "blocked_on_deps",
 WORD_END = " \t\n;&|<>()"
 HEREDOC_EOF = re.compile(
     r"warning: here-document at line \d+ delimited by end-of-file")
+DIR_MODES = frozenset(("040000", "160000"))
+MAX_SYMLINKS = 40
 
 
 class Refused(Exception):
@@ -28,6 +32,12 @@ class DroppedVerify(NamedTuple):
     command: str
     path: str
     added: bool
+
+
+class RevertDiff(NamedTuple):
+    added: frozenset
+    deleted: dict
+    replaced: dict
 
 
 class Merge(NamedTuple):
@@ -197,31 +207,161 @@ def path_entries(repo, normalized):
     return [name for name in out.split("\0") if name] if code == 0 else []
 
 
-def drop_verify(repo, command, parts, added, deleted):
-    paths = dict.fromkeys(
-        path for part in parts for path in _verify_paths(part))
-    for path in paths:
-        normalized = posixpath.normpath(path)
-        if normalized == ".":
-            if git(repo, "cat-file", "-e", f"{MAIN}:")[0] != 0:
-                return DroppedVerify(command, normalized, added=False)
+def revert_diff(repo, sha, parents, files):
+    if not parents:
+        return RevertDiff(frozenset(files), {}, {})
+    raw = listed(repo, "diff", "--no-renames", "--raw", "--no-abbrev", "-z",
+                 "--ignore-submodules=none", parents[0], sha)
+    tokens = raw.split("\0")
+    added, deleted, replaced = set(), {}, {}
+    for index in range(0, len(tokens) - 1, 2):
+        old_mode, new_mode, old_oid, new_oid, status = (
+            tokens[index][1:].split(" "))
+        path = tokens[index + 1]
+        if status == "A":
+            added.add(path)
+        elif status == "D":
+            deleted[path] = (old_mode, old_oid)
+        elif status == "T" or (status == "M" and old_mode == "120000"):
+            replaced[path] = (old_mode, old_oid, new_mode, new_oid, status)
+    return RevertDiff(frozenset(added), deleted, replaced)
+
+
+def tree_entry(repo, path):
+    if not path:
+        return (("040000", None)
+                if git(repo, "cat-file", "-e", f"{MAIN}:")[0] == 0 else None)
+    code, out = git(repo, "--literal-pathspecs", "ls-tree", "-z", MAIN, "--",
+                    path)
+    if code != 0 or not out:
+        return None
+    header, _, name = out.split("\0", 1)[0].partition("\t")
+    if name != path:
+        return None
+    parts = header.split(" ")
+    return parts[0], parts[2]
+
+
+def link_target(repo, oid):
+    code, out = git(repo, "cat-file", "blob", oid)
+    return out if code == 0 else None
+
+
+def has_deleted_child(deleted, path):
+    prefix = f"{path}/"
+    return any(entry.startswith(prefix) for entry in deleted)
+
+
+def reverted_replaced(entry, change):
+    old_mode, old_oid, new_mode, new_oid, status = change
+    if status == "T" and entry[0] == new_mode:
+        return old_mode, old_oid
+    if status == "M" and entry == (new_mode, new_oid):
+        return old_mode, old_oid
+    return entry
+
+
+def reverted_dir(repo, path, entry, diff):
+    entries = path_entries(repo, path)
+    if (any(name not in diff.added for name in entries)
+            or has_deleted_child(diff.deleted, path)):
+        return entry
+    return diff.deleted.get(path)
+
+
+def reverted_entry(repo, path, on_main, diff):
+    entry = on_main(path)
+    if not path:
+        return entry
+    if entry is None:
+        return (diff.deleted[path] if path in diff.deleted else
+                ("040000", None) if has_deleted_child(diff.deleted, path)
+                else None)
+    if entry[0] == "040000":
+        return reverted_dir(repo, path, entry, diff)
+    if path in diff.added:
+        return (("040000", None)
+                if has_deleted_child(diff.deleted, path) else None)
+    change = diff.replaced.get(path)
+    return reverted_replaced(entry, change) if change else entry
+
+
+def report_path(candidate, pending, link_origin):
+    if ".." in pending:
+        return candidate
+    if link_origin is not None:
+        return link_origin
+    rest = [part for part in pending if part != "."]
+    return "/".join([candidate, *rest])
+
+
+def resolve_link(read_link, oid, pending, must_be_dir, links):
+    if links >= MAX_SYMLINKS:
+        return None
+    target = read_link(oid)
+    if not target or target.startswith("/"):
+        return None
+    need_dir = must_be_dir or (target.endswith("/") and not pending)
+    pending.extendleft(reversed([part for part in target.split("/") if part]))
+    return need_dir
+
+
+def missing_path(lookup, read_link, raw_path):
+    if lookup("") is None:
+        return "."
+    if raw_path.startswith("/"):
+        return raw_path
+    must_be_dir = raw_path.endswith("/")
+    pending = deque(part for part in raw_path.split("/") if part)
+    current, links, link_origin = [], 0, None
+    while pending:
+        part = pending.popleft()
+        if part == ".":
             continue
-        entries = path_entries(repo, normalized)
-        if not entries:
-            return DroppedVerify(command, normalized, added=False)
-        restored = (normalized not in entries
-                    and any(entry.startswith(f"{normalized}/")
-                            for entry in deleted))
-        if not restored and all(entry in added for entry in entries):
-            return DroppedVerify(command, normalized, added=True)
+        if part == "..":
+            if not current:
+                return link_origin or posixpath.normpath(raw_path)
+            current.pop()
+            continue
+        candidate = "/".join([*current, part])
+        entry = lookup(candidate)
+        if entry is None:
+            return report_path(candidate, pending, link_origin)
+        mode, oid = entry
+        if mode == "120000":
+            origin = report_path(candidate, pending, link_origin)
+            next_dir = resolve_link(read_link, oid, pending, must_be_dir, links)
+            if next_dir is None:
+                return origin
+            must_be_dir, links, link_origin = next_dir, links + 1, origin
+            continue
+        if (pending or must_be_dir) and mode not in DIR_MODES:
+            return report_path(candidate, pending, link_origin)
+        current.append(part)
     return None
 
 
-def filter_verify(repo, raw, added, deleted):
+def drop_verify(command, parts, on_main, on_revert, read_link):
+    paths = dict.fromkeys(
+        path for part in parts for path in _verify_paths(part))
+    for path in paths:
+        if missing := missing_path(on_main, read_link, path):
+            return DroppedVerify(command, missing, added=False)
+        if removed := missing_path(on_revert, read_link, path):
+            return DroppedVerify(command, removed, added=True)
+    return None
+
+
+def filter_verify(repo, raw, diff):
+    read_link = lru_cache(None)(lambda oid: link_target(repo, oid))
+    on_main = lru_cache(None)(lambda path: tree_entry(repo, path))
+    on_revert = lru_cache(None)(
+        lambda path: reverted_entry(repo, path, on_main, diff))
     kept, dropped = [], []
     for item in json.loads(raw or "[]"):
         for command, parts in shell_commands(item):
-            if found := drop_verify(repo, command, parts, added, deleted):
+            if found := drop_verify(command, parts, on_main, on_revert,
+                                    read_link):
                 dropped.append(found)
             else:
                 kept.append(command)
@@ -250,11 +390,8 @@ def merged_run(conn, repo, key):
                       " revert")
     parents = parent_shas(repo, sha)
     files = changed_files(repo, sha, parents=parents)
-    added = set(files if not parents else changed_files(
-        repo, sha, "--diff-filter=A", parents=parents))
-    deleted = set(changed_files(
-        repo, sha, "--diff-filter=D", parents=parents) if parents else ())
-    verify, dropped = filter_verify(repo, ticket[2], added, deleted)
+    diff = revert_diff(repo, sha, parents, files)
+    verify, dropped = filter_verify(repo, ticket[2], diff)
     return Merge(key, ticket[1], run_id, sha, len(parents), files, verify,
                  dropped)
 
