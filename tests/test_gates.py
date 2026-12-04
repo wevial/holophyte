@@ -1189,6 +1189,41 @@ class ImportingTestsTests(unittest.TestCase):
         self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
         self.assertIn("SyntaxError", out)
 
+    def test_unicode_alias_rules_accept_combining_marks_and_skip_invalid_identifiers(
+            self):
+        self.write("pkg/__init__.py", "from\u0301 = 1\n")
+        self.write("tests/test_00_invalid_alias.py", (
+            "from pkg import (\n    a as b\u00b2,\n)\n"))
+        self.add_test("test_a", "a\u0301", import_stmt=(
+            "from pkg import (\n    from\u0301,\n    a as a\u0301,\n)"))
+        self.onto_main()
+        self.change_a(2)
+
+        real_generate_tokens = tokenize.generate_tokens
+
+        def py311_combining_split(readline):
+            for tok in real_generate_tokens(readline):
+                if tok.type == tokenize.NAME and "\u0301" in tok.string:
+                    head, _, tail = tok.string.partition("\u0301")
+                    line, col = tok.start
+                    yield tokenize.TokenInfo(
+                        tokenize.NAME, head, (line, col),
+                        (line, col + len(head)), tok.line)
+                    yield tokenize.TokenInfo(
+                        tokenize.ERRORTOKEN, "\u0301" + tail,
+                        (line, col + len(head)), tok.end, tok.line)
+                else:
+                    yield tok
+
+        with patch.object(tokenize, "generate_tokens",
+                          side_effect=py311_combining_split):
+            ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertEqual(set(self.ran()), {"test_a", "test_unrelated"})
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+        self.assertIn("FAIL: test_value (test_a.T.test_value)", out)
+        self.assertNotIn("test_00_invalid_alias", out)
+
 
 class MergeLockTests(unittest.TestCase):
     def setUp(self):

@@ -43,6 +43,9 @@ OPEN_FROM_RE = re.compile(
     r")import\s*(\(.*)$"
 )
 ASCII_MODULE_RE = re.compile(r"[A-Za-z0-9_.]+")
+_PAREN_TOKEN_RE = re.compile(
+    r"[ \t\f]+|#[^\n]*|\\(?:\n)?|[(),;\n]|[^ \t\f\n#(),;\\]+"
+)
 IMPORT_LINE = (
     b"(^(\xef\xbb\xbf)?|\r)[[:space:]]*"
     b"(import[[:space:]]|from([[:space:]]|\\.))"
@@ -228,57 +231,51 @@ def _imported_from(module, names_text, source):
     return _imported_names(module, _names(names_text), source)
 
 
-def _is_import_ident(tok):
-    return tok.type == tokenize.NAME and not keyword.iskeyword(tok.string)
+def _is_import_ident(text):
+    return text.isidentifier() and not keyword.iskeyword(text)
 
 
 def _step_paren_import(state, tok, names):
-    pair = (tok.type, tok.string)
     if state == "open":
-        return "first" if pair == (tokenize.OP, "(") else None
+        return "first" if tok == "(" else None
     if state in ("first", "comma"):
         if _is_import_ident(tok):
-            names.append(tok.string)
+            names.append(tok)
             return "after_name"
-        return "closed" if state == "comma" and pair == (tokenize.OP, ")") else None
+        return "closed" if state == "comma" and tok == ")" else None
     if state == "alias":
         return "after_alias" if _is_import_ident(tok) else None
-    if pair == (tokenize.OP, ","):
+    if tok == ",":
         return "comma"
-    if pair == (tokenize.OP, ")"):
+    if tok == ")":
         return "closed"
-    if state == "after_name" and pair == (tokenize.NAME, "as"):
+    if state == "after_name" and tok == "as":
         return "alias"
     return None
 
 
+def _paren_line_tokens(line):
+    for match in _PAREN_TOKEN_RE.finditer(line):
+        tok = match.group()
+        if tok[0] not in " \t\f#":
+            yield tok
+
+
 def _parse_paren_names(lines, lineno, first, end):
-    index = lineno - 1
-
-    def readline():
-        nonlocal index
-        if index >= end:
-            return ""
+    names, state, continued = [], "open", False
+    for index in range(lineno - 1, end):
+        continued = False
         line = first if index == lineno - 1 else lines[index]
-        index += 1
-        return line
-
-    names, state = [], "open"
-    try:
-        for tok in tokenize.generate_tokens(readline):
-            if tok.type == tokenize.COMMENT:
-                continue
-            if state == "closed":
-                return (names if tok.type in (tokenize.NEWLINE, tokenize.ENDMARKER)
-                        or (tok.type, tok.string) == (tokenize.OP, ";") else None)
-            if tok.type == tokenize.NL:
-                continue
-            state = _step_paren_import(state, tok, names)
-            if state is None:
-                return None
-    except (tokenize.TokenError, SyntaxError):
-        return None
-    return None
+        for tok in _paren_line_tokens(line):
+            if tok == "\\\n":
+                continued = True
+            elif state == "closed":
+                return names if tok in ("\n", ";") else None
+            elif tok != "\n":
+                state = _step_paren_import(state, tok, names)
+                if state is None:
+                    return None
+    return names if state == "closed" and not continued else None
 
 
 def _statement_imports(lines, lineno, source, limit=None):
@@ -448,7 +445,9 @@ def _scan_imports(lines, offset, col, prefix, found, reached):
                     and token.string in ("from", "import")
                     and not fstrings
                     and not ((col or prefix) and token.start[0] == 1)
-                    and not token.line[:token.start[1]].strip()):
+                    and not token.line[:token.start[1]].strip()
+                    and token.line[token.end[1]:token.end[1] + 1]
+                    in (" ", "\t", "\f", "\\", ".")):
                 found.add(offset + token.start[0])
     except (tokenize.TokenError, SyntaxError) as err:
         return _recover_scan(
