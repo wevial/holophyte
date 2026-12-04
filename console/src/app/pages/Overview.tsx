@@ -1,4 +1,5 @@
 import { useContext, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useHeaderEffect } from "../appearance";
 import { projectColours } from "../dayLog";
@@ -16,9 +17,10 @@ import { STATE_ICONS, TONE_TEXT } from "../components/StateDot";
 import { WeekBars } from "../components/WeekBars";
 import { firstLoadLine, noticeLines, silentHosts, staleConsole, tokenWanted } from "../notices";
 import { useOverview } from "../overview";
-import { dayAfter, localMonday, useDayLedger, useMergedSince, usePeerList } from "../queries";
+import { dayAfter, localMonday, prefetchMergedSince, useDayLedger, useMergedSince, usePeerList } from "../queries";
 import { keepScope, OriginContext, PollDepsContext, useConsolePeers, type ScopeSearch } from "../scope";
 import type { Tone } from "../state";
+import type { ShippedRow } from "../../lib/types";
 
 const MERGED_RANGES = [
   { value: "today", label: "Today", back: null, empty: "Nothing merged yet today." },
@@ -27,6 +29,11 @@ const MERGED_RANGES = [
 ] as const;
 
 type MergedRange = (typeof MERGED_RANGES)[number]["value"];
+
+function rangeSince(range: MergedRange, now: number): number | null {
+  const option = MERGED_RANGES.find((candidate) => candidate.value === range);
+  return option?.back == null ? null : dayAfter(new Date(now), -option.back);
+}
 
 function Glyph({ children, className = "" }: { children: ReactNode; className?: string }) {
   return (
@@ -77,9 +84,10 @@ const COLUMNS = [
 export function Overview() {
   const view = useOverview();
   const deps = useContext(PollDepsContext);
+  const client = useQueryClient();
   const [range, setRange] = useState<MergedRange>("today");
   const picked = MERGED_RANGES.find((option) => option.value === range) ?? MERGED_RANGES[0];
-  const since = picked.back == null ? null : dayAfter(new Date(view.now), -picked.back);
+  const since = rangeSince(picked.value, view.now);
   const log = useDayLedger(view.hosts, view.now, deps);
   const week = useMergedSince(view.hosts, localMonday(view.now), deps.fetch);
   const ranged = useMergedSince(view.hosts, since, deps.fetch);
@@ -98,6 +106,16 @@ export function Overview() {
   const shown = (count: number) => (loaded ? count : undefined);
   const merged = since == null ? view.mergedToday : ranged.rows;
   const mergedReady = since == null || ranged.settled;
+  const displayed = merged.slice(0, SHOWN_MERGES);
+  const lastMerged = useRef<ShippedRow[]>([]);
+  const hostBases = new Set(view.hosts.map((host) => host.base));
+  const kept = !loaded || mergedReady || since == null
+    ? []
+    : lastMerged.current.filter((row) => row.ended_ms >= since && (row.daemon == null || hostBases.has(row.daemon)));
+  const visibleMerged = loaded ? (mergedReady ? displayed : kept) : [];
+  useLayoutEffect(() => {
+    lastMerged.current = visibleMerged;
+  }, [visibleMerged]);
   const mergedCount = mergedReady ? shown(merged.length) : undefined;
   const more = merged.length - SHOWN_MERGES;
   const { effect } = useHeaderEffect();
@@ -172,6 +190,7 @@ export function Overview() {
             <Section
               label="Merged"
               count={mergedCount}
+              keepBody={kept.length > 0}
               empty={picked.empty}
               aside={(
                 <>
@@ -180,11 +199,11 @@ export function Overview() {
                       {more} more <span aria-hidden="true">→</span>
                     </Link>
                   )}
-                  <Segmented label="Merged range" options={MERGED_RANGES} value={range} onPick={setRange} />
+                  <Segmented label="Merged range" options={MERGED_RANGES} value={range} onPick={setRange} onPreview={(option) => prefetchMergedSince(client, view.hosts, rangeSince(option, view.now), deps.fetch)} />
                 </>
               )}
             >
-              <MergedRows rows={merged.slice(0, SHOWN_MERGES)} colours={colours} now={view.now} />
+              <MergedRows rows={visibleMerged} colours={colours} now={view.now} />
             </Section>
           </div>
         </div>

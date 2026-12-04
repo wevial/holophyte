@@ -1,7 +1,7 @@
-import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, setSystemTime, test } from "bun:test";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { QueryClientProvider } from "@tanstack/react-query";
-import type { Fetch } from "../../src/lib/poll";
+import { onlineManager, QueryClientProvider } from "@tanstack/react-query";
+import { POLL_INTERVAL_MS, type Fetch } from "../../src/lib/poll";
 import { BAND_HEIGHT_PX } from "../../src/app/components/Haze";
 import { consoleQueryClient } from "../../src/app/fleet";
 import { ConsoleApp } from "../../src/app/router";
@@ -26,6 +26,8 @@ const happyDOM = (window as unknown as { happyDOM: { setURL: (url: string) => vo
 beforeAll(() => happyDOM.setURL(`${DEMO}/`));
 afterAll(() => happyDOM.setURL("about:blank"));
 afterEach(() => {
+  onlineManager.setOnline(true);
+  setSystemTime();
   cleanup();
   localStorage.clear();
   window.location.hash = "";
@@ -269,12 +271,14 @@ async function mountWeek(hash: string, fetchImpl: Fetch, now = WEDNESDAY) {
   window.location.hash = hash;
   const fake = fakeDeps(fetchImpl);
   fake.clock.now = now;
+  const client = consoleQueryClient();
   render(
-    <QueryClientProvider client={consoleQueryClient()}>
+    <QueryClientProvider client={client}>
       <ConsoleApp base={DEMO} pollDeps={fake.deps} />
     </QueryClientProvider>,
   );
   for (let round = 0; round < 6; round += 1) await act(settle);
+  return { client };
 }
 
 const weekTotal = () => within(screen.getByRole("heading", { name: "This week" }).parentElement!).getByText(/merged$/).textContent;
@@ -579,6 +583,256 @@ test("Merged's header wraps its overflow link and range control, and merge rows 
   expect(classes(ticket)).toEqual(expect.arrayContaining(["max-[720px]:hidden", "@max-[400px]:hidden"]));
   const meta = row.querySelector("time")!.parentElement!;
   expect(classes(meta)).toEqual(expect.arrayContaining(["@max-[400px]:col-start-2", "@max-[400px]:flex-wrap"]));
+});
+
+function gatedWeekFleet(pages: Record<string, ShippedRow[][]>) {
+  const base = weekFleet(pages);
+  let holding = false;
+  let heldHost: string | null = null;
+  const pending: (() => void)[] = [];
+  return {
+    fetchImpl: async (url: string, init?: RequestInit) => {
+      const response = base(url, init);
+      if (holding && url.includes("/shipped?limit=200") && (heldHost == null || url.startsWith(`${heldHost}/`))) {
+        await new Promise<void>((resolve) => pending.push(resolve));
+      }
+      return response;
+    },
+    hold: (host?: string) => {
+      holding = true;
+      heldHost = host ?? null;
+    },
+    release: async () => {
+      holding = false;
+      heldHost = null;
+      while (pending.length > 0) pending.shift()!();
+      for (let round = 0; round < 6; round += 1) await act(settle);
+    },
+  };
+}
+
+test("picking 2d keeps Today's rows listed until the 2d fetch answers, hiding the count and overflow link until it settles", async () => {
+  const gate = gatedWeekFleet({
+    [DEMO]: [[merged(30, "HOLO-30", on(14, 14, 5))]],
+    [WRITER]: [[
+      merged(19, "CROTON-19", on(13, 16, 30)),
+      merged(18, "CROTON-18", on(13, 15, 0)),
+      merged(17, "CROTON-17", on(13, 14, 0)),
+      merged(16, "CROTON-16", on(13, 13, 0)),
+    ]],
+  });
+  await mountWeek("#/", gate.fetchImpl);
+  expect(mergedTickets()).toEqual(["HOLO-30"]);
+  expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("1");
+
+  gate.hold(DEMO);
+  await pickMergedRange("2d");
+  expect(mergedTickets()).toEqual(["HOLO-30"]);
+  expect(within(mergedRegion()).queryByText("Nothing merged in the last 2 days.")).toBeNull();
+  expect(mergedRegion().querySelector("[data-count]")).toBeNull();
+  expect(within(mergedRegion()).queryByRole("link", { name: /more$/ })?.textContent ?? null).toBeNull();
+
+  await gate.release();
+  expect(mergedTickets()).toEqual(["HOLO-30", "CROTON-19", "CROTON-18"]);
+  expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("5");
+  expect(within(mergedRegion()).getByRole("link", { name: "2 more" })).toBeTruthy();
+});
+
+test("switching from 7d to 2d while the 2d fetch is pending keeps only the listed rows inside the 2d window", async () => {
+  const gate = gatedWeekFleet({
+    [DEMO]: [[
+      merged(30, "HOLO-30", on(14, 14, 5)),
+      merged(25, "HOLO-25", on(12, 23, 59)),
+    ]],
+    [WRITER]: [[merged(19, "CROTON-19", on(13, 0, 0))]],
+  });
+  await mountWeek("#/", gate.fetchImpl);
+  await pickMergedRange("7d");
+  expect(mergedTickets()).toEqual(["HOLO-30", "CROTON-19", "HOLO-25"]);
+  expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("3");
+
+  gate.hold();
+  await pickMergedRange("2d");
+  expect(mergedTickets()).toEqual(["HOLO-30", "CROTON-19"]);
+  expect(mergedRegion().querySelector("[data-count]")).toBeNull();
+  expect(within(mergedRegion()).queryByText("Nothing merged in the last 2 days.")).toBeNull();
+
+  await gate.release();
+  expect(mergedTickets()).toEqual(["HOLO-30", "CROTON-19"]);
+  expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("2");
+});
+
+test("switching project scope while a range fetch is pending does not reveal rows that were below the three-row limit", async () => {
+  const gate = gatedWeekFleet({
+    [DEMO]: [[
+      merged(30, "HOLO-30", on(14, 14, 5)),
+      merged(29, "HOLO-29", on(13, 16, 0)),
+      merged(28, "HOLO-28", on(13, 15, 0)),
+    ]],
+    [WRITER]: [[merged(19, "CROTON-19", on(13, 14, 0))]],
+  });
+  await mountWeek("#/", gate.fetchImpl);
+  await pickMergedRange("7d");
+  expect(mergedTickets()).toEqual(["HOLO-30", "HOLO-29", "HOLO-28"]);
+
+  gate.hold();
+  await pickMergedRange("2d");
+  expect(mergedTickets()).toEqual(["HOLO-30", "HOLO-29", "HOLO-28"]);
+
+  fireEvent.click(screen.getByRole("button", { name: /Switch project$/ }));
+  await act(settle);
+  fireEvent.click(screen.getByRole("option", { name: "croton" }));
+  for (let round = 0; round < 6; round += 1) await act(settle);
+  expect(mergedTickets()).toEqual([]);
+  expect(mergedRegion().querySelector("[data-count]")).toBeNull();
+  expect(within(mergedRegion()).queryByText("Nothing merged in the last 2 days.")).toBeNull();
+
+  await gate.release();
+  expect(mergedTickets()).toEqual(["CROTON-19"]);
+  expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("1");
+});
+
+test("revisiting a stale, empty 2d range from Today or 7d keeps the filtered visible rows while the refresh is pending", async () => {
+  for (const from of ["Today", "7d"] as const) {
+    const demoRows: ShippedRow[] = [merged(25, "HOLO-25", on(11, 10, 0))];
+    const gate = gatedWeekFleet({ [DEMO]: [demoRows] });
+    const { client } = await mountWeek("#/", gate.fetchImpl);
+
+    await pickMergedRange("2d");
+    expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("0");
+    expect(within(mergedRegion()).getByText("Nothing merged in the last 2 days.")).toBeTruthy();
+
+    await pickMergedRange(from);
+    demoRows.unshift(merged(30, "HOLO-30", on(14, 14, 5)));
+    setSystemTime(new Date(Date.now() + POLL_INTERVAL_MS + 1000));
+    await act(() => client.refetchQueries({ queryKey: ["route", DEMO, from === "Today" ? "/shipped?limit=50" : "/shipped?limit=200"], type: "active" }));
+    for (let round = 0; round < 4; round += 1) await act(settle);
+    expect(mergedTickets()).toEqual(from === "Today" ? ["HOLO-30"] : ["HOLO-30", "HOLO-25"]);
+
+    gate.hold();
+    await pickMergedRange("2d");
+    expect(mergedTickets()).toEqual(["HOLO-30"]);
+    expect(mergedRegion().querySelector("[data-count]")).toBeNull();
+    expect(within(mergedRegion()).queryByText("Nothing merged in the last 2 days.")).toBeNull();
+
+    await gate.release();
+    expect(mergedTickets()).toEqual(["HOLO-30"]);
+    expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("1");
+
+    setSystemTime();
+    cleanup();
+  }
+});
+
+test("revisiting a stale, empty 2d range from Today or 7d while offline keeps the filtered visible rows while paused and until the resumed request answers", async () => {
+  for (const from of ["Today", "7d"] as const) {
+    const demoRows: ShippedRow[] = [merged(25, "HOLO-25", on(11, 10, 0))];
+    const gate = gatedWeekFleet({ [DEMO]: [demoRows] });
+    const { client } = await mountWeek("#/", gate.fetchImpl);
+
+    await pickMergedRange("2d");
+    expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("0");
+    expect(within(mergedRegion()).getByText("Nothing merged in the last 2 days.")).toBeTruthy();
+
+    await pickMergedRange(from);
+    demoRows.unshift(merged(30, "HOLO-30", on(14, 14, 5)));
+    setSystemTime(new Date(Date.now() + POLL_INTERVAL_MS + 1000));
+    await act(() => client.refetchQueries({ queryKey: ["route", DEMO, from === "Today" ? "/shipped?limit=50" : "/shipped?limit=200"], type: "active" }));
+    for (let round = 0; round < 4; round += 1) await act(settle);
+    expect(mergedTickets()).toEqual(from === "Today" ? ["HOLO-30"] : ["HOLO-30", "HOLO-25"]);
+
+    await act(async () => void onlineManager.setOnline(false));
+    await pickMergedRange("2d");
+    expect(mergedTickets()).toEqual(["HOLO-30"]);
+    expect(mergedRegion().querySelector("[data-count]")).toBeNull();
+    expect(within(mergedRegion()).queryByText("Nothing merged in the last 2 days.")).toBeNull();
+
+    demoRows.splice(1, 0, merged(29, "HOLO-29", on(13, 16, 30)));
+    gate.hold();
+    await act(async () => void onlineManager.setOnline(true));
+    for (let round = 0; round < 6; round += 1) await act(settle);
+    expect(mergedTickets()).toEqual(["HOLO-30"]);
+    expect(mergedRegion().querySelector("[data-count]")).toBeNull();
+    expect(within(mergedRegion()).queryByText("Nothing merged in the last 2 days.")).toBeNull();
+
+    await gate.release();
+    expect(mergedTickets()).toEqual(["HOLO-30", "HOLO-29"]);
+    expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("2");
+
+    onlineManager.setOnline(true);
+    setSystemTime();
+    cleanup();
+  }
+});
+
+test("switching to a wider range while a narrower range is still pending keeps only the rows visible immediately before the new selection", async () => {
+  const gate = gatedWeekFleet({
+    [DEMO]: [[
+      merged(30, "HOLO-30", on(14, 14, 5)),
+      merged(25, "HOLO-25", on(11, 10, 0)),
+    ]],
+    [WRITER]: [[merged(19, "CROTON-19", on(13, 16, 30))]],
+  });
+  await mountWeek("#/?project=holophyte", gate.fetchImpl);
+  await pickMergedRange("7d");
+  expect(mergedTickets()).toEqual(["HOLO-30", "HOLO-25"]);
+
+  gate.hold();
+  await pickMergedRange("2d");
+  expect(mergedTickets()).toEqual(["HOLO-30"]);
+
+  fireEvent.click(screen.getByRole("button", { name: /Switch project$/ }));
+  await act(settle);
+  fireEvent.click(screen.getByRole("option", { name: "All projects" }));
+  for (let round = 0; round < 6; round += 1) await act(settle);
+
+  await pickMergedRange("7d");
+  expect(mergedTickets()).toEqual(["HOLO-30"]);
+  expect(mergedRegion().querySelector("[data-count]")).toBeNull();
+
+  await gate.release();
+  expect(mergedTickets()).toEqual(["HOLO-30", "CROTON-19", "HOLO-25"]);
+  expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("3");
+});
+
+test("pointing at or focusing an unpicked range prefetches its /shipped queries for each answering host, so picking it sends no second request", async () => {
+  const asked: string[] = [];
+  const base = weekFleet({
+    [DEMO]: [
+      [merged(30, "HOLO-30", on(14, 14, 5))],
+      [merged(25, "HOLO-25", on(9, 11, 20)), merged(24, "HOLO-24", on(7, 23, 59))],
+    ],
+    [WRITER]: [[merged(19, "CROTON-19", on(13, 16, 30))]],
+    [LOTUS]: [[merged(70, "LOTUS-70", on(13, 12, 0))]],
+  }, asked);
+  await mountWeek("#/", async (url, init) => (url === `${LOTUS}/status` ? new Response("unavailable", { status: 503 }) : base(url, init)));
+  expect(mergedTickets()).toEqual(["HOLO-30"]);
+  asked.length = 0;
+
+  const expected = [
+    `${DEMO}/shipped?limit=200`,
+    `${WRITER}/shipped?limit=200`,
+    `${DEMO}/shipped?limit=200&before=30`,
+  ];
+  for (const [label, preview, before, tickets, empty] of [
+    ["7d", (button: HTMLElement) => fireEvent.pointerEnter(button, { pointerType: "mouse" }), "Today", ["HOLO-30", "CROTON-19", "HOLO-25"], "Nothing merged in the last 7 days."],
+    ["2d", (button: HTMLElement) => fireEvent.focus(button), "7d", ["HOLO-30", "CROTON-19"], "Nothing merged in the last 2 days."],
+  ] as const) {
+    const prior = mergedTickets();
+    await act(async () => void preview(within(mergedRangeGroup()).getByRole("button", { name: label })));
+    for (let round = 0; round < 6; round += 1) await act(settle);
+    expect(within(mergedRangeGroup()).getByRole("button", { name: before }).getAttribute("aria-pressed")).toBe("true");
+    expect(mergedTickets()).toEqual(prior);
+    expect(asked).toEqual(expected);
+
+    asked.length = 0;
+    await act(async () => void fireEvent.click(within(mergedRangeGroup()).getByRole("button", { name: label })));
+    expect(mergedTickets()).toEqual([...tickets]);
+    expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe(String(tickets.length));
+    expect(within(mergedRegion()).queryByText(empty)).toBeNull();
+    for (let round = 0; round < 6; round += 1) await act(settle);
+    expect(asked).toEqual([]);
+  }
 });
 
 const weekContainer = () => within(column("landed")).getByRole("heading", { name: "This week" }).closest("[data-week]")!.parentElement!;
