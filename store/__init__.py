@@ -489,32 +489,28 @@ _MD_LINK_RE = re.compile(r"(`[^`]*`)|\[([^\]\n]*)\]\(([^)\s]+)\)")
 
 def _strip_location(text, path, line):
     if not path:
-        return text, False
-    places = [f"{path}:{line}", path] if line is not None else [path]
-    for where in places:
+        return None
+    for where in ([f"{path}:{line}", path] if line is not None else [path]):
         escaped = re.escape(where)
-        matched = re.match(
+        if matched := re.match(
             rf"^(?:\[[^\]\n]*\]\({escaped}\)|[`*\"']*{escaped}[`*\"']*)"
             r"(?:\s*[:,]\s+|\s+|$)",
             text,
-        )
-        if matched is not None:
-            return text[matched.end():], True
-    return text, False
+        ):
+            return text[matched.end():]
+    return None
 
 
 def _legacy_body(finding, text):
     body = _BULLET_RE.sub("", text, count=1)
-    body = _SEVERITY_PREFIX_RE.sub("", body, count=1)
-    body = _CATEGORY_PREFIX_RE.sub("", body, count=1)
+    for pattern in (_SEVERITY_PREFIX_RE, _CATEGORY_PREFIX_RE):
+        body = pattern.sub("", body, count=1)
     keyed = finding.get("fingerprint", finding)
-    body, stripped = _strip_location(body, keyed.get("path", ""),
-                                     keyed.get("line"))
-    if not stripped:
+    body = _strip_location(body, keyed.get("path", ""), keyed.get("line"))
+    if body is None:
         return text
-    body = _SEVERITY_PREFIX_RE.sub("", body, count=1)
-    body = _CATEGORY_PREFIX_RE.sub("", body, count=1)
-    body = _LEAD_SEP_RE.sub("", body, count=1)
+    for pattern in (_SEVERITY_PREFIX_RE, _CATEGORY_PREFIX_RE, _LEAD_SEP_RE):
+        body = pattern.sub("", body, count=1)
     return body or text
 
 
