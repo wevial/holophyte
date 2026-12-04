@@ -32,10 +32,8 @@ function fleet(
   configFetch: Fetch = async () => config(),
   dayLog: DayLogPrefs | null = null,
   configEdit = false,
-  prefs: { mergedRows?: MergedRows; get?: () => Response | Promise<Response> | undefined; put?: () => Response | Promise<Response> | undefined } = {},
+  prefs: { mergedRows?: MergedRows; get?: () => Response; put?: () => Response } = {},
 ) {
-  let storedDayLog = dayLog;
-  let storedMergedRows = prefs.mergedRows;
   const puts: { body: unknown; authorization: string | null }[] = [];
   const status = (project: string, host: string): Status => ({ ...working, runs: [], project: `/srv/${project}`, host, config_edit: configEdit, admission: project === "relos" ? "held" : "enabled" });
   const demo = status("demo", "writer-host");
@@ -49,17 +47,10 @@ function fleet(
   const fetch: Fetch = async (url, init) => {
     if (url === `${ORIGIN}/prefs`) {
       if (init?.method === "PUT") {
-        const body = JSON.parse(String(init.body)) as { day_log?: DayLogPrefs | null; merged_rows?: MergedRows | null };
-        puts.push({ body, authorization: new Headers(init.headers).get("authorization") });
-        const answer = prefs.put?.();
-        if (answer) return answer;
-        if ("day_log" in body) storedDayLog = body.day_log ?? null;
-        if ("merged_rows" in body) storedMergedRows = body.merged_rows ?? undefined;
-        return Response.json({ day_log: storedDayLog, merged_rows: storedMergedRows, updated_ms: null });
-      }
-      const answer = prefs.get?.();
-      if (answer) return answer;
-      return Response.json({ day_log: storedDayLog, merged_rows: storedMergedRows, updated_ms: null });
+        puts.push({ body: JSON.parse(String(init.body)), authorization: new Headers(init.headers).get("authorization") });
+        if (prefs.put) return prefs.put();
+      } else if (prefs.get) return prefs.get();
+      return Response.json({ day_log: dayLog, merged_rows: prefs.mergedRows, updated_ms: null });
     }
     const ledger = Object.keys(LEDGERS).find((base) => url.startsWith(`${base}/ledger?`));
     if (ledger) return Response.json({ entries: LEDGERS[ledger], active_outages: [], since: 0, limit: 1000 });
