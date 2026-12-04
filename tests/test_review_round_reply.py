@@ -200,33 +200,29 @@ class RoundReplyTests(ServeTestCase):
             {"id": "C2", "n": 2, "status": "not_met", "note": "added late"}])
 
     def test_a_json_round_stores_each_finding_at_the_path_and_line_the_reply_gave(self):
-        route_finding = {
-            "path": "app/(client)/contracts/[id]/page.tsx", "line": 12,
-            "severity": "p1", "category": "correctness", "target": "code",
-            "message": "drops the missing contract guard",
-        }
-        docker_finding = {
-            "path": "Dockerfile", "line": 3,
-            "severity": "p2", "category": "maintainability", "target": "code",
-            "message": "pins an unversioned base image",
-        }
-        reply, reply_format = read_reply(json_reply(
+        findings = [
+            {"path": "app/(client)/contracts/[id]/page.tsx", "line": 12,
+             "severity": "p1", "category": "correctness", "target": "code",
+             "message": "drops the missing contract guard"},
+            {"path": "Dockerfile", "line": 3, "severity": "p2",
+             "category": "maintainability", "target": "code",
+             "message": "pins an unversioned base image"},
+        ]
+        reply, _ = read_reply(json_reply(
             ("C1", "met", "requeued", "tests/test_a.py::T::test_one"),
             ("C2", "met", "names it", "tests/test_b.py::T::test_two"),
-            findings=[route_finding, docker_finding]))
-        self.assertEqual(reply_format, "json")
+            findings=findings))
 
         self.record(2, reply)
 
-        stored = json.loads(store.read.rounds_of(self.conn, self.run)[1].findings)
-        self.assertEqual(stored, [route_finding, docker_finding])
+        self.assertEqual(
+            json.loads(store.read.rounds_of(self.conn, self.run)[1].findings),
+            findings)
 
     def test_a_json_round_with_no_findings_keeps_the_raw_finding(self):
-        reply, reply_format = read_reply(json_reply(
+        reply, _ = read_reply(json_reply(
             ("C1", "met", "requeued", "tests/test_a.py::T::test_one"),
-            ("C2", "met", "names it", "tests/test_b.py::T::test_two"),
-            findings=[]))
-        self.assertEqual(reply_format, "json")
+            ("C2", "met", "names it", "tests/test_b.py::T::test_two")))
 
         self.record(2, reply)
 

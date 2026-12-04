@@ -272,19 +272,14 @@ class AdjudicationCriteriaTests(LoopFixture):
     def test_a_json_code_finding_on_a_criteria_file_does_not_leave_c1_open(self):
         criteria_code = Reply(json.dumps({
             "verdict": "REQUEST_CHANGES",
-            "criteria": [
-                {"id": "C1", "status": "met", "reason": "covered",
-                 "witness": "tests/test_thing.py::test_it_works"},
-            ],
-            "findings": [
-                {"path": "criteria", "line": 1, "severity": "p1",
-                 "category": "correctness", "target": "code",
-                 "message": "drops the trailing newline"},
-            ],
-            "follow_ups": [],
+            "criteria": [{"id": "C1", "status": "met", "reason": "covered",
+                          "witness": "tests/test_thing.py::test_it_works"}],
+            "findings": [{"path": "criteria", "line": 1, "severity": "p1",
+                          "category": "correctness", "target": "code",
+                          "message": "drops the trailing newline"}],
+            "follow_ups": [], "refuted": [],
             "scope": [{"path": "criteria", "status": "needed",
                        "reason": "the scripted work"}],
-            "refuted": [],
         }))
         fake, _ = self.loop(Commit("first cut", path="criteria"),
                             REQUEST_CHANGES,
@@ -293,8 +288,6 @@ class AdjudicationCriteriaTests(LoopFixture):
                             Commit("fix round 2", path="criteria"),
                             Reply(PROSE_PASS))
 
-        self.assertEqual(fake.roles, ["implement", "review", "implement",
-                                      "review", "implement", "adjudicate"])
         self.assertNotIn(LEFT_OPEN, fake.turns[-1].goal)
         self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
 

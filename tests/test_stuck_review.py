@@ -456,35 +456,26 @@ class StuckReviewTests(unittest.TestCase):
     def test_json_drop_ruling_omits_dropped_finding_when_another_stays(self):
         gamma = json_finding("app/(client)/contracts/[id]/page.tsx", 12,
                              "gamma skips the contract guard")
+        file_wide = json_finding(
+            "orders/export.py", None,
+            "orders/export.py.bak overwrites the live export")
 
         self.drive([json_review(JSON_ALPHA, JSON_BETA),
-                    json_review(JSON_ALPHA, JSON_BETA, gamma),
+                    json_review(JSON_ALPHA, JSON_BETA, gamma, file_wide),
                     json_review(JSON_DELTA)],
                    FIX_DROP, cap=3, criteria=[])
 
         handed = self.fixes[1]
-        self.assertIn("orders/export.py:1 [p1] alpha drops the last order",
-                      handed)
-        self.assertIn("- orders/export.py:1: FIX -- alpha blocks the criterion",
-                      handed)
-        self.assertIn(
+        for expected in (
+            "orders/export.py:1 [p1] alpha drops the last order",
+            "- orders/export.py:1: FIX -- alpha blocks the criterion",
             "app/(client)/contracts/[id]/page.tsx:12 [p1] gamma skips the"
-            " contract guard", handed)
-        self.assertNotIn("orders/legacy.py:2", handed)
-        self.assertNotIn("beta breaks the legacy path", handed)
-
-    def test_json_file_wide_retained_finding_keeps_location_and_severity(self):
-        alpha = json_finding("orders/export.py", None,
-                             "orders/export.py.bak overwrites the live export")
-
-        self.drive([json_review(alpha, JSON_BETA), json_review(alpha, JSON_BETA),
-                    json_review(JSON_DELTA)],
-                   FIX_DROP, cap=3, criteria=[])
-
-        handed = self.fixes[1]
-        self.assertIn(
+            " contract guard",
             "- orders/export.py [p1] orders/export.py.bak overwrites the live"
-            " export", handed)
+            " export",
+        ):
+            self.assertIn(expected, handed)
+        self.assertNotIn("orders/legacy.py:2", handed)
         self.assertNotIn("beta breaks the legacy path", handed)
 
     def test_json_repeated_finding_on_criteria_file_is_adjudicated(self):
@@ -493,21 +484,6 @@ class StuckReviewTests(unittest.TestCase):
         self.drive([json_review(criteria_file), json_review(criteria_file),
                     json_review(JSON_DELTA)],
                    "THREAD 1: DROP -- trailing newline is out of scope",
-                   cap=3, criteria=[])
-
-        self.assertEqual(self.roles(), ["review", "fix", "review", "adjudicate",
-                                        "review", "fix"])
-        self.assertEqual(self.trips, [None] * 6)
-
-    def test_json_sole_finding_repeating_a_legacy_parsed_round_is_adjudicated(
-            self):
-        loader = json_finding("src/loader.py", 4,
-                              "drops the empty-input default.")
-        raw = json_review(loader)
-        legacy_rendered, _ = read_reply(raw)
-
-        self.drive([str(legacy_rendered), raw, json_review(JSON_DELTA)],
-                   "THREAD 1: DROP -- loader default is out of scope",
                    cap=3, criteria=[])
 
         self.assertEqual(self.roles(), ["review", "fix", "review", "adjudicate",

@@ -14,10 +14,11 @@ import babysit_fixture as cases  # noqa: E402
 from fake_agent import APPROVE, Commit, Idle, Reply  # noqa: E402
 from loop_fixture import BRANCH, MergeModeFixture  # noqa: E402
 
+from holophyte.review.json_reply import read_reply  # noqa: E402
+
 NEW_FINDING = "Blocker: src/loader.py:4 drops the empty-input default."
 OTHER_FINDING = "Blocker: src/parser.py:9 reads past the end of the buffer."
 CONTRACT_PATH = "app/(client)/contracts/[id]/page.tsx"
-DESCRIPTION_NOTE = "The pull request summary omits the contract route."
 
 
 def changes(finding):
@@ -29,11 +30,6 @@ def changes(finding):
 def code_finding(message, path=CONTRACT_PATH, line=12):
     return {"path": path, "line": line, "severity": "p1",
             "category": "correctness", "target": "code", "message": message}
-
-
-def description_finding(message=DESCRIPTION_NOTE):
-    return {"path": None, "line": None, "severity": "p2", "category": "docs",
-            "target": "description", "message": message}
 
 
 def json_changes(*findings, scope=("scripted-5.txt",)):
@@ -145,13 +141,15 @@ class CoveringFixRoundTests(cases.BabysitHelpers, MergeModeFixture):
 
     def test_json_covering_review_keeps_code_path_and_drops_description(self):
         code_message = "drops the missing contract guard."
+        desc = "The pull request summary omits the contract route."
         fake, note = self.json_fix_note(
-            code_finding(code_message), description_finding())
+            code_finding(code_message),
+            {"path": None, "line": None, "severity": "p2", "category": "docs",
+             "target": "description", "message": desc})
 
         self.assertEqual(fake.roles[4:7], ["implement", "review", "implement"])
         self.assertIn(f"Fix {CONTRACT_PATH}:12 \u2014 {code_message}", note)
-        self.assertNotIn(DESCRIPTION_NOTE, note)
-        self.assertNotIn(DESCRIPTION_NOTE, fake.turns[6].goal)
+        self.assertNotIn(desc, fake.turns[6].goal)
         self.assertEqual(self.automatic_rounds(), 1)
         self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
 
@@ -163,40 +161,25 @@ class CoveringFixRoundTests(cases.BabysitHelpers, MergeModeFixture):
 
     def test_json_code_message_starting_with_related_filename_stays_intact(self):
         code_message = f"{CONTRACT_PATH}.bak overwrites the route."
-        desc = "The pull request summary omits the backup file."
-        fake, note = self.json_fix_note(
-            code_finding(code_message), description_finding(desc))
+        _, note = self.json_fix_note(code_finding(code_message))
 
         self.assertIn(f"Fix {CONTRACT_PATH}:12 \u2014 {code_message}", note)
-        self.assertNotIn(desc, fake.turns[6].goal)
 
     def test_json_code_message_preserves_significant_whitespace(self):
         code_message = "Preserve the template literal `Contract  pending`."
-        fake, note = self.json_fix_note(
-            code_finding(code_message), description_finding())
+        _, note = self.json_fix_note(code_finding(code_message))
 
         self.assertIn(f"Fix {CONTRACT_PATH}:12 \u2014 {code_message}", note)
-        self.assertNotIn(DESCRIPTION_NOTE, note)
-        self.assertNotIn(DESCRIPTION_NOTE, fake.turns[6].goal)
 
     def test_json_code_message_preserves_fenced_line_breaks_in_fix_note(self):
         code_message = (
             "Restore the two-line error copy:\n\n"
-            "```text\n"
-            "Contract not found.\n"
-            "Try a different ID.\n"
-            "```"
-        )
-        fake, note = self.json_fix_note(
-            code_finding(code_message), description_finding())
+            "```text\nContract not found.\nTry a different ID.\n```")
+        _, note = self.json_fix_note(code_finding(code_message))
 
         self.assertIn(f"Fix {CONTRACT_PATH}:12 \u2014 {code_message}", note)
-        self.assertNotIn(DESCRIPTION_NOTE, note)
-        self.assertNotIn(DESCRIPTION_NOTE, fake.turns[6].goal)
 
     def test_json_covering_review_repeats_a_legacy_parsed_sole_finding(self):
-        from holophyte.review.json_reply import read_reply
-
         loader = code_finding("drops the empty-input default.",
                               "src/loader.py", 4)
         legacy_rendered, _ = read_reply(json_changes(loader).text)

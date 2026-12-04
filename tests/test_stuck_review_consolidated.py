@@ -25,28 +25,6 @@ RULED = Reply("THREAD 1: FIX -- load() still breaks the criterion\n"
               "THREAD 2: DROP -- warming the cache is out of scope")
 
 
-def json_asked(kept_message):
-    return Reply(json.dumps({
-        "verdict": "REQUEST_CHANGES",
-        "criteria": [
-            {"id": "C1", "status": "met", "reason": "covered",
-             "witness": "tests/test_thing.py::test_it_works"},
-        ],
-        "findings": [
-            {"path": "src/app.py", "line": 3, "severity": "p1",
-             "category": "correctness", "target": "code",
-             "message": kept_message},
-            {"path": "src/db.py", "line": 7, "severity": "p1",
-             "category": "performance", "target": "code",
-             "message": "the cache is never warmed"},
-        ],
-        "follow_ups": [],
-        "scope": [{"path": "poetry.lock", "status": "needed",
-                   "reason": "the scripted change"}],
-        "refuted": [],
-    }))
-
-
 class DroppedFindingTests(ConsolidationFixture):
     def run_repeated_review(self, review=None):
         self.configure(ON)
@@ -80,21 +58,30 @@ class DroppedFindingTests(ConsolidationFixture):
         self.assertIn("an empty argv crashes", goal)
         self.assertNotIn("the cache is never warmed", goal)
 
-    def test_a_json_dropped_finding_is_kept_from_the_consolidated_fix_turn(self):
-        fake = self.run_repeated_review(json_asked("load() returns None"))
-        goal = [turn for turn in fake.turns if turn.role == IMPLEMENT][2].goal
-        for sent in ("load() returns None",
-                     "load() still breaks the criterion",
-                     "an empty argv crashes"):
-            self.assertIn(sent, goal)
-        self.assertNotIn("the cache is never warmed", goal)
-
     def test_a_retained_json_message_starting_with_its_path_stays_intact(self):
         kept_message = "src/app.py.bak overwrites the application on startup"
-        fake = self.run_repeated_review(json_asked(kept_message))
-        goals = [turn.goal for turn in fake.turns if turn.role == IMPLEMENT]
+        reply = Reply(json.dumps({
+            "verdict": "REQUEST_CHANGES",
+            "criteria": [{"id": "C1", "status": "met", "reason": "covered",
+                          "witness": "tests/test_thing.py::test_it_works"}],
+            "findings": [
+                {"path": "src/app.py", "line": 3, "severity": "p1",
+                 "category": "correctness", "target": "code",
+                 "message": kept_message},
+                {"path": "src/db.py", "line": 7, "severity": "p1",
+                 "category": "performance", "target": "code",
+                 "message": "the cache is never warmed"},
+            ],
+            "follow_ups": [], "refuted": [],
+            "scope": [{"path": "poetry.lock", "status": "needed",
+                       "reason": "the scripted change"}],
+        }))
+        goals = [turn.goal for turn in self.run_repeated_review(reply).turns
+                 if turn.role == IMPLEMENT]
         self.assertIn(kept_message, goals[1])
-        self.assertIn(kept_message, goals[2])
+        for sent in (kept_message, "load() still breaks the criterion",
+                     "an empty argv crashes"):
+            self.assertIn(sent, goals[2])
         self.assertNotIn("the cache is never warmed", goals[2])
 
 
