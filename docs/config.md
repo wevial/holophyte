@@ -2342,15 +2342,19 @@ against the ticket's existing review round cap. A check after `trim` reports
 to round 1. If a required check after `implement` still fails on the final
 candidate, the run stops at the cap and preserves the branch for the maintainer.
 
-Every required check, whatever its `after`, runs again at the merge gate on
-the head it merges into `main` (or, under `[merge] mode = "pr"`, on the head
-it pushes to open the pull request), after its verify passes, unless that
-check already passed at that head in this run. A failure at the gate preserves
-the branch, parks the ticket and stops the run with failure kind `verify`, the
-way a red verify at the gate does. Later babysitter fix commits pushed after a
-pull request is open do not run these gate checks before merging; GitHub's
-required checks gate those. A retire commit that fails a required check is
-reverted, like one with red verify.
+Every required check whose `paths` match the diff, whatever its `after`, runs
+again at the merge gate on the head it merges into `main` (or, under `[merge]
+mode = "pr"`, on the head it pushes to open the pull request), after its verify
+passes, unless that check already passed at that head in this run. A required
+check with `paths` set that matches no file changed from the review base to
+that head does not run at the gate and records no `skipped` attempt there,
+unlike an ordinary stage run. A failure at the gate preserves the branch, parks
+the ticket and stops the run with failure kind `verify`, the way a red verify
+at the gate does. Later babysitter fix commits pushed after a pull request is
+open do not run these gate checks before merging; GitHub's required checks gate
+those. A retire commit that fails a required check is reverted, like one with
+red verify (and unmatched `paths` checks likewise do not run or record a
+`skipped` attempt there).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -2358,7 +2362,7 @@ reverted, like one with red verify.
 | `after` | Default: none (required) | `implement` or `trim`: the Build stage the check follows. |
 | `commands` | Default: none (required) | A non-empty list of non-empty shell commands. |
 | `mode` | Default: none (required) | `required` sends failures to the review round for a fix. `advisory` records the result and continues. `off` skips the check with reason `mode off`. |
-| `paths` | Default: `[]` (every change) | Repository-relative globs, matched like `[review] high_paths`; when set, the check runs only if a file changed from the round's review base to the head matches one, and is recorded `skipped` with a reason naming the globs otherwise. |
+| `paths` | Default: `[]` (every change) | Repository-relative globs, matched like `[review] high_paths`; when set, the check runs only if a file changed from the round's review base to the head matches one. Ordinary stage runs record `skipped` with a reason naming the globs otherwise; merge-gate and retire checks do not run and record no `skipped` attempt. |
 
 ```toml
 [[pipeline.check]]
