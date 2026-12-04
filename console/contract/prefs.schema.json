@@ -47,6 +47,21 @@
             }
           ]
         },
+        "merged_rows": {
+          "anyOf": [
+            {
+              "enum": [
+                5,
+                10,
+                20,
+                "all"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "updated_ms": {
           "anyOf": [
             {
