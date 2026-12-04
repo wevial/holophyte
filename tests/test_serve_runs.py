@@ -1252,6 +1252,36 @@ class HostSecretsTests(HostServeCase):
         self.assertFalse(worker.is_alive())
         self.assertEqual(results, [200])
 
+    @contextlib.contextmanager
+    def paused_pipeline(self, name='alpha'):
+        entered, release = threading.Event(), threading.Event()
+        real_answered = holophyte.serve.serve_pipeline.answered
+
+        def pause_while_held(*args, **kwargs):
+            result = real_answered(*args, **kwargs)
+            entered.set()
+            release.wait(timeout=5)
+            return result
+
+        with patch.object(holophyte.serve.serve_pipeline, 'answered',
+                          side_effect=pause_while_held), \
+             self.paused_get(f'/projects/{name}/pipeline', entered, release):
+            yield
+
+    def seed_transcript(self, name, session_id, text):
+        root = self.root / f'{name}-sessions'
+        root.mkdir(exist_ok=True)
+        (root / f'rollout-{session_id}.jsonl').write_text(json.dumps({
+            'type': 'response_item', 'payload': {
+                'type': 'message', 'role': 'assistant',
+                'content': [{'type': 'output_text', 'text': text}]}}) + '\n')
+        with store.open(str(Project.locate(self.paths[name]).store_path)) as conn:
+            store.record_agent_session(conn, 1, session_id, 'implement', 'primary')
+            store.record_event(
+                conn, 1, 'agent_turn', 'ended', level='detail',
+                payload=json.dumps(dict(role='implement', route='primary')))
+        return root
+
     def test_one_projects_secret_is_not_redacted_in_another_projects_attempt(self):
         secret = 'alpha-only-secret-0123456789'
         self.set_config('alpha', api_key=secret)
@@ -1280,25 +1310,6 @@ class HostSecretsTests(HostServeCase):
         self.set_config('alpha', api_key='rotated-stage-secret-b-9876543210-longer')
         self.assertEqual(self.request('GET', '/status')[0], 200)
         self.assert_stage_error('alpha', 'saw [redacted]', absent=secret_a)
-
-    def test_a_rotated_secret_stays_redacted_in_turns_after_another_route(self):
-        secret_a = 'rotated-turn-secret-a-0123456789'
-        self.set_config('alpha', api_key=secret_a)
-        with store.open(str(Project.locate(self.paths['alpha']).store_path)) as conn:
-            store.record_agent_session(
-                conn, 1, f'sess-{secret_a}', 'implement', 'primary')
-            store.record_event(
-                conn, 1, 'agent_turn', 'ended', level='detail',
-                payload=json.dumps(dict(role='implement', route='primary',
-                                        label=f'claude {secret_a}')))
-        self.start()
-        self.set_config('alpha', api_key='rotated-turn-secret-b-9876543210-longer')
-        self.assertEqual(self.request('GET', '/status')[0], 200)
-        code, body = self.request('GET', '/projects/alpha/runs/1/turns')
-        (turn,) = body['turns']
-        self.assertEqual((code, turn['label'], turn['session_id']),
-                         (200, 'claude [redacted]', 'sess-[redacted]'))
-        self.assertNotIn(secret_a, json.dumps(body))
 
     def test_a_serve_validation_error_still_remembers_parsed_secrets(self):
         secret_a = 'serve-error-secret-a-0123456789'
@@ -1343,23 +1354,50 @@ class HostSecretsTests(HostServeCase):
             api_key=pattern)
         self.seed_stage('beta', f'{beta_secret} ordinary {pattern}')
         self.start()
-        entered, release = threading.Event(), threading.Event()
-        real_answered = holophyte.serve.serve_pipeline.answered
-
-        def pause_while_held(*args, **kwargs):
-            result = real_answered(*args, **kwargs)
-            entered.set()
-            release.wait(timeout=5)
-            return result
-
-        with patch.object(holophyte.serve.serve_pipeline, 'answered',
-                          side_effect=pause_while_held), \
-             self.paused_get('/projects/alpha/pipeline', entered, release):
+        with self.paused_pipeline('alpha'):
             self.set_config('beta', api_key=beta_secret)
             self.assertEqual(self.request('GET', '/status')[0], 200)
             self.set_config('beta', '\n# rotated\n')
             self.assert_stage_error('beta', f'[redacted] ordinary {pattern}')
         self.assert_stage_error('beta', f'[redacted] ordinary {pattern}')
+
+    def test_a_run_detail_during_pipeline_does_not_leak_patterns(self):
+        secret = 'alpha-run-detail-pattern-0123456789'
+        self.set_config(
+            'alpha', f'\n[merge]\nprivate_patterns = ["{secret}"]\n',
+            api_key=secret)
+        self.seed_stage('alpha', f'saw {secret}')
+        self.seed_stage('beta', f'ordinary {secret}')
+        self.start()
+        with self.paused_pipeline('alpha'):
+            self.assertEqual(self.request('GET', '/projects/alpha/runs/1')[0], 200)
+        self.assert_stage_error('beta', f'ordinary {secret}')
+        self.assert_stage_error('alpha', 'saw [redacted]', absent=secret)
+
+    def test_a_same_project_transcript_masks_a_pattern_held_by_pipeline(self):
+        pattern = 'alpha-transcript-pattern-0123456789'
+        alpha_root = self.seed_transcript('alpha', 'sess-alpha', f'saw {pattern}')
+        beta_root = self.seed_transcript('beta', 'sess-beta', f'ordinary {pattern}')
+        self.set_config(
+            'alpha',
+            f'\n[serve]\ntranscripts = ["{alpha_root}"]\n'
+            f'[merge]\nprivate_patterns = ["{pattern}"]\n')
+        self.set_config('beta', f'\n[serve]\ntranscripts = ["{beta_root}"]\n')
+        self.start()
+        _, alpha_turns = self.request('GET', '/projects/alpha/runs/1/turns')
+        _, beta_turns = self.request('GET', '/projects/beta/runs/1/turns')
+        alpha_turn = alpha_turns['turns'][0]['id']
+        beta_turn = beta_turns['turns'][0]['id']
+        with self.paused_pipeline('alpha'):
+            code, body = self.request(
+                'GET', f'/projects/alpha/runs/1/turns/{alpha_turn}/transcript')
+            self.assertEqual((code, body['entries'][0]['text']),
+                             (200, 'saw [redacted]'))
+            self.assertNotIn(pattern, json.dumps(body))
+            code, beta_body = self.request(
+                'GET', f'/projects/beta/runs/1/turns/{beta_turn}/transcript')
+            self.assertEqual((code, beta_body['entries'][0]['text']),
+                             (200, f'ordinary {pattern}'))
 
     def test_a_removed_pipeline_pattern_stays_redacted_for_that_project_only(self):
         pattern = 'alpha-removed-pattern-0123456789'

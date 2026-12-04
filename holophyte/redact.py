@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import builtins
+import collections
 import contextlib
 import contextvars
 import os
@@ -341,6 +342,8 @@ PROSE_PAIR = re.compile(
 _environment_values = frozenset()
 _environment_lock = threading.Lock()
 _held_values = contextvars.ContextVar("held_values", default=frozenset())
+_held_counts = collections.Counter()
+_process_held_counts = collections.Counter()
 
 
 def _normalized_values(values):
@@ -350,38 +353,54 @@ def _normalized_values(values):
     return frozenset(v for v in held if v)
 
 
+def _document_private_patterns(document):
+    if not isinstance(document, dict):
+        return ()
+    merge = document.get("merge")
+    if not isinstance(merge, dict):
+        return ()
+    patterns = merge.get("private_patterns")
+    if not isinstance(patterns, (list, tuple)):
+        return ()
+    return tuple(p for p in patterns if isinstance(p, str))
+
+
 def _active_values():
-    return _environment_values | _held_values.get()
+    with _environment_lock:
+        shared = _environment_values | frozenset(_process_held_counts)
+    return shared | _held_values.get()
 
 
 def register_values(values):
     global _environment_values
-    new = _normalized_values(values) - _held_values.get()
-    if not new:
+    normalized = _normalized_values(values)
+    if not normalized:
         return
     with _environment_lock:
-        _environment_values = _environment_values | new
+        new = (normalized - _held_values.get()
+               - frozenset(_held_counts) - frozenset(_process_held_counts))
+        if new:
+            _environment_values = _environment_values | new
 
 
 @contextlib.contextmanager
 def values_held(values, *, process_wide=False):
-    if not process_wide:
-        token = _held_values.set(
-            _held_values.get() | _normalized_values(values))
-        try:
-            yield
-        finally:
-            _held_values.reset(token)
-        return
-    global _environment_values
+    normalized = _normalized_values(values)
+    counts = _process_held_counts if process_wide else _held_counts
+    token = None if process_wide else _held_values.set(
+        _held_values.get() | normalized)
     with _environment_lock:
-        added = _normalized_values(values) - _environment_values
-        _environment_values = _environment_values | added
+        counts.update(normalized)
     try:
         yield
     finally:
         with _environment_lock:
-            _environment_values = _environment_values - added
+            counts.subtract(normalized)
+            for value in normalized:
+                if counts[value] <= 0:
+                    del counts[value]
+        if token is not None:
+            _held_values.reset(token)
 
 
 def redact_values(text):
@@ -409,7 +428,12 @@ def known_secrets(document, environ=None):
     environ = os.environ if environ is None else environ
     values = [str(v) for v in secret_leaves(document or {}).values()]
     values += [environ.get(name, "") for name in ENV_SECRETS]
-    return frozenset(v for v in values if v.strip()) | _active_values()
+    patterns = _normalized_values(_document_private_patterns(document))
+    with _environment_lock:
+        shared = _environment_values | frozenset(_process_held_counts)
+        own_held = patterns & frozenset(_held_counts)
+    return (frozenset(v for v in values if v.strip())
+            | shared | _held_values.get() | own_held)
 
 
 _SECRETS_SEEN = {}
