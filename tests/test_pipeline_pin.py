@@ -354,19 +354,33 @@ class PinnedPipelineTests(LoopFixture):
         self.assertEqual(self.pins(), [(1, 1), (2, 1)])
         self.assertEqual(self.git("rev-parse", "main").strip(), head)
 
+    def _legacy_pin_failure(self):
+        real_guarded = record.guarded
+        real_pin = store.pipelines.pin_pipeline
+
+        def legacy_guarded(conn, run_id, write, fn, **extra):
+            return real_guarded(conn, run_id, write, fn)
+
+        def legacy_pin(conn, run_id, name, document, now=None):
+            stripped = {k: v for k, v in document.items()
+                        if k != "checks_unpinned"}
+            return real_pin(conn, run_id, name, stripped, now=now)
+
+        return (patch.object(record, "guarded", side_effect=legacy_guarded),
+                patch.object(store.pipelines, "pin_pipeline",
+                             side_effect=legacy_pin),
+                patch.object(record, "pinned_checks",
+                             side_effect=OSError("config unreadable")))
+
     def test_a_requeued_run_after_a_legacy_failed_check_pin_merges_with_empty_pin(
             self):
         self.configure(UNTRIMMED)
         self.provider = StubProvider(a_task(1))
         head = self.schema_head()
-        self.worker(Boom(), build=self.base)
+        guarded_p, pin_p, checks_p = self._legacy_pin_failure()
+        with guarded_p, pin_p, checks_p:
+            self.worker(Boom(), build=self.base)
         with sqlite3.connect(self.db) as conn:
-            store.record_event(
-                conn, 1, record.FAILED,
-                "pipeline_checks not recorded: transient failure",
-                level="detail",
-                payload=json.dumps({"write": "pipeline_checks",
-                                    "error": "OSError('transient failure')"}))
             store.requeue(conn, 1, "try again")
         self.provider = StubProvider(a_task(1))
 
@@ -382,14 +396,9 @@ class PinnedPipelineTests(LoopFixture):
         self.assertEqual(self.pins(), [(1, 1), (2, 1)])
 
     def test_a_legacy_failed_check_pin_fails_closed_on_gate_reexec(self):
-        head = self.reexecuted(UNTRIMMED)
-        with sqlite3.connect(self.db) as conn:
-            store.record_event(
-                conn, 1, record.FAILED,
-                "pipeline_checks not recorded: config unreadable",
-                level="detail",
-                payload=json.dumps({"write": "pipeline_checks",
-                                    "error": "OSError('config unreadable')"}))
+        guarded_p, pin_p, checks_p = self._legacy_pin_failure()
+        with guarded_p, pin_p, checks_p:
+            head = self.reexecuted(UNTRIMMED)
 
         with patch.dict(record.PINNED_CHECKS, clear=True):
             rc = self.worker(build=head, env={"HOLOPHYTE_GATE_RUN": "1"})

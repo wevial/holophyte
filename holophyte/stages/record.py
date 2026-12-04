@@ -154,9 +154,13 @@ def _legacy_checks_unpinned(conn, run_id, pipeline_id):
 
 def _pin_checks_failed(conn, run_id):
     return conn.execute(
-        "SELECT 1 FROM runEvents WHERE runId = ? AND kind = ?"
-        " AND json_extract(payload, '$.write') = 'pipeline_checks'"
-        " AND json_extract(payload, '$.phase') IS NOT 'run' LIMIT 1",
+        "SELECT 1 FROM runEvents e WHERE e.runId = ? AND e.kind = ?"
+        " AND json_extract(e.payload, '$.write') = 'pipeline_checks'"
+        " AND (json_extract(e.payload, '$.phase') = 'pin'"
+        " OR (json_extract(e.payload, '$.phase') IS NULL"
+        " AND NOT EXISTS (SELECT 1 FROM runEvents p"
+        " WHERE p.runId = e.runId AND p.kind = 'phase_change'"
+        " AND p.seq < e.seq))) LIMIT 1",
         (run_id, FAILED)).fetchone() is not None
 
 

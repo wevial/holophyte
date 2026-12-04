@@ -254,21 +254,34 @@ class RefreshedQueueRetryTests(ConflictingMainHelpers, MergeModeFixture):
         self.assertFalse(any(sha == fixed for sha, *_ in attempts))
         self.assertEqual(gates.read_merge_lock(lock)[0], 7)
 
+    def _legacy_guarded(self):
+        real_guarded = record.guarded
+        return patch.object(
+            record, "guarded",
+            side_effect=lambda conn, run_id, write, fn, **extra: real_guarded(
+                conn, run_id, write, fn))
+
     def test_approving_a_parked_pr_with_a_legacy_failed_pin_fails_closed(self):
         self.configure(
             UNTRIMMED
             + '[merge]\nmode = "pr"\napprove = "human"\npr_quiet_sec = 0\n')
         self.fake_route(states=[self.pr_state()])
-        self.loop(Commit("work", path="app.txt"), APPROVE, Idle(""),
-                  provider=self.provider())
+        real_pin = store.pipelines.pin_pipeline
+
+        def legacy_pin(conn, run_id, name, document, now=None):
+            stripped = {k: v for k, v in document.items()
+                        if k != "checks_unpinned"}
+            return real_pin(conn, run_id, name, stripped, now=now)
+
+        with self._legacy_guarded(), \
+                patch.object(store.pipelines, "pin_pipeline",
+                             side_effect=legacy_pin), \
+                patch.object(record, "pinned_checks",
+                             side_effect=OSError("config unreadable")), \
+                patch.object(record, "checks_unpinned", return_value=False):
+            self.loop(Commit("work", path="app.txt"), APPROVE, Idle(""),
+                      provider=self.provider())
         approved = self.git("rev-parse", f"refs/heads/{BRANCH}").strip()
-        with sqlite3.connect(self.db) as conn:
-            store.record_event(
-                conn, 1, record.FAILED,
-                "pipeline_checks not recorded: config unreadable",
-                level="detail",
-                payload=json.dumps({"write": "pipeline_checks",
-                                    "error": "OSError('config unreadable')"}))
         for path in self.api_dir.iterdir():
             path.unlink()
         self.serve(self.pr_state(head=approved, review="APPROVED"))
@@ -291,6 +304,45 @@ class RefreshedQueueRetryTests(ConflictingMainHelpers, MergeModeFixture):
         with sqlite3.connect(self.db) as conn:
             pinned = store.pipelines.run_pipelines(conn, [2])[2]
         self.assertTrue(pinned.get("checks_unpinned"))
+
+    def test_approving_a_parked_pr_after_a_legacy_runtime_check_error_merges(
+            self):
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "human"\npr_quiet_sec = 0\n')
+        self.fake_route(states=[self.pr_state()])
+        with self._legacy_guarded(), \
+                patch.object(checks, "run",
+                             side_effect=RuntimeError("checks unavailable")), \
+                patch.object(record, "checks_unpinned", return_value=False):
+            self.loop(Commit("work", path="app.txt"), APPROVE, Idle(""),
+                      provider=self.provider())
+        approved = self.git("rev-parse", f"refs/heads/{BRANCH}").strip()
+        legacy_events = [json.loads(payload) for (payload,) in self.read(
+            "SELECT payload FROM runEvents WHERE runId = 1"
+            " AND kind = 'stage_record_failed'")]
+        self.assertTrue(legacy_events)
+        self.assertTrue(all(event["write"] == "pipeline_checks"
+                            and "phase" not in event
+                            for event in legacy_events))
+        for path in self.api_dir.iterdir():
+            path.unlink()
+        self.serve(self.pr_state(head=approved, review="APPROVED"))
+        holophyte.cli.operator.approve(self.project, "KO-131", "looks fine",
+                                       out=io.StringIO())
+
+        with patch.dict(record.PINNED_CHECKS, clear=True):
+            self.loop(provider=self.provider())
+
+        self.assertEqual(
+            self.read("SELECT outcome, failureKind FROM runs WHERE id = 2"),
+            [("merged", None)])
+        self.assertEqual(
+            [v["sha"] for kind, v in self.api_calls() if kind == "merge"],
+            [approved])
+        with sqlite3.connect(self.db) as conn:
+            pinned = store.pipelines.run_pipelines(conn, [2])[2]
+        self.assertFalse(pinned.get("checks_unpinned"))
 
 
 if __name__ == "__main__":
