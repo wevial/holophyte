@@ -531,6 +531,38 @@ class StuckReviewTests(unittest.TestCase):
                                         "review", "fix"])
         self.assertEqual(self.trips, [None] * 6)
 
+    def test_json_round_pairs_repeated_legacy_finding_ahead_of_new_same_key_finding(
+            self):
+        from holophyte.review.json_reply import read_reply
+
+        alpha = {"path": "orders/export.py", "line": 1, "severity": "p1",
+                 "category": "correctness", "target": "code",
+                 "message": "alpha drops the last order"}
+        repeated = {"path": "src/loader.py", "line": 4, "severity": "p1",
+                    "category": "correctness", "target": "code",
+                    "message": "drops the empty-input default."}
+        fresh = {"path": "src/loader.py", "line": 4, "severity": "p1",
+                 "category": "correctness", "target": "code",
+                 "message": "raises KeyError on missing header."}
+        delta = {"path": "orders/export.py", "line": 4, "severity": "p1",
+                 "category": "correctness", "target": "code",
+                 "message": "delta misnames a column"}
+        legacy_rendered, _ = read_reply(json_review(alpha, repeated))
+
+        self.drive([str(legacy_rendered),
+                    json_review(alpha, fresh, repeated),
+                    json_review(delta)],
+                   FIX_DROP, cap=3, criteria=[])
+
+        (brief,) = self.goals("adjudicate")
+        self.assertIn(
+            "THREAD 2 -- src/loader.py:4 [p1]\ndrops the empty-input default.",
+            brief)
+        self.assertNotIn("raises KeyError on missing header.", brief)
+        handed = self.fixes[1]
+        self.assertIn("raises KeyError on missing header.", handed)
+        self.assertNotIn("drops the empty-input default.", handed)
+
 
 if __name__ == "__main__":
     unittest.main()

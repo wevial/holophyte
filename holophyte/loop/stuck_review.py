@@ -49,6 +49,10 @@ def _identity(finding):
     return (*_key(finding), said(finding.get("message") or ""))
 
 
+def _pair_identity(finding):
+    return (*_key(finding), store._message_digest(finding))
+
+
 def _factory_gate(finding):
     return "title" in finding
 
@@ -74,12 +78,13 @@ def _newest_rounds(conn, run_id):
 
 def _paired(later, earlier):
     """The later findings that repeat an earlier one, paired one to one."""
-    left = [_identity(finding) for finding in earlier if _code(finding)]
+    left = [_pair_identity(finding) for finding in earlier if _code(finding)]
     codes = [finding for finding in later if _code(finding)]
     paired = set()
     for n, finding in enumerate(codes):
-        if _identity(finding) in left:
-            left.remove(_identity(finding))
+        identity = _pair_identity(finding)
+        if identity in left:
+            left.remove(identity)
             paired.add(n)
     for n, finding in enumerate(codes):
         key = _key(finding)

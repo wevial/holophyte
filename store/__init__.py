@@ -488,10 +488,10 @@ _MD_LINK_RE = re.compile(r"(`[^`]*`)|\[([^\]\n]*)\]\(([^)\s]+)\)")
 
 
 def _strip_location(text, path, line):
+    if not path:
+        return text, False
     places = [f"{path}:{line}", path] if line is not None else [path]
     for where in places:
-        if not where:
-            continue
         escaped = re.escape(where)
         matched = re.match(
             rf"^(?:\[[^\]\n]*\]\({escaped}\)|[`*\"']*{escaped}[`*\"']*)"
@@ -519,7 +519,7 @@ def _legacy_body(finding, text):
 
 
 def _message_digest(finding):
-    text = " ".join(str(finding.get("message", "")).split())
+    text = " ".join(str(finding.get("message") or "").split())
     if finding.get("target") is None:
         text = _legacy_body(finding, text)
     text = _MD_LINK_RE.sub(
