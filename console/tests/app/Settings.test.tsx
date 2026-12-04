@@ -747,16 +747,14 @@ test("pressing All on Overview sends PUT /prefs with merged_rows all and a refus
   await click(mergedRows().getByRole("button", { name: "All" }));
   expect(view.puts).toEqual([{ body: { merged_rows: "all" }, authorization: "Bearer machine-token" }]);
   expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "false"], ["All", "true"]]);
-  await click(within(screen.getByRole("navigation", { name: "Settings sections" })).getByRole("link", { name: "Appearance" }));
-  await click(within(screen.getByRole("navigation", { name: "Settings sections" })).getByRole("link", { name: "Overview" }));
+  for (const tab of ["Appearance", "Overview"]) await click(within(screen.getByRole("navigation", { name: "Settings sections" })).getByRole("link", { name: tab }));
   expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "false"], ["All", "true"]]);
   cleanup();
 
   const refused = fleet(undefined, null, false, { put: () => Response.json({ error: "actions are off" }, { status: 404 }) });
   await mount("#/settings/overview", refused);
   await click(mergedRows().getByRole("button", { name: "All" }));
-  expect(refused.puts).toHaveLength(1);
-  expect(refused.puts[0]!.body).toEqual({ merged_rows: "all" });
+  expect(refused.puts.map((put) => put.body)).toEqual([{ merged_rows: "all" }]);
   expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "false"], ["All", "true"]]);
   expect(document.querySelector("[data-toast]")?.textContent).toBe("Merged rows not saved: actions are off");
 });
