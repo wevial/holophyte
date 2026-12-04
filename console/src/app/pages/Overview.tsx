@@ -108,13 +108,14 @@ export function Overview() {
   const mergedReady = since == null || ranged.settled;
   const displayed = merged.slice(0, SHOWN_MERGES);
   const lastMerged = useRef<ShippedRow[]>([]);
-  useLayoutEffect(() => {
-    if (loaded && mergedReady) lastMerged.current = displayed;
-  }, [loaded, mergedReady, displayed]);
   const hostBases = new Set(view.hosts.map((host) => host.base));
   const kept = !loaded || mergedReady || since == null
     ? []
     : lastMerged.current.filter((row) => row.ended_ms >= since && (row.daemon == null || hostBases.has(row.daemon)));
+  const visibleMerged = loaded ? (mergedReady ? displayed : kept) : [];
+  useLayoutEffect(() => {
+    lastMerged.current = visibleMerged;
+  }, [visibleMerged]);
   const mergedCount = mergedReady ? shown(merged.length) : undefined;
   const more = merged.length - SHOWN_MERGES;
   const { effect } = useHeaderEffect();
@@ -202,7 +203,7 @@ export function Overview() {
                 </>
               )}
             >
-              <MergedRows rows={mergedReady ? displayed : kept} colours={colours} now={view.now} />
+              <MergedRows rows={visibleMerged} colours={colours} now={view.now} />
             </Section>
           </div>
         </div>

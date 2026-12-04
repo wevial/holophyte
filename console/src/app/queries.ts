@@ -1,4 +1,4 @@
-import { useContext } from "react";
+import { useContext, useLayoutEffect, useRef } from "react";
 import { fetchConfig, pathMatchesPath, TRACKED_TREE_PATH } from "../lib/config";
 import { keepPreviousData, type QueryClient, useQueries, useQuery } from "@tanstack/react-query";
 import type { z } from "zod";
@@ -532,6 +532,18 @@ export function useMergedSince(
       refetchInterval: POLL_INTERVAL_MS,
     })),
   });
+  const settledKeys = useRef(new Set<string>());
+  const keys = since == null ? [] : asked.map((host) => `${host.base}\0${since}`);
+  const nextSettled = new Set<string>();
+  keys.forEach((key, index) => {
+    const result = results[index];
+    if (settledKeys.current.has(key) || (result != null && result.status !== "pending" && !result.isFetching)) {
+      nextSettled.add(key);
+    }
+  });
+  useLayoutEffect(() => {
+    settledKeys.current = nextSettled;
+  });
   if (since == null) return { rows: [], settled: false };
   const rows = asked.flatMap((host, index) => {
     const data = results[index]?.data;
@@ -541,7 +553,7 @@ export function useMergedSince(
     rows: mergedRows(rows)
       .filter((row) => row.ended_ms >= since)
       .sort((a, b) => b.ended_ms - a.ended_ms || b.id - a.id),
-    settled: results.every((result) => result.status !== "pending"),
+    settled: keys.every((key) => nextSettled.has(key)),
   };
 }
 

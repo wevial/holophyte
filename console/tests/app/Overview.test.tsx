@@ -1,7 +1,7 @@
-import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, setSystemTime, test } from "bun:test";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
-import type { Fetch } from "../../src/lib/poll";
+import { POLL_INTERVAL_MS, type Fetch } from "../../src/lib/poll";
 import { BAND_HEIGHT_PX } from "../../src/app/components/Haze";
 import { consoleQueryClient } from "../../src/app/fleet";
 import { ConsoleApp } from "../../src/app/router";
@@ -26,6 +26,7 @@ const happyDOM = (window as unknown as { happyDOM: { setURL: (url: string) => vo
 beforeAll(() => happyDOM.setURL(`${DEMO}/`));
 afterAll(() => happyDOM.setURL("about:blank"));
 afterEach(() => {
+  setSystemTime();
   cleanup();
   localStorage.clear();
   window.location.hash = "";
@@ -269,12 +270,14 @@ async function mountWeek(hash: string, fetchImpl: Fetch, now = WEDNESDAY) {
   window.location.hash = hash;
   const fake = fakeDeps(fetchImpl);
   fake.clock.now = now;
+  const client = consoleQueryClient();
   render(
-    <QueryClientProvider client={consoleQueryClient()}>
+    <QueryClientProvider client={client}>
       <ConsoleApp base={DEMO} pollDeps={fake.deps} />
     </QueryClientProvider>,
   );
   for (let round = 0; round < 6; round += 1) await act(settle);
+  return { client };
 }
 
 const weekTotal = () => within(screen.getByRole("heading", { name: "This week" }).parentElement!).getByText(/merged$/).textContent;
@@ -686,6 +689,68 @@ test("switching project scope while a range fetch is pending does not reveal row
   await gate.release();
   expect(mergedTickets()).toEqual(["CROTON-19"]);
   expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("1");
+});
+
+test("revisiting a stale, empty 2d range from Today or 7d keeps the filtered visible rows while the refresh is pending", async () => {
+  for (const from of ["Today", "7d"] as const) {
+    const demoRows: ShippedRow[] = [merged(25, "HOLO-25", on(11, 10, 0))];
+    const gate = gatedWeekFleet({ [DEMO]: [demoRows] });
+    const { client } = await mountWeek("#/", gate.fetchImpl);
+
+    await pickMergedRange("2d");
+    expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("0");
+    expect(within(mergedRegion()).getByText("Nothing merged in the last 2 days.")).toBeTruthy();
+
+    await pickMergedRange(from);
+    demoRows.unshift(merged(30, "HOLO-30", on(14, 14, 5)));
+    setSystemTime(new Date(Date.now() + POLL_INTERVAL_MS + 1000));
+    await act(() => client.refetchQueries({ queryKey: ["route", DEMO, from === "Today" ? "/shipped?limit=50" : "/shipped?limit=200"], type: "active" }));
+    for (let round = 0; round < 4; round += 1) await act(settle);
+    expect(mergedTickets()).toEqual(from === "Today" ? ["HOLO-30"] : ["HOLO-30", "HOLO-25"]);
+
+    gate.hold();
+    await pickMergedRange("2d");
+    expect(mergedTickets()).toEqual(["HOLO-30"]);
+    expect(mergedRegion().querySelector("[data-count]")).toBeNull();
+    expect(within(mergedRegion()).queryByText("Nothing merged in the last 2 days.")).toBeNull();
+
+    await gate.release();
+    expect(mergedTickets()).toEqual(["HOLO-30"]);
+    expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("1");
+
+    setSystemTime();
+    cleanup();
+  }
+});
+
+test("switching to a wider range while a narrower range is still pending keeps only the rows visible immediately before the new selection", async () => {
+  const gate = gatedWeekFleet({
+    [DEMO]: [[
+      merged(30, "HOLO-30", on(14, 14, 5)),
+      merged(25, "HOLO-25", on(11, 10, 0)),
+    ]],
+    [WRITER]: [[merged(19, "CROTON-19", on(13, 16, 30))]],
+  });
+  await mountWeek("#/?project=holophyte", gate.fetchImpl);
+  await pickMergedRange("7d");
+  expect(mergedTickets()).toEqual(["HOLO-30", "HOLO-25"]);
+
+  gate.hold();
+  await pickMergedRange("2d");
+  expect(mergedTickets()).toEqual(["HOLO-30"]);
+
+  fireEvent.click(screen.getByRole("button", { name: /Switch project$/ }));
+  await act(settle);
+  fireEvent.click(screen.getByRole("option", { name: "All projects" }));
+  for (let round = 0; round < 6; round += 1) await act(settle);
+
+  await pickMergedRange("7d");
+  expect(mergedTickets()).toEqual(["HOLO-30"]);
+  expect(mergedRegion().querySelector("[data-count]")).toBeNull();
+
+  await gate.release();
+  expect(mergedTickets()).toEqual(["HOLO-30", "CROTON-19", "HOLO-25"]);
+  expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("3");
 });
 
 test("pointing at or focusing an unpicked range prefetches its /shipped queries for each answering host, so picking it sends no second request", async () => {
