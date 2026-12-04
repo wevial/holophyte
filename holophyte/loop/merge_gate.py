@@ -7,6 +7,7 @@ import store.read
 from holophyte.agents.review_workspace import cut_base
 from holophyte.babysit.babysitter import _babysit
 from holophyte.board.projection import block_ticket, ledger, merge_drift, mirror_task
+from holophyte.commit_hygiene import strip_attribution
 from holophyte.config.config_tables import merge_config, sweep_config, verify_config
 from holophyte.config.pipeline_settings import current_checks
 from holophyte.environment_git import refuse_environment_history
@@ -30,6 +31,8 @@ from holophyte.loop.task_worktree import (
     run_worktree_setup,
     setup_commands,
 )
+from holophyte.note_privacy import private_texts, withhold_history
+from holophyte.pr.capture_files import untrack_capture_files
 from holophyte.pr.pullrequest import (
     _opens_draft,
     _prepare_pr,
@@ -369,8 +372,6 @@ def _fail_gate_verify(conn, run_id, provider, task_id, branch, wt, synced,
 
 
 def _clean_local_head(project, conn, run_id, beat_s, wt, branch):
-    from holophyte.commit_hygiene import strip_attribution
-
     with heartbeat_while(conn, run_id, beat_s):
         strip_attribution(project, wt, branch)
     return sh(["git", "rev-parse", branch], wt)
@@ -378,10 +379,6 @@ def _clean_local_head(project, conn, run_id, beat_s, wt, branch):
 
 def _prepare_push_gate(project, conn, run_id, provider, task_id, branch, wt,
                        beat_s, sha):
-    from holophyte.commit_hygiene import strip_attribution
-    from holophyte.note_privacy import private_texts, withhold_history
-    from holophyte.pr.capture_files import untrack_capture_files
-
     with heartbeat_while(conn, run_id, beat_s):
         strip_attribution(project, project.path, branch)
         untrack_capture_files(project, branch)
@@ -475,8 +472,6 @@ def _park_for_approval(conn, run_id, provider, task_id, branch, sha):
 
 
 def _merge(project, conn, run_id, provider, task_id, task, branch, wt, sha):
-    from holophyte.commit_hygiene import strip_attribution
-
     strip_attribution(project, wt, branch)
     sha = sh(["git", "rev-parse", branch], wt)
     checked = refuse_environment_history(project, branch, action="merge")
