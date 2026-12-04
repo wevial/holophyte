@@ -15,7 +15,6 @@ from holophyte.serve.server import authorized
 PREFS_PATH = "/prefs"
 PREFS_FILE = "console-prefs.json"
 MAX_PREFS_BODY = 16 * 1024
-KEYS = ("day_log", "merged_rows")
 PRESETS = get_args(DayLogPrefs.__annotations__["preset"])
 DAY_LOG_FIELDS = tuple(DayLogPrefs.__annotations__)
 MERGED_ROWS = get_args(MergedRows)
@@ -72,8 +71,8 @@ def check_body(body):
     if not isinstance(body, dict):
         raise ValueError("body must be a JSON object")
     for key, value in body.items():
-        if key not in KEYS:
-            allowed = ", ".join(KEYS)
+        if key not in CHECKS:
+            allowed = ", ".join(CHECKS)
             raise ValueError(f"{key} is not a preference; only {allowed}")
         if value is not None:
             CHECKS[key](value)
@@ -114,9 +113,8 @@ def read_prefs(home):
     try:
         document = stored(home)
     except ValueError as bad:
-        return {**{key: None for key in KEYS},
-                "updated_ms": None, "error": str(bad)}
-    return {**{key: document.get(key) for key in KEYS},
+        return {**dict.fromkeys(CHECKS), "updated_ms": None, "error": str(bad)}
+    return {**{key: document.get(key) for key in CHECKS},
             "updated_ms": document.get("updated_ms")}
 
 
