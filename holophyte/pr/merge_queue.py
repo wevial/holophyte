@@ -6,7 +6,7 @@ import store
 from holophyte.config.config_tables import merge_config
 from holophyte.loop.gates import InfraFailure
 from holophyte.loop.stop import stop_if_requested
-from holophyte.pr import github, pr_status
+from holophyte.pr import github, pr_activity, pr_status
 from holophyte.redact import safe_print as print
 
 ENQUEUE_MUTATION = """
@@ -410,5 +410,7 @@ def verified_merge(project, conn, run_id, provider, task_id, issue_id, branch,
             _merge_gate(project, conn, run_id, provider, task_id, issue_id,
                         branch, wt, beat_s, sha, verify_cmd, contracts, ticket,
                         budget_min, sync_main=False, run_checks=run_checks)
+        if not exempt_checks:
+            pr_activity.record_checks_gate(conn, run_id, "clear", sha)
     return _merge_pr(project, conn, run_id, provider, task_id, branch, wt, sha,
                      beat_s, pull, reviewed=reviewed, retry_conflicts=retry_conflicts)

@@ -125,11 +125,13 @@ def pinned_raw_checks(conn, run_id):
 
 
 def checks_unpinned(conn, run_id, pinned):
-    if pinned is None:
+    if not isinstance(pinned, dict):
         return True
     if "checks_unpinned" in pinned:
         return bool(pinned["checks_unpinned"])
-    if any("after" in stage for stage in pinned.get("stages", [])):
+    stages = pinned.get("stages")
+    if isinstance(stages, list) and any(
+            isinstance(stage, dict) and "after" in stage for stage in stages):
         return False
     return _legacy_checks_unpinned(conn, run_id, pinned.get("id"))
 

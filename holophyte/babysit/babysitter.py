@@ -71,7 +71,7 @@ from holophyte.loop.gates import (
 from holophyte.loop.run import Run
 from holophyte.loop.runs import heartbeat_while, record_round, set_phase
 from holophyte.loop.stop import boundary, fix_state, paused_goal, stop_if_requested
-from holophyte.pr import github, pr_ready, pr_status
+from holophyte.pr import github, pr_activity, pr_ready, pr_status
 from holophyte.pr.missing_checks import Retrigger, unreported
 from holophyte.pr.pr_head import _just_pushed_state, _pr_terminal
 from holophyte.pr.pr_media import capture_spec_digest
@@ -146,11 +146,14 @@ def _merge_origin_main(project, conn, run_id, provider, task_id, branch, wt,
         merged = sha
     else:
         merged = detail
+    pr_activity.mark_checks_pending(conn, run_id, sha, merged)
     with heartbeat_while(conn, run_id, beat_s):
         stop_if_requested(conn, run_id, "merge_gate")
         github.push_branch(project, branch,
                            notes=note_privacy.private_texts(conn, run_id))
-    merged = sh(["git", "rev-parse", branch], wt)
+    pushed = sh(["git", "rev-parse", branch], wt)
+    pr_activity.mark_checks_pending(conn, run_id, merged, pushed)
+    merged = pushed
     print(f"[holo2] pushed {branch} to {github.REMOTE} at {merged[:12]}"
           " after the conflict merge")
     if merged != sha:
@@ -270,7 +273,8 @@ def _babysit_pass(run, beat_s, ticket, verify_cmd, contracts, criteria=(),
         reviewed) if just_pushed else None)
     refresh = {}  # Only the known main-refresh update inherits the quiet clock.
     check_fix = CheckFix()  # One rerun, capped fix rounds per babysit.
-    gate = GateTrack(verified=verified, needs_checks=needs_checks)
+    gate = GateTrack(verified=verified, needs_checks=needs_checks,
+                     conn=conn, run_id=run_id)
     pass_no, refreshes, triaged = 0, 0, {}
     marked, released = False, None
     approved_sha = reviewed if approved else None

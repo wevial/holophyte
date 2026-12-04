@@ -5,7 +5,7 @@ from holophyte.babysit import queue_eject
 from holophyte.babysit.check_fix import fix_checks_or_park
 from holophyte.config.config_tables import merge_config
 from holophyte.loop.runs import heartbeat_while, set_phase
-from holophyte.pr import merge_queue, pr_status
+from holophyte.pr import merge_queue, pr_activity, pr_status
 from holophyte.pr.missing_checks import Retrigger
 from holophyte.pr.pr_head import _pr_terminal
 
@@ -15,6 +15,8 @@ class GateTrack:
     verified: str | None = None
     exempt_fix: str | None = None
     needs_checks: bool = False
+    conn: object = None
+    run_id: int | None = None
 
     def is_exempt(self, sha):
         return not self.needs_checks and sha == self.exempt_fix
@@ -27,12 +29,15 @@ class GateTrack:
     def record_gated(self, sha):
         self.verified = sha
         self.needs_checks = False
+        pr_activity.record_checks_gate(self.conn, self.run_id, "clear", sha)
 
     def record_refresh(self, before, after):
         if after != before:
             self.verified = None
             self.exempt_fix = None
             self.needs_checks = True
+            pr_activity.record_checks_gate(self.conn, self.run_id, "pending",
+                                           after)
 
 
 def _refresh_branch(run, sha, beat_s, pull, reviewed, gate, refreshes, **kw):

@@ -16,6 +16,7 @@ from holophyte.config.pipeline_settings import (
     CHECK_AFTER,
     check_secrets,
     current_checks,
+    pinned_checks_problem,
 )
 from holophyte.isolation.isolation_git import git
 from holophyte.isolation.launcher import SignalExit
@@ -60,9 +61,9 @@ def run_required(project, conn, run_id, beat_s, wt, base_sha, sha, *,
                  incomplete=None, **detail):
     findings, entries = [], []
     missed = [] if incomplete is None else incomplete
-    pinned = pinned_for_required(conn, run_id)
+    pinned, problem = pin_for_required(conn, run_id)
     if pinned is None:
-        missed.append("checks were not pinned")
+        missed.append(problem)
         return findings
     for after in CHECK_AFTER:
         if record.checks_guarded(conn, run_id, lambda after=after: entries.extend(
@@ -84,16 +85,26 @@ def run_required(project, conn, run_id, beat_s, wt, base_sha, sha, *,
 
 
 def pinned_for_required(conn, run_id):
+    return pin_for_required(conn, run_id)[0]
+
+
+def pin_for_required(conn, run_id):
     if conn is None or run_id is None:
-        return None
-    pinned = record.checks_guarded(conn, run_id, lambda: _validated_pin(
+        return None, "checks were not pinned"
+    result = record.checks_guarded(conn, run_id, lambda: _validated_pin(
         conn, run_id))
-    return None if pinned in (None, record.REFUSED) else pinned
+    if result is record.REFUSED:
+        return None, "checks were not pinned"
+    return result
 
 
 def _validated_pin(conn, run_id):
     pinned = pipelines.run_pipelines(conn, [run_id]).get(run_id)
-    return None if record.checks_unpinned(conn, run_id, pinned) else pinned
+    if record.checks_unpinned(conn, run_id, pinned):
+        return None, "checks were not pinned"
+    if problem := pinned_checks_problem(pinned):
+        return None, problem
+    return pinned, None
 
 
 def _prior(conn, run_id, stage_id, sha, *, current_only=False):

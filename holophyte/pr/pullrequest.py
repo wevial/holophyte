@@ -62,11 +62,14 @@ def _resume_on_pr(run, carried, verify_cmd, contracts, body, criteria=()):
     synced_moved = sha != carried.sha
     with store.transaction(conn):
         store.set_pull_request(conn, run_id, url, carried.sha)
+        if synced_moved:
+            pr_activity.record_checks_gate(conn, run_id, "pending", sha)
         store.record_event(conn, run_id, "pull_request",
                            f"resuming run {carried.run_id}'s candidate {branch}"
                            f" at {sha[:12]} on {url}"
                            + (" after an approval" if carried.approved
                               else " for another babysit pass"))
+    needs_checks = synced_moved or pr_activity.checks_pending(conn, run_id)
     print(f"[holo2] {task_id}: candidate {branch} is open as {url};"
           " babysitting it")
     beat_s = sweep_config(project).heartbeat_stale_ms / 2000
@@ -83,7 +86,7 @@ def _resume_on_pr(run, carried, verify_cmd, contracts, body, criteria=()):
         run, beat_s, ticket,
         verify_cmd, contracts, criteria, approved=carried.approved,
         reviewed=reviewed, verified=None, just_pushed=pushed,
-        needs_checks=synced_moved,
+        needs_checks=needs_checks,
         fix_note=None if not note or note.startswith(pr_activity.WAKE_NOTE)
         else note)
     return run_state.land(run, True)
@@ -500,6 +503,7 @@ def _push_and_open(project, conn, run_id, branch, title, text, beat_s,
                 if adopted else f"pull request open: {url}")
             # The PR is the run's `prUrl` from now, even for a run that never parks.
             store.set_pull_request(conn, run_id, url)
+            pr_activity.record_checks_gate(conn, run_id, "clear", sha)
     with heartbeat_while(conn, run_id, beat_s):
         written = _adopt_evidence(project, url, text, notes) if adopted else text
         pull = pr_status.parse_pr_url(url)

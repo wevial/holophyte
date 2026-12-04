@@ -207,6 +207,47 @@ class PinReadFailureGateTests(LoopFixture):
         self.assertIn(("pipeline_checks", "pin"),
                       [(event["write"], event.get("phase")) for event in events])
 
+    def test_a_malformed_pinned_check_definition_fails_closed_at_local_gate(
+            self):
+        self.configure(
+            UNTRIMMED + check_table("lint", "implement",
+                                    ["! test -f broken.txt"], "required"))
+
+        class AdvanceMainAndCorruptPin(Idle):
+            role = "review"
+
+            def play(inner, cwd, turn):
+                (self.target / "broken.txt").write_text("BROKEN\n")
+                self.git("add", "broken.txt")
+                self.git("commit", "-q", "-m", "main adds broken")
+                with sqlite3.connect(self.db) as conn:
+                    [(pid, doc)] = conn.execute(
+                        "SELECT id, document FROM pipelines").fetchall()
+                    parsed = json.loads(doc)
+                    for stage in parsed["stages"]:
+                        if stage.get("id") == "lint":
+                            stage["after"] = "review"
+                    conn.execute(
+                        "UPDATE pipelines SET document = ? WHERE id = ?",
+                        (json.dumps(parsed), pid))
+                record.PINNED_CHECKS.clear()
+                return APPROVE.play(cwd, turn)
+
+        self.loop(Commit("work", path="app.txt"),
+                  AdvanceMainAndCorruptPin(""))
+
+        self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
+                         [("failed", "verify")])
+        self.assertFalse((self.target / "app.txt").exists())
+        merged_head = self.git("rev-parse", BRANCH).strip()
+        attempts = self.check_attempts("lint")
+        self.assertEqual(len(attempts), 1)
+        self.assertNotEqual(attempts[0][0], merged_head)
+        [(failure_text,)] = self.read(
+            "SELECT text FROM ledger WHERE kind = 'failure'")
+        self.assertIn("did not complete", failure_text)
+        self.assertIn("lint", failure_text)
+
 
 class RefreshedQueueRetryTests(ConflictingMainHelpers, MergeModeFixture):
     def move_remote_main(self, path, body):
@@ -439,6 +480,101 @@ class RefreshedQueueRetryTests(ConflictingMainHelpers, MergeModeFixture):
             "SELECT text FROM ledger WHERE runId = 2 AND kind = 'failure'")
         self.assertIn("did not complete", failure_text)
         self.assertIn("not pinned", failure_text)
+
+    def test_a_parked_refresh_preserves_pending_required_checks_across_resume(
+            self):
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "auto"\npr_quiet_sec = 0\n'
+            + 'pr_main_refreshes = 1\n'
+            + check_table("post_trim", "trim",
+                          ["! test -f from_main.txt"], "required"))
+        self.fake_route(
+            states=[self.pr_state(mergeable="CONFLICTING"), self.pr_state()])
+        self.loop(
+            Commit("work", path="app.txt"), APPROVE,
+            self.move_remote_main("from_main.txt", "from main\n"),
+            provider=self.provider())
+        self.assertEqual(
+            self.read("SELECT id, phase, outcome FROM runs"),
+            [(1, "awaiting_merge_approval", None)])
+        original, refreshed = [sha for _, sha in self.pushed()]
+        self.assertNotEqual(original, refreshed)
+        for path in self.api_dir.iterdir():
+            path.unlink()
+        self.serve(self.pr_state([self.DEFECT], head=refreshed),
+                   self.pr_state())
+        holophyte.cli.operator.babysit_ticket(
+            self.project, "KO-131", holophyte.cli.operator.BABYSIT_DEFAULT_NOTE,
+            out=io.StringIO())
+
+        self.loop(
+            Reply("THREAD 1: ADDRESS -- real bug"),
+            Commit("fix bug", path="fix.txt"),
+            APPROVE, Idle(""),
+            provider=self.provider())
+
+        self.assertEqual(
+            self.read("SELECT outcome, failureKind, mergeSha FROM runs"
+                      " WHERE id = 2"),
+            [("failed", "verify", None)])
+        fixed = self.pushed()[-1][1]
+        self.assertNotEqual(fixed, refreshed)
+        self.assertEqual(
+            [v for kind, v in self.api_calls() if kind == "merge"], [])
+        attempts = self.stage_attempts("post_trim")
+        self.assertEqual(attempts[0][:3], (original, "pass", "next"))
+        self.assertEqual(attempts[-1][:3], (fixed, "fail", "on_fail"))
+        self.assertTrue(attempts[-1][3]["gate"])
+        [(failure_text,)] = self.read(
+            "SELECT text FROM ledger WHERE runId = 2 AND kind = 'failure'")
+        self.assertIn("post_trim", failure_text)
+
+    def test_a_resumed_babysitter_fix_with_malformed_pinned_check_fails_closed(
+            self):
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "auto"\npr_quiet_sec = 0\n'
+            + check_table("post_trim", "trim", ["! test -f fix.txt"],
+                          "required"))
+        self.fake_route(states=[self.pr_state(checks="pending")])
+        self.loop(Commit("work", path="app.txt"), APPROVE, Idle(""),
+                  provider=self.provider())
+        original = self.git("rev-parse", f"refs/heads/{BRANCH}").strip()
+        with sqlite3.connect(self.db) as conn:
+            [(pid, doc)] = conn.execute(
+                "SELECT id, document FROM pipelines").fetchall()
+            parsed = json.loads(doc)
+            for stage in parsed["stages"]:
+                if stage.get("id") == "post_trim":
+                    stage["after"] = "review"
+            conn.execute(
+                "UPDATE pipelines SET document = ? WHERE id = ?",
+                (json.dumps(parsed), pid))
+        for path in self.api_dir.iterdir():
+            path.unlink()
+        self.serve(self.pr_state([self.DEFECT], head=original), self.pr_state())
+        holophyte.cli.operator.babysit_ticket(
+            self.project, "KO-131", holophyte.cli.operator.BABYSIT_DEFAULT_NOTE,
+            out=io.StringIO())
+
+        with patch.dict(record.PINNED_CHECKS, clear=True):
+            self.loop(
+                Reply("THREAD 1: ADDRESS -- real bug"),
+                Commit("fix bug", path="fix.txt"),
+                APPROVE, Idle(""),
+                provider=self.provider())
+
+        self.assertEqual(
+            self.read("SELECT outcome, failureKind, mergeSha FROM runs"
+                      " WHERE id = 2"),
+            [("failed", "verify", None)])
+        self.assertEqual(
+            [v for kind, v in self.api_calls() if kind == "merge"], [])
+        [(failure_text,)] = self.read(
+            "SELECT text FROM ledger WHERE runId = 2 AND kind = 'failure'")
+        self.assertIn("did not complete", failure_text)
+        self.assertIn("post_trim", failure_text)
 
 
 if __name__ == "__main__":

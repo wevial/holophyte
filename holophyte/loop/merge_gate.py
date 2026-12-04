@@ -8,6 +8,7 @@ from holophyte.babysit.babysitter import _babysit
 from holophyte.board.projection import block_ticket, ledger, merge_drift, mirror_task
 from holophyte.commit_hygiene import strip_attribution
 from holophyte.config.config_tables import merge_config, sweep_config, verify_config
+from holophyte.config.pipeline_settings import pinned_checks_problem
 from holophyte.environment_git import refuse_environment_history
 from holophyte.isolation.launcher import SignalExit
 from holophyte.loop import run as run_state
@@ -425,9 +426,9 @@ def _pinned_has_required_checks(pinned):
 
 
 def _require_checks_pin(conn, run_id, provider, task_id, branch, wt, sha):
-    pinned = checks.pinned_for_required(conn, run_id)
+    pinned, problem = checks.pin_for_required(conn, run_id)
     if pinned is None:
-        notice = "required checks did not complete (checks were not pinned)"
+        notice = f"required checks did not complete ({problem})"
         _gate_attempt(
             conn, run_id, sha, wt,
             lambda: _fail_gate_verify(
@@ -441,7 +442,8 @@ def _has_required_checks(conn, run_id):
         return True
     try:
         pinned = pipelines.run_pipelines(conn, [run_id]).get(run_id)
-        if record.checks_unpinned(conn, run_id, pinned):
+        if (record.checks_unpinned(conn, run_id, pinned)
+                or pinned_checks_problem(pinned)):
             return True
     except SignalExit:
         raise
