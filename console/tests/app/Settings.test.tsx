@@ -777,9 +777,9 @@ test("clicking 10 on Overview saves 10 when merged_rows is null or the initial p
   const delayed = fleet(undefined, null, false, { get: () => new Promise<Response>((resolve) => { resolveGet = resolve; }) });
   await mount("#/settings/overview?project=relos", delayed);
   await click(mergedRows().getByRole("button", { name: "10" }));
+  expect(delayed.puts.map((put) => put.body)).toEqual([{ merged_rows: 10 }]);
   resolveGet(Response.json({ day_log: null, merged_rows: 20, updated_ms: null }));
   await act(settle);
   await act(settle);
-  expect(delayed.puts.map((put) => put.body)).toEqual([{ merged_rows: 10 }]);
   expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "true"], ["20", "false"], ["All", "false"]]);
 });
