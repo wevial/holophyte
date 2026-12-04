@@ -1274,17 +1274,15 @@ class HostSecretsTests(HostServeCase):
 
     def test_a_rotated_secret_stays_redacted_in_stages_after_another_route(self):
         secret_a = 'rotated-stage-secret-a-0123456789'
-        secret_b = 'rotated-stage-secret-b-9876543210-longer'
         self.set_config('alpha', api_key=secret_a)
         self.seed_stage('alpha', f'saw {secret_a}')
         self.start()
-        self.set_config('alpha', api_key=secret_b)
+        self.set_config('alpha', api_key='rotated-stage-secret-b-9876543210-longer')
         self.assertEqual(self.request('GET', '/status')[0], 200)
         self.assert_stage_error('alpha', 'saw [redacted]', absent=secret_a)
 
     def test_a_rotated_secret_stays_redacted_in_turns_after_another_route(self):
         secret_a = 'rotated-turn-secret-a-0123456789'
-        secret_b = 'rotated-turn-secret-b-9876543210-longer'
         self.set_config('alpha', api_key=secret_a)
         with store.open(str(Project.locate(self.paths['alpha']).store_path)) as conn:
             store.record_agent_session(
@@ -1294,33 +1292,30 @@ class HostSecretsTests(HostServeCase):
                 payload=json.dumps(dict(role='implement', route='primary',
                                         label=f'claude {secret_a}')))
         self.start()
-        self.set_config('alpha', api_key=secret_b)
+        self.set_config('alpha', api_key='rotated-turn-secret-b-9876543210-longer')
         self.assertEqual(self.request('GET', '/status')[0], 200)
         code, body = self.request('GET', '/projects/alpha/runs/1/turns')
-        self.assertEqual(code, 200)
         (turn,) = body['turns']
-        self.assertEqual((turn['label'], turn['session_id']),
-                         ('claude [redacted]', 'sess-[redacted]'))
+        self.assertEqual((code, turn['label'], turn['session_id']),
+                         (200, 'claude [redacted]', 'sess-[redacted]'))
         self.assertNotIn(secret_a, json.dumps(body))
 
     def test_a_serve_validation_error_still_remembers_parsed_secrets(self):
         secret_a = 'serve-error-secret-a-0123456789'
-        secret_b = 'serve-error-secret-b-9876543210-longer'
         self.seed_stage('alpha', f'saw {secret_a}')
         self.set_config('alpha', "\n[serve]\nactions = 'false'", api_key=secret_a)
         self.start()
         code, status = self.request('GET', '/status')
-        self.assertEqual(code, 200)
         alpha_row = next(p for p in status['projects']
                          if p['path'] == str(self.paths['alpha']))
-        self.assertIsNone(alpha_row['name'])
+        self.assertEqual((code, alpha_row['name']), (200, None))
         self.assertIn('[serve] actions', alpha_row['error'])
-        self.set_config('alpha', '\n[serve]\nactions = false', api_key=secret_b)
+        self.set_config('alpha', '\n[serve]\nactions = false',
+                        api_key='serve-error-secret-b-9876543210-longer')
         self.assert_stage_error('alpha', 'saw [redacted]', absent=secret_a)
 
     def test_a_reload_remembers_each_projects_secrets_before_the_next_loads(self):
         secret_a = 'concurrent-secret-a-0123456789'
-        secret_b = 'concurrent-secret-b-9876543210-longer'
         beta_config = Project.locate(self.paths['beta']).config_path
         self.seed_stage('alpha', f'saw {secret_a}')
         self.start()
@@ -1337,7 +1332,7 @@ class HostSecretsTests(HostServeCase):
         with patch.object(holophyte.config.project, 'load_config',
                           side_effect=slow_beta_load), \
              self.paused_get('/status', entered, release):
-            self.set_config('alpha', api_key=secret_b)
+            self.set_config('alpha', api_key='concurrent-secret-b-9876543210-longer')
             self.assert_stage_error('alpha', 'saw [redacted]', absent=secret_a)
 
     def test_a_reload_during_anothers_pipeline_request_does_not_leak_patterns(self):
