@@ -65,7 +65,8 @@ def _left_open(conn, run_id, review_round, criteria):
     numbers = dict(numbered(conn, run_id, criteria))
     return sorted({finding["line"] for finding
                    in _findings_across_resumes(conn, run_id, review_round)
-                   if finding.get("path") == store.CRITERIA_PATH
+                   if finding.get("target") is None
+                   and finding.get("path") == store.CRITERIA_PATH
                    and finding.get("line") in numbers})
 
 

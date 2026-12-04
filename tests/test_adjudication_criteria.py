@@ -269,6 +269,28 @@ class AdjudicationCriteriaTests(LoopFixture):
         self.assertIn("the round is FAIL regardless of the verdict line", prompt)
         self.assertNotIn("REQUEST_CHANGES", prompt)
 
+    def test_a_json_code_finding_on_a_criteria_file_does_not_leave_c1_open(self):
+        criteria_code = Reply(json.dumps({
+            "verdict": "REQUEST_CHANGES",
+            "criteria": [{"id": "C1", "status": "met", "reason": "covered",
+                          "witness": "tests/test_thing.py::test_it_works"}],
+            "findings": [{"path": "criteria", "line": 1, "severity": "p1",
+                          "category": "correctness", "target": "code",
+                          "message": "drops the trailing newline"}],
+            "follow_ups": [], "refuted": [],
+            "scope": [{"path": "criteria", "status": "needed",
+                       "reason": "the scripted work"}],
+        }))
+        fake, _ = self.loop(Commit("first cut", path="criteria"),
+                            REQUEST_CHANGES,
+                            Commit("fix round 1", path="criteria"),
+                            criteria_code,
+                            Commit("fix round 2", path="criteria"),
+                            Reply(PROSE_PASS))
+
+        self.assertNotIn(LEFT_OPEN, fake.turns[-1].goal)
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
 
 class SteeredAdjudicationTests(SteerFixture):
     def test_an_adjudication_repeated_after_a_steer_still_refuses_a_prose_pass(self):

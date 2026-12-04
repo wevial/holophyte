@@ -26,12 +26,12 @@ from holophyte.config.agent_settings import agent_command, review_route
 from holophyte.config.config_tables import merge_config
 from holophyte.config.reader import adversary_credential
 from holophyte.loop.gates import InfraFailure
-from holophyte.redact import redact_document
 from holophyte.redact import safe_print as print
 from holophyte.review import consolidate, review_runner
 from holophyte.review.json_reply import (
     CONSOLIDATED_SCHEMA_FILE,
     COUNCIL_SCHEMA_FILE,
+    DESCRIBED,
     REPLY_BRIEF,
     RenderedReply,
     SchemaBrief,
@@ -43,12 +43,12 @@ from holophyte.review.json_reply import (
     rendered,
     reply_object,
     retry_brief,
+    stored_findings,
 )
 from holophyte.review.reply_parsing import (
     WITNESS_TEST_RE,
     cited_approval,
     criteria_statuses,
-    unparsed_path,
 )
 from store.working import working
 
@@ -59,7 +59,6 @@ UNREADABLE = "reply failed the council reply schema twice"
 UNCONSOLIDATED = "reply failed the consolidated reply schema twice"
 SHARED = "raised by two or more seats at the same path and line"
 UNREASONED = "dropped without a reason"
-DESCRIBED = "PR description"
 SETTLED_KIND = "pr_text_settled"
 RANKS = {"not_met": 0, "unwitnessed": 1, "met": 2}
 TURN_FAILURES = (InfraFailure, OSError, subprocess.SubprocessError,
@@ -198,24 +197,6 @@ def merged(values, criteria, wt, sha):
             "follow_ups": union(values, "follow_ups"),
             "scope": merged_scope(values),
             "refuted": union(values, "refuted")}
-
-
-def stored_findings(findings):
-    stored = []
-    for finding in findings:
-        message = message_line(finding["message"])
-        path = (DESCRIBED if finding["target"] == "description" else
-                candidate_path(kept_line(finding["path"])))
-        entry = {"path": path or unparsed_path(message),
-                 "severity": finding["severity"], "message": message,
-                 "category": finding["category"],
-                 "target": finding["target"]}
-        if finding["line"] is not None and finding["line"] > 0:
-            entry["line"] = finding["line"]
-        if "raised_by" in finding:
-            entry["raised_by"] = finding["raised_by"]
-        stored.append(entry)
-    return redact_document(stored)
 
 
 def union(values, field, key=None):

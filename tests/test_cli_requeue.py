@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -34,7 +35,8 @@ from holophyte.babysit import maintainer_notes
 from holophyte.board import linear_provider
 from holophyte.config.config_tables import board_config
 from holophyte.holo import cli as holo_cli
-from holophyte.loop.runs import open_store
+from holophyte.loop.runs import open_store, record_round
+from holophyte.review.json_reply import read_reply
 from tests.fake_agent import APPROVE, Commit
 from tests.loop_fixture import LoopFixture, StubProvider, a_task
 from tests.phase_fixture import park_run
@@ -732,6 +734,44 @@ class RequeuedClaimTests(LoopFixture):
         self.assertIn("x" * 1000, prompt)
         self.assertIn("y" * 490, prompt)
         self.assertNotIn("y" * 500, prompt)
+
+    def test_structured_json_findings_keep_path_and_line_in_requeue_context(
+            self):
+        conn = open_store(self.project)
+        self.addCleanup(conn.close)
+        project_id = store.tickets.ensure_project(
+            conn, StubProvider.TEAM, self.target)
+        ticket = holophyte.board.projection.mirror_task(conn, project_id, a_task())
+        run = store.claim(conn, project_id, ticket, now=T0)
+        store.tickets.transition(conn, ticket, "in_flight")
+        reply, _ = read_reply(json.dumps({
+            "verdict": "REQUEST_CHANGES",
+            "criteria": [],
+            "findings": [
+                {"path": "parser.py", "line": 2, "severity": "p1",
+                 "category": "correctness", "target": "code",
+                 "message": "crashes on empty input"},
+                {"path": "Dockerfile", "line": None, "severity": "p2",
+                 "category": "maintainability", "target": "code",
+                 "message": "pin the base image"},
+            ],
+            "follow_ups": [],
+            "scope": [],
+            "refuted": [],
+        }))
+        record_round(None, conn, run, 1, "review", reply, None, True, "",
+                     route="reviewer-model")
+        store.release(conn, run, "failed", "review rejected", now=T0 + MINUTE)
+        store.requeue(conn, ticket, "retry parser", now=T0 + 2 * MINUTE)
+        conn.commit()
+
+        prompt = self.implement_prompt()
+
+        opening = prompt[:prompt.index("Implement this task in this repo:")]
+        self.assertIn("parser.py:2 [p1] [correctness] crashes on empty input",
+                      opening)
+        self.assertIn("Dockerfile [p2] [maintainability] pin the base image",
+                      opening)
 
 
 if __name__ == "__main__":

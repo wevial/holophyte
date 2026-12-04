@@ -2496,6 +2496,7 @@ both are 404 as any unknown path.
 {"day_log": {"preset": "manual",
              "items": {"merged": true, "review-round_2": false},
              "projects": {"lotuspod": false}},
+ "merged_rows": 20,
  "updated_ms": 1788450534491}
 ```
 
@@ -2504,13 +2505,15 @@ stored: `preset` is one of `highlights`, `everything` and `manual`;
 `items` maps the console's item ids (letters, digits, `-` and `_`, up to
 64 characters) and `projects` maps project names (up to 128 characters)
 to booleans, each at most 64 entries. The daemon checks that shape and
-leaves its meaning to the console. `updated_ms` is when the document was
+leaves its meaning to the console. `merged_rows` is how many merged rows
+the Overview lists at a time — `5`, `10`, `20`, `"all"`, or null when
+unset (an older daemon leaves it out). `updated_ms` is when the document was
 last written, in epoch milliseconds, or null when it never was. With no
-file both are null. A file that cannot be read or parsed answers 200 with
-both null and an `error` naming the file and the reason.
+file every field is null. A file that cannot be read or parsed answers 200 with
+every field null and an `error` naming the file and the reason.
 
 `PUT /prefs` takes a JSON object holding some of the document's keys,
-today only `day_log`. Each key given replaces that key's value and null
+today `day_log` and `merged_rows`. Each key given replaces that key's value and null
 removes it; a key not given keeps its stored value, so `{}` changes
 nothing but `updated_ms`. Two writers race key by key: the last write
 wins, and there is no `If-Match`. It answers 200 with the whole stored
@@ -2526,10 +2529,10 @@ Content-Type: application/json
 
 Refusals are 400 with an `error` naming the key or field, and nothing is
 written: a body over 16 KiB (checked before it is parsed), a body that is
-not a JSON object, a key other than `day_log`, and a `day_log` of another
+not a JSON object, a key other than `day_log` or `merged_rows`, a `day_log` of another
 shape (a missing or unknown field, another `preset`, an item id or
 project name out of bounds, a value that is not a boolean, more than 64
-entries).
+entries), and a `merged_rows` other than `5`, `10`, `20`, `"all"`, or null.
 
 `GET /prefs` is a read route: open on loopback and behind the machine
 token beyond it, as the root's `GET /status` is. `PUT /prefs` answers
@@ -2888,7 +2891,7 @@ each behind the machine token alone.
 | --- | --- |
 | 204 | `OPTIONS` on any path: the CORS preflight, empty, with the `Access-Control-*` headers above |
 | 401 | a non-loopback daemon, any route but `/`, its files and `/peers`, without the exact `Authorization: Bearer` value; body `{}`; on a host daemon also a project's own token presented at the root or under another project's prefix, and `PUT /prefs` on any bind without the machine token |
-| 400 | `/runs` or `/holds` with a bad `limit`; `/shipped` with a bad `limit`, `before` or `outcome`; `/history` with a missing or non-integer `since`, a non-integer `until`, an `until` at or before `since`, or a bad `limit`, `offset`, `sort`, `order`, `state` or `failure`; `/ledger` with a missing or non-integer `since`, a bad `limit` or an unknown `kind`; `/report` with a `since` not `Nh`, `Nd` or `all`; `/runs/N`, `/runs/N/files`, `/runs/N/ledger` or `/runs/N/merge` with a non-integer `N`; on a host daemon, `PUT /prefs` with a body over 16 KiB, not a JSON object, a key other than `day_log` or a `day_log` of another shape, `error` naming the key or field |
+| 400 | `/runs` or `/holds` with a bad `limit`; `/shipped` with a bad `limit`, `before` or `outcome`; `/history` with a missing or non-integer `since`, a non-integer `until`, an `until` at or before `since`, or a bad `limit`, `offset`, `sort`, `order`, `state` or `failure`; `/ledger` with a missing or non-integer `since`, a bad `limit` or an unknown `kind`; `/report` with a `since` not `Nh`, `Nd` or `all`; `/runs/N`, `/runs/N/files`, `/runs/N/ledger` or `/runs/N/merge` with a non-integer `N`; on a host daemon, `PUT /prefs` with a body over 16 KiB, not a JSON object, a key other than `day_log` or `merged_rows`, a `day_log` of another shape, or a `merged_rows` other than `5`, `10`, `20`, `"all"`, or null, `error` naming the key or field |
 | 404 | `/runs/N`, `/runs/N/files`, `/runs/N/ledger` or `/runs/N/merge` with no such run, body carries `run`; `/tickets/KO-n` with no mirrored ticket, body `{}`; any other path with no console file behind it; body carries `path`, and `detail` when the console is not built. On a host daemon also `/projects/NAME/...` for a name outside the registry, and a project route at the root, both before any store is opened; `restart-daemon` on a project daemon or under `/projects/NAME/actions/`, or with `[serve] actions` off; `PUT /prefs` with `[serve] actions` off, and `/prefs` on a project daemon or under `/projects/NAME` |
 | 405 | methods other than GET and OPTIONS, except these POST and PUT routes: `POST /actions/*` (at the host root, `run-sweep` and `restart-daemon`), `PUT /config`, and, on a host daemon, `POST /tickets`, `POST /tickets/check`, `POST /tickets/ID/move`, `POST /tickets/ID/cancel`, `PUT /tickets/ID` and the root's `PUT /prefs`; `Allow: GET`, except GET on a host daemon’s `/tickets/check`, which returns `Allow: POST` |
 | 409 | `/runs/N/files` for a run with no branch and no merge sha, or whose branch or merge commit is no longer in the repository; `error` names it |
