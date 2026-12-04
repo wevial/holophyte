@@ -60,7 +60,7 @@ def run_required(project, conn, run_id, beat_s, wt, base_sha, sha, *,
                  incomplete=None, **detail):
     findings, entries = [], []
     missed = [] if incomplete is None else incomplete
-    pinned = _pinned_for_required(conn, run_id)
+    pinned = pinned_for_required(conn, run_id)
     if pinned is None:
         missed.append("checks were not pinned")
         return findings
@@ -83,7 +83,7 @@ def run_required(project, conn, run_id, beat_s, wt, base_sha, sha, *,
     return findings
 
 
-def _pinned_for_required(conn, run_id):
+def pinned_for_required(conn, run_id):
     if conn is None or run_id is None:
         return None
     pinned = record.checks_guarded(conn, run_id, lambda: _validated_pin(

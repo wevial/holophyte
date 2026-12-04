@@ -402,6 +402,44 @@ class RefreshedQueueRetryTests(ConflictingMainHelpers, MergeModeFixture):
                              for sha, *_ in self.stage_attempts("post_trim")))
         self.assertEqual(gates.read_merge_lock(lock)[0], 7)
 
+    def test_a_resumed_babysitter_fix_with_a_failed_pin_fails_closed(self):
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "auto"\npr_quiet_sec = 0\n'
+            + check_table("post_trim", "trim", ["! test -f fix.txt"], "required"))
+        self.fake_route(states=[self.pr_state(checks="pending")])
+        self.loop(Commit("work", path="app.txt"), APPROVE, Idle(""),
+                  provider=self.provider())
+        original = self.git("rev-parse", f"refs/heads/{BRANCH}").strip()
+        for path in self.api_dir.iterdir():
+            path.unlink()
+        self.serve(self.pr_state([self.DEFECT], head=original), self.pr_state())
+        holophyte.cli.operator.babysit_ticket(
+            self.project, "KO-131", holophyte.cli.operator.BABYSIT_DEFAULT_NOTE,
+            out=io.StringIO())
+
+        with patch.object(store.pipelines, "inherit_pipeline",
+                          side_effect=sqlite3.OperationalError(
+                              "database is locked")):
+            self.loop(
+                Reply("THREAD 1: ADDRESS -- real bug"),
+                Commit("fix bug", path="fix.txt"),
+                APPROVE, Idle(""),
+                provider=self.provider())
+
+        self.assertEqual(
+            self.read("SELECT outcome, failureKind, mergeSha FROM runs"
+                      " WHERE id = 2"),
+            [("failed", "verify", None)])
+        fixed = self.pushed()[-1][1]
+        self.assertNotEqual(fixed, original)
+        self.assertEqual(
+            [v for kind, v in self.api_calls() if kind == "merge"], [])
+        [(failure_text,)] = self.read(
+            "SELECT text FROM ledger WHERE runId = 2 AND kind = 'failure'")
+        self.assertIn("did not complete", failure_text)
+        self.assertIn("not pinned", failure_text)
+
 
 if __name__ == "__main__":
     unittest.main()

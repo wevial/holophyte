@@ -419,6 +419,23 @@ def _gate(project, conn, run_id, provider, task_id, issue_id, branch, wt,
     return ok, sha
 
 
+def _pinned_has_required_checks(pinned):
+    return any("after" in stage and stage.get("mode") == "required"
+               for stage in pinned.get("stages", []))
+
+
+def _require_checks_pin(conn, run_id, provider, task_id, branch, wt, sha):
+    pinned = checks.pinned_for_required(conn, run_id)
+    if pinned is None:
+        notice = "required checks did not complete (checks were not pinned)"
+        _gate_attempt(
+            conn, run_id, sha, wt,
+            lambda: _fail_gate_verify(
+                conn, run_id, provider, task_id, branch, wt, False, sha,
+                "required checks", notice, f"; {notice}"))
+    return pinned
+
+
 def _has_required_checks(conn, run_id):
     if conn is None or run_id is None:
         return True
@@ -430,8 +447,7 @@ def _has_required_checks(conn, run_id):
         raise
     except (Exception, SystemExit):
         return True
-    return any("after" in stage and stage.get("mode") == "required"
-               for stage in pinned.get("stages", []))
+    return _pinned_has_required_checks(pinned)
 
 
 def _fail_gate_verify(conn, run_id, provider, task_id, branch, wt, synced,

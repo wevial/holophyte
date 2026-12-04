@@ -394,13 +394,15 @@ def verified_merge(project, conn, run_id, provider, task_id, issue_id, branch,
                    exempt_checks=False):
     from holophyte.loop.merge_gate import (
         _gate_lock,
-        _has_required_checks,
         _merge_gate,
+        _pinned_has_required_checks,
+        _require_checks_pin,
     )
     from holophyte.pr.pullrequest import _merge_pr
+    pinned = _require_checks_pin(
+        conn, run_id, provider, task_id, branch, wt, sha)
     if sha != verified:
-        run_checks = (not exempt_checks
-                      and _has_required_checks(conn, run_id))
+        run_checks = not exempt_checks and _pinned_has_required_checks(pinned)
         lock = (_gate_lock(project, conn, run_id, provider, task_id, branch,
                            sha, beat_s)
                 if run_checks else contextlib.nullcontext())
