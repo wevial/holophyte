@@ -894,6 +894,62 @@ test("after expanding Merged to twenty rows, switching to a pending range keeps 
   expect(region.getByRole("link", { name: "13 more" })).toBeTruthy();
 });
 
+const withMergedRows = (base: Fetch, merged_rows: 5 | 10 | 20 | "all" | null): Fetch =>
+  async (url, init) => (url === `${DEMO}/prefs` ? Response.json({ day_log: null, merged_rows, updated_ms: null }) : base(url, init));
+
+test("with fourteen merges today and merged_rows of all in prefs, Merged lists all fourteen with no Show more button or more link", async () => {
+  const merges = [4, 11, 1, 14, 7, 2, 13, 9, 5, 12, 3, 10, 6, 8].map((n) => merged(100 + n, `DEMO-${100 + n}`, NOW - (15 - n) * 10 * MINUTE));
+  await mount("#/", withMergedRows(fleet({ items: [], shipped: merges }, { items: [] }), "all"));
+
+  const region = within(mergedRegion());
+  expect(mergedTickets()).toEqual(ticketSeq("DEMO", 114, 14, -1));
+  expect(region.queryByRole("button", { name: "Show more" })).toBeNull();
+  expect(region.queryByRole("link", { name: /more$/ })).toBeNull();
+});
+
+test("with fourteen merges today and merged_rows of 5 in prefs, Merged lists five and Show more reveals five more each press", async () => {
+  const merges = [4, 11, 1, 14, 7, 2, 13, 9, 5, 12, 3, 10, 6, 8].map((n) => merged(100 + n, `DEMO-${100 + n}`, NOW - (15 - n) * 10 * MINUTE));
+  await mount("#/", withMergedRows(fleet({ items: [], shipped: merges }, { items: [] }), 5));
+
+  const region = within(mergedRegion());
+  expect(mergedTickets()).toEqual(ticketSeq("DEMO", 114, 5, -1));
+  expect(region.getByRole("link", { name: "9 more" })).toBeTruthy();
+  expect(region.getByRole("button", { name: "Show more" })).toBeTruthy();
+
+  await clickShowMore();
+  expect(mergedTickets()).toEqual(ticketSeq("DEMO", 114, 10, -1));
+  expect(region.getByRole("link", { name: "4 more" })).toBeTruthy();
+  expect(region.getByRole("button", { name: "Show more" })).toBeTruthy();
+
+  await clickShowMore();
+  expect(mergedTickets()).toEqual(ticketSeq("DEMO", 114, 14, -1));
+  expect(region.queryByRole("button", { name: "Show more" })).toBeNull();
+  expect(region.queryByRole("link", { name: /more$/ })).toBeNull();
+});
+
+test("in 7d with twenty-five merges, merged_rows of 20 pages twenty at a time and merged_rows of all lists every row with no Show more button", async () => {
+  const base = weekFleet({ [DEMO]: [[...mergesOn(101, "HOLO", 12, on(14, 14, 40)), ...mergesOn(120, "HOLO", 5, on(11, 15, 0))]], [WRITER]: [mergesOn(201, "CROTON", 8, on(12, 16, 0))] });
+  const allTwentyFive = [...ticketSeq("HOLO", 101, 12), ...ticketSeq("CROTON", 201, 8), ...ticketSeq("HOLO", 120, 5)];
+
+  await mountWeek("#/", withMergedRows(base, 20));
+  const region20 = within(mergedRegion());
+  await pickMergedRange("7d");
+  expect(mergedTickets()).toEqual(allTwentyFive.slice(0, 20));
+  expect(region20.getByRole("link", { name: "5 more" })).toBeTruthy();
+  await clickShowMore();
+  expect(mergedTickets()).toEqual(allTwentyFive);
+  expect(region20.queryByRole("button", { name: "Show more" })).toBeNull();
+  expect(region20.queryByRole("link", { name: /more$/ })).toBeNull();
+  cleanup();
+
+  await mountWeek("#/", withMergedRows(base, "all"));
+  const regionAll = within(mergedRegion());
+  await pickMergedRange("7d");
+  expect(mergedTickets()).toEqual(allTwentyFive);
+  expect(regionAll.queryByRole("button", { name: "Show more" })).toBeNull();
+  expect(regionAll.queryByRole("link", { name: /more$/ })).toBeNull();
+});
+
 const weekContainer = () => within(column("landed")).getByRole("heading", { name: "This week" }).closest("[data-week]")!.parentElement!;
 
 test("with the header effect set to Lava, the week-chart container and log column carry the band offset derived from Haze's band height while keeping sticky positioning", async () => {
