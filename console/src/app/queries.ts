@@ -537,7 +537,7 @@ export function useMergedSince(
   const nextSettled = new Set<string>();
   keys.forEach((key, index) => {
     const result = results[index];
-    if (settledKeys.current.has(key) || (result != null && result.status !== "pending" && !result.isFetching)) {
+    if (settledKeys.current.has(key) || (result != null && result.status !== "pending" && result.fetchStatus === "idle")) {
       nextSettled.add(key);
     }
   });

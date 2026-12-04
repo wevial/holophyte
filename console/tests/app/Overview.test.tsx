@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, expect, setSystemTime, test } from "bun:test";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClientProvider } from "@tanstack/react-query";
 import { POLL_INTERVAL_MS, type Fetch } from "../../src/lib/poll";
 import { BAND_HEIGHT_PX } from "../../src/app/components/Haze";
 import { consoleQueryClient } from "../../src/app/fleet";
@@ -26,6 +26,7 @@ const happyDOM = (window as unknown as { happyDOM: { setURL: (url: string) => vo
 beforeAll(() => happyDOM.setURL(`${DEMO}/`));
 afterAll(() => happyDOM.setURL("about:blank"));
 afterEach(() => {
+  onlineManager.setOnline(true);
   setSystemTime();
   cleanup();
   localStorage.clear();
@@ -718,6 +719,47 @@ test("revisiting a stale, empty 2d range from Today or 7d keeps the filtered vis
     expect(mergedTickets()).toEqual(["HOLO-30"]);
     expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("1");
 
+    setSystemTime();
+    cleanup();
+  }
+});
+
+test("revisiting a stale, empty 2d range from Today or 7d while offline keeps the filtered visible rows while paused and until the resumed request answers", async () => {
+  for (const from of ["Today", "7d"] as const) {
+    const demoRows: ShippedRow[] = [merged(25, "HOLO-25", on(11, 10, 0))];
+    const gate = gatedWeekFleet({ [DEMO]: [demoRows] });
+    const { client } = await mountWeek("#/", gate.fetchImpl);
+
+    await pickMergedRange("2d");
+    expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("0");
+    expect(within(mergedRegion()).getByText("Nothing merged in the last 2 days.")).toBeTruthy();
+
+    await pickMergedRange(from);
+    demoRows.unshift(merged(30, "HOLO-30", on(14, 14, 5)));
+    setSystemTime(new Date(Date.now() + POLL_INTERVAL_MS + 1000));
+    await act(() => client.refetchQueries({ queryKey: ["route", DEMO, from === "Today" ? "/shipped?limit=50" : "/shipped?limit=200"], type: "active" }));
+    for (let round = 0; round < 4; round += 1) await act(settle);
+    expect(mergedTickets()).toEqual(from === "Today" ? ["HOLO-30"] : ["HOLO-30", "HOLO-25"]);
+
+    await act(async () => void onlineManager.setOnline(false));
+    await pickMergedRange("2d");
+    expect(mergedTickets()).toEqual(["HOLO-30"]);
+    expect(mergedRegion().querySelector("[data-count]")).toBeNull();
+    expect(within(mergedRegion()).queryByText("Nothing merged in the last 2 days.")).toBeNull();
+
+    demoRows.splice(1, 0, merged(29, "HOLO-29", on(13, 16, 30)));
+    gate.hold();
+    await act(async () => void onlineManager.setOnline(true));
+    for (let round = 0; round < 6; round += 1) await act(settle);
+    expect(mergedTickets()).toEqual(["HOLO-30"]);
+    expect(mergedRegion().querySelector("[data-count]")).toBeNull();
+    expect(within(mergedRegion()).queryByText("Nothing merged in the last 2 days.")).toBeNull();
+
+    await gate.release();
+    expect(mergedTickets()).toEqual(["HOLO-30", "HOLO-29"]);
+    expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("2");
+
+    onlineManager.setOnline(true);
     setSystemTime();
     cleanup();
   }
