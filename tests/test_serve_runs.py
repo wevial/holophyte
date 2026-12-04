@@ -1312,20 +1312,10 @@ class HostSecretsTests(HostServeCase):
         beta_entered = threading.Event()
         release_beta = threading.Event()
         real_load = holophyte.config.project.load_config
-        gate_lock = threading.Lock()
-        paused_once = False
-
         def slow_beta_load(path):
-            nonlocal paused_once
-            if Path(path) == beta_config:
-                should_pause = False
-                with gate_lock:
-                    if not paused_once:
-                        paused_once = True
-                        should_pause = True
-                if should_pause:
-                    beta_entered.set()
-                    release_beta.wait(timeout=5)
+            if Path(path) == beta_config and not beta_entered.is_set():
+                beta_entered.set()
+                release_beta.wait(timeout=5)
             return real_load(path)
 
         first_results = []
