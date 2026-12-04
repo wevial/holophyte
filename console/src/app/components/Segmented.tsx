@@ -21,11 +21,10 @@ export function Segmented<V extends string>({ label, options, value, onPick, onP
     <div role="group" aria-label={label} aria-describedby={describedBy} className={`inline-flex shrink-0 rounded-[7px] p-0.5 shadow-[inset_0_0_0_1px_var(--hair)] ${track}`}>
       {options.map((option) => {
         const off = disabled || option.disabled;
+        const preview = onPreview && !off ? () => onPreview(option.value) : undefined;
         return (
           <button key={option.value} type="button" aria-pressed={option.value === value} disabled={off} title={option.title ?? title} aria-expanded={option.expanded}
-            onClick={() => onPick(option.value)}
-            onPointerEnter={onPreview && !off ? () => onPreview(option.value) : undefined}
-            onFocus={onPreview && !off ? () => onPreview(option.value) : undefined}
+            onClick={() => onPick(option.value)} onPointerEnter={preview} onFocus={preview}
             className={`inline-flex h-[28px] cursor-pointer items-center gap-1.5 rounded-[5px] px-3 font-sans text-[12.5px] font-medium leading-none whitespace-nowrap text-ink-3 transition-colors hover:text-ink aria-pressed:text-ink disabled:cursor-not-allowed disabled:opacity-40 ${picked}`}>
             {option.label}
           </button>

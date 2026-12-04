@@ -665,36 +665,28 @@ test("pointing at or focusing an unpicked range prefetches its /shipped queries 
   expect(mergedTickets()).toEqual(["HOLO-30"]);
   asked.length = 0;
 
-  await act(async () => void fireEvent.pointerEnter(within(mergedRangeGroup()).getByRole("button", { name: "7d" }), { pointerType: "mouse" }));
-  for (let round = 0; round < 6; round += 1) await act(settle);
-  expect(within(mergedRangeGroup()).getByRole("button", { name: "Today" }).getAttribute("aria-pressed")).toBe("true");
-  expect(mergedTickets()).toEqual(["HOLO-30"]);
-  expect(asked).toEqual([
+  const expected = [
     `${DEMO}/shipped?limit=200`,
     `${WRITER}/shipped?limit=200`,
     `${DEMO}/shipped?limit=200&before=30`,
-  ]);
+  ];
+  for (const [label, preview, before, tickets, empty] of [
+    ["7d", (button: HTMLElement) => fireEvent.pointerEnter(button, { pointerType: "mouse" }), "Today", ["HOLO-30", "CROTON-19", "HOLO-25"], "Nothing merged in the last 7 days."],
+    ["2d", (button: HTMLElement) => fireEvent.focus(button), "7d", ["HOLO-30", "CROTON-19"], "Nothing merged in the last 2 days."],
+  ] as const) {
+    const prior = mergedTickets();
+    await act(async () => void preview(within(mergedRangeGroup()).getByRole("button", { name: label })));
+    for (let round = 0; round < 6; round += 1) await act(settle);
+    expect(within(mergedRangeGroup()).getByRole("button", { name: before }).getAttribute("aria-pressed")).toBe("true");
+    expect(mergedTickets()).toEqual(prior);
+    expect(asked).toEqual(expected);
 
-  asked.length = 0;
-  await act(async () => void fireEvent.click(within(mergedRangeGroup()).getByRole("button", { name: "7d" })));
-  expect(mergedTickets()).toEqual(["HOLO-30", "CROTON-19", "HOLO-25"]);
-  expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("3");
-  expect(within(mergedRegion()).queryByText("Nothing merged in the last 7 days.")).toBeNull();
-  for (let round = 0; round < 6; round += 1) await act(settle);
-  expect(asked).toEqual([]);
-
-  await act(async () => void fireEvent.focus(within(mergedRangeGroup()).getByRole("button", { name: "2d" })));
-  for (let round = 0; round < 6; round += 1) await act(settle);
-  expect(asked).toEqual([
-    `${DEMO}/shipped?limit=200`,
-    `${WRITER}/shipped?limit=200`,
-    `${DEMO}/shipped?limit=200&before=30`,
-  ]);
-
-  asked.length = 0;
-  await act(async () => void fireEvent.click(within(mergedRangeGroup()).getByRole("button", { name: "2d" })));
-  expect(mergedTickets()).toEqual(["HOLO-30", "CROTON-19"]);
-  expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("2");
-  for (let round = 0; round < 6; round += 1) await act(settle);
-  expect(asked).toEqual([]);
+    asked.length = 0;
+    await act(async () => void fireEvent.click(within(mergedRangeGroup()).getByRole("button", { name: label })));
+    expect(mergedTickets()).toEqual([...tickets]);
+    expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe(String(tickets.length));
+    expect(within(mergedRegion()).queryByText(empty)).toBeNull();
+    for (let round = 0; round < 6; round += 1) await act(settle);
+    expect(asked).toEqual([]);
+  }
 });
