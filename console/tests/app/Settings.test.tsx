@@ -723,7 +723,6 @@ test("Review maps adversary = true to Auto, updates the line when High is picked
 
 const mergedRows = () => within(screen.getByRole("group", { name: "Merged rows" }));
 const mergedRowsPressed = () => mergedRows().getAllByRole("button").map((button) => [button.textContent, button.getAttribute("aria-pressed")]);
-const openTab = (name: string) => click(within(screen.getByRole("navigation", { name: "Settings sections" })).getByRole("link", { name }));
 
 test("Overview is in the You group after Today's log, defaults Merged rows to 10 when unset or unreadable, and presses the saved count", async () => {
   await mount("#/settings/overview");
@@ -754,7 +753,7 @@ test("pressing All on Overview sends PUT /prefs with merged_rows all and a refus
   await click(mergedRows().getByRole("button", { name: "All" }));
   expect(view.puts).toEqual([{ body: { merged_rows: "all" }, authorization: "Bearer machine-token" }]);
   expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "false"], ["All", "true"]]);
-  for (const tab of ["Appearance", "Overview"]) await openTab(tab);
+  for (const name of ["Appearance", "Overview"]) await click(within(screen.getByRole("navigation", { name: "Settings sections" })).getByRole("link", { name }));
   expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "false"], ["All", "true"]]);
   cleanup();
 
