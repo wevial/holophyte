@@ -1,5 +1,5 @@
-import { useContext } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useContext, useSyncExternalStore } from "react";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { prefsSchema, type DayLogPrefs, type LedgerEntry, type Prefs } from "../lib/contract.gen";
 import { projectName } from "../lib/derive";
 import { fetchJson, REQUEST_TIMEOUT_MS } from "../lib/poll";
@@ -206,11 +206,54 @@ export function keeps(filter: DayLogFilter, entry: LedgerEntry): boolean {
 
 const prefsKey = (origin: string) => ["prefs", origin] as const;
 
-const writes = new Map<string, Promise<unknown>>();
-
 type PrefsPatch = { day_log: DayLogFilter } | { merged_rows: MergedRows };
+type PutResult = { ok: true; prefs: Prefs | null } | { ok: false; reason: string };
 
-async function putPrefs(fetch: (url: string, init?: RequestInit) => Promise<Response>, url: string, patch: PrefsPatch): Promise<string | null> {
+interface OriginPrefsState {
+  chain: Promise<unknown>;
+  nextId: number;
+  pending: { day_log?: { id: number; value: DayLogFilter }; merged_rows?: { id: number; value: MergedRows } };
+  refusedDayLog?: DayLogFilter;
+  version: number;
+  listeners: Set<() => void>;
+  subscribe: (listener: () => void) => () => void;
+  snapshot: () => number;
+}
+
+const originStates = new WeakMap<QueryClient, Map<string, OriginPrefsState>>();
+
+function stateFor(client: QueryClient, origin: string): OriginPrefsState {
+  let byOrigin = originStates.get(client);
+  if (!byOrigin) {
+    byOrigin = new Map();
+    originStates.set(client, byOrigin);
+  }
+  let state = byOrigin.get(origin);
+  if (!state) {
+    const listeners = new Set<() => void>();
+    state = {
+      chain: Promise.resolve(),
+      nextId: 0,
+      pending: {},
+      version: 0,
+      listeners,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+      snapshot: () => state!.version,
+    };
+    byOrigin.set(origin, state);
+  }
+  return state;
+}
+
+function notify(state: OriginPrefsState) {
+  state.version += 1;
+  for (const listener of state.listeners) listener();
+}
+
+async function putPrefs(fetch: (url: string, init?: RequestInit) => Promise<Response>, url: string, patch: PrefsPatch): Promise<PutResult> {
   let response: Response;
   try {
     response = await fetch(url, {
@@ -220,11 +263,15 @@ async function putPrefs(fetch: (url: string, init?: RequestInit) => Promise<Resp
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
   } catch (failure) {
-    return failure instanceof Error ? failure.message : String(failure);
+    return { ok: false, reason: failure instanceof Error ? failure.message : String(failure) };
   }
-  if (response.ok) return null;
-  const body = (await response.json().catch(() => null)) as { error?: unknown } | null;
-  return typeof body?.error === "string" && body.error ? body.error : `${url} answered ${response.status}`;
+  const body = await response.json().catch(() => null);
+  if (response.ok) {
+    const parsed = prefsSchema.safeParse(body);
+    return { ok: true, prefs: parsed.success ? parsed.data : null };
+  }
+  const error = (body as { error?: unknown } | null)?.error;
+  return { ok: false, reason: typeof error === "string" && error ? error : `${url} answered ${response.status}` };
 }
 
 function usePrefs() {
@@ -233,6 +280,8 @@ function usePrefs() {
   const client = useQueryClient();
   const toast = useToast();
   const url = `${origin}/prefs`;
+  const state = stateFor(client, origin);
+  useSyncExternalStore(state.subscribe, state.snapshot);
   const { data } = useQuery({
     queryKey: prefsKey(origin),
     queryFn: () => fetchJson(deps.fetch, url, prefsSchema, AbortSignal.timeout(REQUEST_TIMEOUT_MS)),
@@ -240,29 +289,55 @@ function usePrefs() {
     refetchOnWindowFocus: false,
   });
   const save = (patch: PrefsPatch, label: string) => {
-    void client.cancelQueries({ queryKey: prefsKey(origin) }).then(() =>
-      client.setQueryData<Prefs>(prefsKey(origin), (previous) => ({ day_log: null, updated_ms: null, ...previous, ...patch })));
-    const write = (writes.get(origin) ?? Promise.resolve()).then(() => putPrefs(deps.fetch, url, patch)).then((reason) => {
-      if (reason != null) toast(`${label} not saved: ${reason}`);
+    const id = ++state.nextId;
+    if ("day_log" in patch) {
+      state.pending.day_log = { id, value: patch.day_log };
+      state.refusedDayLog = undefined;
+    } else {
+      state.pending.merged_rows = { id, value: patch.merged_rows };
+    }
+    notify(state);
+    void client.cancelQueries({ queryKey: prefsKey(origin) });
+    state.chain = state.chain.then(() => putPrefs(deps.fetch, url, patch)).then((result) => {
+      if (result.ok) {
+        void client.cancelQueries({ queryKey: prefsKey(origin) });
+        if (result.prefs != null) {
+          client.setQueryData<Prefs>(prefsKey(origin), { ...result.prefs, ...patch });
+        } else if (client.getQueryData<Prefs>(prefsKey(origin)) != null) {
+          client.setQueryData<Prefs>(prefsKey(origin), (previous) => previous && { ...previous, ...patch });
+        }
+      } else {
+        toast(`${label} not saved: ${result.reason}`);
+        if ("day_log" in patch && state.pending.day_log?.id === id) state.refusedDayLog = patch.day_log;
+      }
+      if ("day_log" in patch && state.pending.day_log?.id === id) state.pending.day_log = undefined;
+      if ("merged_rows" in patch && state.pending.merged_rows?.id === id) state.pending.merged_rows = undefined;
+      notify(state);
     });
-    writes.set(origin, write);
   };
-  return { data, save };
+  return { data, state, save };
 }
 
 /** The Today's log filter saved at the page's origin daemon's `/prefs`,
  *  Highlights when none is saved or the read fails, and its writer: the
  *  page takes each change at once and a refused write says so in a toast. */
 export function useDayLogFilter(): { filter: DayLogFilter; setFilter: (next: DayLogFilter) => void } {
-  const { data, save } = usePrefs();
-  return { filter: data?.day_log ?? HIGHLIGHTS, setFilter: (next) => save({ day_log: next }, "Today's log filter") };
+  const { data, state, save } = usePrefs();
+  return {
+    filter: state.pending.day_log?.value ?? state.refusedDayLog ?? data?.day_log ?? HIGHLIGHTS,
+    setFilter: (next) => save({ day_log: next }, "Today's log filter"),
+  };
 }
 
 /** How many merged rows the Overview lists at a time, saved at the page's
  *  origin daemon's `/prefs`, 10 when none is saved or the read fails. */
-export function useMergedRows(): { mergedRows: MergedRows; setMergedRows: (next: MergedRows) => void } {
-  const { data, save } = usePrefs();
-  return { mergedRows: data?.merged_rows ?? 10, setMergedRows: (next) => save({ merged_rows: next }, "Merged rows") };
+export function useMergedRows(): { mergedRows: MergedRows; known: boolean; setMergedRows: (next: MergedRows) => void } {
+  const { data, state, save } = usePrefs();
+  return {
+    mergedRows: state.pending.merged_rows?.value ?? data?.merged_rows ?? 10,
+    known: state.pending.merged_rows != null || data != null,
+    setMergedRows: (next) => save({ merged_rows: next }, "Merged rows"),
+  };
 }
 
 const PALETTE = ["violet", "teal", "green", "blue"] as const;

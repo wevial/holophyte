@@ -32,8 +32,10 @@ function fleet(
   configFetch: Fetch = async () => config(),
   dayLog: DayLogPrefs | null = null,
   configEdit = false,
-  prefs: { mergedRows?: MergedRows; get?: () => Response; put?: () => Response } = {},
+  prefs: { mergedRows?: MergedRows; get?: () => Response | Promise<Response>; put?: () => Response | Promise<Response> } = {},
 ) {
+  let storedDayLog = dayLog;
+  let storedMergedRows = prefs.mergedRows;
   const puts: { body: unknown; authorization: string | null }[] = [];
   const status = (project: string, host: string): Status => ({ ...working, runs: [], project: `/srv/${project}`, host, config_edit: configEdit, admission: project === "relos" ? "held" : "enabled" });
   const demo = status("demo", "writer-host");
@@ -47,10 +49,15 @@ function fleet(
   const fetch: Fetch = async (url, init) => {
     if (url === `${ORIGIN}/prefs`) {
       if (init?.method === "PUT") {
-        puts.push({ body: JSON.parse(String(init.body)), authorization: new Headers(init.headers).get("authorization") });
+        const body = JSON.parse(String(init.body)) as { day_log?: DayLogPrefs | null; merged_rows?: MergedRows | null };
+        puts.push({ body, authorization: new Headers(init.headers).get("authorization") });
         if (prefs.put) return prefs.put();
-      } else if (prefs.get) return prefs.get();
-      return Response.json({ day_log: dayLog, merged_rows: prefs.mergedRows, updated_ms: null });
+        if ("day_log" in body) storedDayLog = body.day_log ?? null;
+        if ("merged_rows" in body) storedMergedRows = body.merged_rows ?? undefined;
+        return Response.json({ day_log: storedDayLog, merged_rows: storedMergedRows, updated_ms: null });
+      }
+      if (prefs.get) return prefs.get();
+      return Response.json({ day_log: storedDayLog, merged_rows: storedMergedRows, updated_ms: null });
     }
     const ledger = Object.keys(LEDGERS).find((base) => url.startsWith(`${base}/ledger?`));
     if (ledger) return Response.json({ entries: LEDGERS[ledger], active_outages: [], since: 0, limit: 1000 });
@@ -723,11 +730,14 @@ test("Review maps adversary = true to Auto, updates the line when High is picked
 
 const mergedRows = () => within(screen.getByRole("group", { name: "Merged rows" }));
 const mergedRowsPressed = () => mergedRows().getAllByRole("button").map((button) => [button.textContent, button.getAttribute("aria-pressed")]);
+const openTab = (name: string) => click(within(screen.getByRole("navigation", { name: "Settings sections" })).getByRole("link", { name }));
 
 test("Overview is in the You group after Today's log, defaults Merged rows to 10 when unset or unreadable, and presses the saved count", async () => {
   await mount("#/settings/overview");
   const nav = within(screen.getByRole("navigation", { name: "Settings sections" }));
-  expect(nav.getAllByRole("link").slice(0, 3).map((link) => link.textContent)).toEqual(["Appearance", "Today's log", "Overview"]);
+  const firstSeparator = nav.getAllByRole("separator")[0]!;
+  const youLinks = nav.getAllByRole("link").filter((link) => (link.compareDocumentPosition(firstSeparator) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0);
+  expect(youLinks.map((link) => link.textContent)).toEqual(["Appearance", "Today's log", "Overview"]);
   expect(nav.getByRole("link", { name: "Overview" }).getAttribute("href")).toMatch(/#\/settings\/overview$/);
   expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Overview");
   expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "true"], ["20", "false"], ["All", "false"]]);
@@ -747,7 +757,7 @@ test("pressing All on Overview sends PUT /prefs with merged_rows all and a refus
   await click(mergedRows().getByRole("button", { name: "All" }));
   expect(view.puts).toEqual([{ body: { merged_rows: "all" }, authorization: "Bearer machine-token" }]);
   expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "false"], ["All", "true"]]);
-  for (const tab of ["Appearance", "Overview"]) await click(within(screen.getByRole("navigation", { name: "Settings sections" })).getByRole("link", { name: tab }));
+  for (const tab of ["Appearance", "Overview"]) await openTab(tab);
   expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "false"], ["All", "true"]]);
   cleanup();
 
@@ -757,4 +767,81 @@ test("pressing All on Overview sends PUT /prefs with merged_rows all and a refus
   expect(refused.puts.map((put) => put.body)).toEqual([{ merged_rows: "all" }]);
   expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "false"], ["All", "true"]]);
   expect(document.querySelector("[data-toast]")?.textContent).toBe("Merged rows not saved: actions are off");
+});
+
+test("a save before the first successful GET reconciles the prefs cache with the full document returned by PUT /prefs", async () => {
+  let gets = 0;
+  await mount("#/settings/log", fleet(undefined, null, false, {
+    mergedRows: 20,
+    get: () => {
+      gets += 1;
+      return new Response("unavailable", { status: 503 });
+    },
+  }));
+  await click(box("Verdicts"));
+  const getsBeforeOverview = gets;
+  await openTab("Overview");
+  expect(gets).toBe(getsBeforeOverview);
+  expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "true"], ["All", "false"]]);
+  cleanup();
+
+  const savedDayLog: DayLogPrefs = { preset: "manual", items: { verdicts: true }, projects: {} };
+  let finishGet: (response: Response) => void = () => {};
+  await mount("#/settings/overview", fleet(undefined, savedDayLog, false, {
+    get: () => new Promise((resolve) => { finishGet = resolve; }),
+  }));
+  await click(mergedRows().getByRole("button", { name: "All" }));
+  await act(async () => {
+    finishGet(Response.json({ day_log: savedDayLog, merged_rows: null, updated_ms: null }));
+    await settle();
+  });
+  await openTab("Today's log");
+  expect(pressed()).toEqual(["Manual"]);
+  expect(box("Verdicts").checked).toBe(true);
+});
+
+test("a refused Merged rows write clears its failed optimistic value so reopening Overview shows the stored count and lets the user retry", async () => {
+  let refuse = true;
+  let stored: MergedRows = 20;
+  const source = fleet(undefined, null, false, {
+    mergedRows: 20,
+    put: () => {
+      if (refuse) return Response.json({ error: "actions are off" }, { status: 404 });
+      stored = "all";
+      return Response.json({ day_log: null, merged_rows: stored, updated_ms: null });
+    },
+  });
+  await mount("#/settings/overview", source);
+  expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "true"], ["All", "false"]]);
+
+  await click(mergedRows().getByRole("button", { name: "All" }));
+  expect(document.querySelector("[data-toast]")?.textContent).toBe("Merged rows not saved: actions are off");
+  refuse = false;
+  for (const tab of ["Appearance", "Overview"]) await openTab(tab);
+  expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "true"], ["All", "false"]]);
+
+  await click(mergedRows().getByRole("button", { name: "All" }));
+  expect(source.puts.map((put) => put.body)).toEqual([{ merged_rows: "all" }, { merged_rows: "all" }]);
+  for (const tab of ["Appearance", "Overview"]) await openTab(tab);
+  expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "false"], ["All", "true"]]);
+});
+
+test("clicking the loading default 10 during a slow first GET sends PUT /prefs and outlives the daemon's slower answer of 20", async () => {
+  let finishGet: (response: Response) => void = () => {};
+  const source = fleet(undefined, null, false, {
+    mergedRows: 20,
+    get: () => new Promise((resolve) => { finishGet = resolve; }),
+  });
+  await mount("#/settings/overview", source);
+  expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "true"], ["20", "false"], ["All", "false"]]);
+
+  await click(mergedRows().getByRole("button", { name: "10" }));
+  expect(source.puts.map((put) => put.body)).toEqual([{ merged_rows: 10 }]);
+  await act(async () => {
+    finishGet(Response.json({ day_log: null, merged_rows: 20, updated_ms: null }));
+    await settle();
+  });
+  expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "true"], ["20", "false"], ["All", "false"]]);
+  for (const tab of ["Appearance", "Overview"]) await openTab(tab);
+  expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "true"], ["20", "false"], ["All", "false"]]);
 });
