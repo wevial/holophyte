@@ -76,21 +76,29 @@ def _newest_rounds(conn, run_id):
     return list(newest.values())[:2]
 
 
+def _pop_match(pool, predicate):
+    for index, item in enumerate(pool):
+        if predicate(item):
+            pool.pop(index)
+            return True
+    return False
+
+
 def _paired(later, earlier):
     """The later findings that repeat an earlier one, paired one to one."""
-    left = [_pair_identity(finding) for finding in earlier if _code(finding)]
+    left = [(_pair_identity(finding), finding.get("target") == "description")
+            for finding in earlier if _code(finding)]
     codes = [finding for finding in later if _code(finding)]
     paired = set()
     for n, finding in enumerate(codes):
         identity = _pair_identity(finding)
-        if identity in left:
-            left.remove(identity)
+        if _pop_match(left, lambda each: each[0] == identity):
             paired.add(n)
     for n, finding in enumerate(codes):
+        if n in paired or finding.get("target") == "description":
+            continue
         key = _key(finding)
-        match = next((each for each in left if each[:3] == key), None)
-        if n not in paired and match is not None:
-            left.remove(match)
+        if _pop_match(left, lambda each: not each[1] and each[0][:3] == key):
             paired.add(n)
     return [finding for n, finding in enumerate(codes) if n in paired]
 

@@ -490,10 +490,13 @@ _MD_LINK_RE = re.compile(r"(`[^`]*`)|\[([^\]\n]*)\]\(([^)\s]+)\)")
 def _strip_location(text, path, line):
     if not path:
         return None
-    for where in ([f"{path}:{line}", path] if line is not None else [path]):
+    targets = [f"{path}:{line}", path] if line is not None else [path]
+    labels = "|".join(re.escape(item) for item in targets)
+    for where in targets:
         escaped = re.escape(where)
         if matched := re.match(
-            rf"^(?:\[[^\]\n]*\]\({escaped}\)|[`*\"']*{escaped}[`*\"']*)"
+            rf"^(?:\[[`*\"']*(?:{labels})[`*\"']*\]\({escaped}\)"
+            rf"|[`*\"']*{escaped}[`*\"']*)"
             r"(?:\s*[:,]\s+|\s+|$)",
             text,
         ):

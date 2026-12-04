@@ -512,6 +512,47 @@ class StuckReviewTests(unittest.TestCase):
         self.assertIn("raises KeyError on missing header.", handed)
         self.assertNotIn("drops the empty-input default.", handed)
 
+    def test_json_fresh_description_finding_is_not_paired_with_earlier_one(self):
+        def description(message):
+            return {"path": None, "line": None, "severity": "p2",
+                    "category": "docs", "target": "description",
+                    "message": message}
+
+        self.drive([json_review(JSON_ALPHA, description("update the PR title")),
+                    json_review(JSON_ALPHA,
+                                description("explain the migration risk")),
+                    json_review(JSON_DELTA)],
+                   "THREAD 1: DROP -- alpha is out of scope",
+                   cap=3, criteria=[])
+
+        (brief,) = self.goals("adjudicate")
+        self.assertIn("THREAD 1 -- orders/export.py:1", brief)
+        self.assertNotIn("THREAD 2", brief)
+        self.assertNotIn("explain the migration risk", brief)
+        handed = self.fixes[1]
+        self.assertIn("- PR description [p2] explain the migration risk", handed)
+        self.assertNotIn("alpha drops the last order", handed)
+
+    def test_json_same_description_finding_is_paired_alongside_repeated_code(
+            self):
+        same = {"path": None, "line": None, "severity": "p2",
+                "category": "docs", "target": "description",
+                "message": "update the PR title"}
+
+        self.drive([json_review(JSON_ALPHA, same),
+                    json_review(JSON_ALPHA, same),
+                    json_review(JSON_DELTA)],
+                   "THREAD 1: FIX -- alpha blocks the criterion\n"
+                   "THREAD 2: DROP -- PR title is fine",
+                   cap=3, criteria=[])
+
+        (brief,) = self.goals("adjudicate")
+        self.assertIn("THREAD 2 -- PR description [p2]\nupdate the PR title",
+                      brief)
+        handed = self.fixes[1]
+        self.assertNotIn("update the PR title", handed)
+        self.assertIn("alpha drops the last order", handed)
+
 
 if __name__ == "__main__":
     unittest.main()

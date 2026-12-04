@@ -4,6 +4,7 @@ from dataclasses import replace
 from holophyte.pr.github import Thread
 from holophyte.review.criterion_ids import adopted, numbered
 from holophyte.review.findings import decode_findings
+from holophyte.review.reply_parsing import UNPARSED_PATH
 from holophyte.tickets.ticket_criteria import amendment_edits
 from store import console_asks, criteria, operator_notes, steer_notes
 from store.read import run_snapshot
@@ -113,6 +114,20 @@ REQUEUE_PREFIX = "human requeue: "
 FACTORY_PREFIX = "factory requeue: "
 
 
+def _finding_item(finding):
+    message = finding.get("message") or ""
+    if finding.get("target") is None:
+        return f"- {message}"
+    path = finding.get("path") or ""
+    where = "" if path.startswith(UNPARSED_PATH) else path
+    if where and finding.get("line"):
+        where = f"{where}:{finding['line']}"
+    tags = [f"[{finding[k]}]" for k in ("severity", "category")
+            if finding.get(k)]
+    body = " ".join(part for part in (where, *tags, message) if part)
+    return f"- {body}"
+
+
 def requeue_context(conn, run_id):
     """The note is read back from `record_intervention()`'s event, its only copy."""
     if conn is None or run_id is None:
@@ -140,7 +155,7 @@ def requeue_context(conn, run_id):
         " ORDER BY round DESC LIMIT 1", (prev,)).fetchone()
     findings = ""
     if last is not None and last[1] != "pass":
-        messages = "\n".join(f"- {f.get('message', '')}"
+        messages = "\n".join(_finding_item(f)
                               for f in decode_findings(last[2]) or ()
                               if isinstance(f, dict))
         if messages:

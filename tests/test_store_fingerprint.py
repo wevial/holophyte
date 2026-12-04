@@ -199,6 +199,17 @@ class OverlapTests(unittest.TestCase):
                     [loader(legacy)], [loader(structured, target="code")]),
                 expected)
 
+    def test_one_key_markdown_links_with_distinct_labels_do_not_overlap(self):
+        first = finding(
+            "src/loader.py", "p1", line=4,
+            message="- [Empty-input request](src/loader.py:4) [p1] returns 200.")
+        second = finding(
+            "src/loader.py", "p1", line=4,
+            message="- [Malformed-input request](src/loader.py:4) [p1] returns 200.")
+
+        self.assertEqual(store.findings_overlap([first], [second]), 0.0)
+        self.assertEqual(store.findings_overlap([first], [first]), 1.0)
+
     def test_repeated_round_overlaps_completely(self):
         """The same findings twice is total overlap — §6's stuck review."""
         self.assertEqual(store.findings_overlap(ROUND, list(reversed(ROUND))), 1.0)
