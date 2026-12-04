@@ -472,6 +472,27 @@ class StuckReviewTests(unittest.TestCase):
         self.assertNotIn("orders/legacy.py:2", handed)
         self.assertNotIn("beta breaks the legacy path", handed)
 
+    def test_json_file_wide_retained_finding_keeps_location_and_severity(self):
+        alpha = {"path": "orders/export.py", "line": None, "severity": "p1",
+                 "category": "correctness", "target": "code",
+                 "message": "orders/export.py.bak overwrites the live export"}
+        beta = {"path": "orders/legacy.py", "line": 2, "severity": "p1",
+                "category": "correctness", "target": "code",
+                "message": "beta breaks the legacy path"}
+        delta = {"path": "orders/export.py", "line": 4, "severity": "p1",
+                 "category": "correctness", "target": "code",
+                 "message": "delta misnames a column"}
+
+        self.drive([json_review(alpha, beta), json_review(alpha, beta),
+                    json_review(delta)],
+                   FIX_DROP, cap=3, criteria=[])
+
+        handed = self.fixes[1]
+        self.assertIn(
+            "- orders/export.py [p1] orders/export.py.bak overwrites the live"
+            " export", handed)
+        self.assertNotIn("beta breaks the legacy path", handed)
+
     def test_json_repeated_finding_on_criteria_file_is_adjudicated(self):
         criteria_file = {"path": "criteria", "line": 12, "severity": "p1",
                          "category": "correctness", "target": "code",

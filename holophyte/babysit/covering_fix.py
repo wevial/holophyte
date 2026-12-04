@@ -13,6 +13,7 @@ from holophyte.babysit.description_review import (
 )
 from holophyte.board.projection import ledger
 from holophyte.config.config_tables import merge_config, sweep_config
+from holophyte.review.json_reply import kept_line
 from holophyte.review.reply_parsing import UNPARSED_PATH, parse_findings
 from holophyte.stages import record
 
@@ -169,12 +170,13 @@ def _fixed(path, line, text):
 
 
 def _change(finding):
-    message = " ".join(str(finding.get("message", "")).split())
+    raw = str(finding.get("message") or "")
     path, line = finding.get("path", ""), finding.get("line")
     if finding.get("target") is not None:
-        return _fixed(path, line, message)
+        return _fixed(path, line, kept_line(raw))
+    message = " ".join(raw.split())
     if path == store.CRITERIA_PATH:
-        criterion = str(finding.get("message", "")).partition("\n")[2]
+        criterion = raw.partition("\n")[2]
         return (f"Meet acceptance criterion C{line} and name the test that"
                 f" witnesses it: {' '.join(criterion.split()) or message}")
     if message.startswith(f"SCOPE {path}:"):

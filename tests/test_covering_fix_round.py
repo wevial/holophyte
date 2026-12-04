@@ -188,6 +188,29 @@ class CoveringFixRoundTests(cases.BabysitHelpers, MergeModeFixture):
         self.assertNotIn("The pull request summary omits the backup file.",
                          fake.turns[6].goal)
 
+    def test_json_code_message_preserves_significant_whitespace(self):
+        code_message = "Preserve the template literal `Contract  pending`."
+        description_message = "The pull request summary omits the contract route."
+        review = json_changes(
+            {"path": "app/(client)/contracts/[id]/page.tsx", "line": 12,
+             "severity": "p1", "category": "correctness", "target": "code",
+             "message": code_message},
+            {"path": None, "line": None, "severity": "p2", "category": "docs",
+             "target": "description", "message": description_message},
+        )
+        fake = self.rejected_fix('approve = "auto"\n',
+                                 Commit("fix: keep template literal spaces"),
+                                 APPROVE, Idle("Updated summary."),
+                                 review=review)
+
+        fix_note = fake.turns[6].goal.partition(
+            "Fix note from the review of the fix at")[2]
+        self.assertIn(
+            f"Fix app/(client)/contracts/[id]/page.tsx:12 \u2014 {code_message}",
+            fix_note)
+        self.assertNotIn(description_message, fix_note)
+        self.assertNotIn(description_message, fake.turns[6].goal)
+
     def test_json_code_finding_on_criteria_file_formats_as_code_and_advances(self):
         first = json_changes(
             {"path": "criteria", "line": 12, "severity": "p1",

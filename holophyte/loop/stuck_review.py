@@ -107,8 +107,10 @@ def _where(finding):
 
 
 def _listed(finding):
-    message = VERDICT_LINE_RE.sub("", finding.get("message") or "").strip()
-    return f"{_where(finding)} [{finding['severity']}]\n{message}"
+    message = finding.get("message") or ""
+    if finding.get("target") is None:
+        message = VERDICT_LINE_RE.sub("", message)
+    return f"{_where(finding)} [{finding['severity']}]\n{message.strip()}"
 
 
 def verdict_lines(earlier):
@@ -241,6 +243,9 @@ def without_dropped(verdict, kept, ruling):
 
 
 def _item(finding):
+    if finding.get("target") is not None:
+        message = (finding.get("message") or "").strip()
+        return f"- {_where(finding)} [{finding['severity']}] {message}".rstrip()
     message = VERDICT_LINE_RE.sub("", finding.get("message") or "").strip()
     message = message.removeprefix("- ")
     if message.startswith(_where(finding)):

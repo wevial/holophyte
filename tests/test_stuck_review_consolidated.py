@@ -90,6 +90,38 @@ class DroppedFindingTests(ConsolidationFixture):
             self.assertIn(sent, goal)
         self.assertNotIn("the cache is never warmed", goal)
 
+    def test_a_retained_json_message_starting_with_its_path_stays_intact(self):
+        self.configure(ON)
+        kept_message = "src/app.py.bak overwrites the application on startup"
+        reply = Reply(json.dumps({
+            "verdict": "REQUEST_CHANGES",
+            "criteria": [
+                {"id": "C1", "status": "met", "reason": "covered",
+                 "witness": "tests/test_thing.py::test_it_works"},
+            ],
+            "findings": [
+                {"path": "src/app.py", "line": 3, "severity": "p1",
+                 "category": "correctness", "target": "code",
+                 "message": kept_message},
+                {"path": "src/db.py", "line": 7, "severity": "p1",
+                 "category": "performance", "target": "code",
+                 "message": "the cache is never warmed"},
+            ],
+            "follow_ups": [],
+            "scope": [{"path": "poetry.lock", "status": "needed",
+                       "reason": "the scripted change"}],
+            "refuted": [],
+        }))
+        fake, _ = self.loop(
+            Change("poetry.lock"), reply, attack(),
+            Consolidate(), Change("poetry.lock", "relocked\n"),
+            reply, attack(FRESH), RULED, Consolidate(),
+            Change("src/app.py"), PASS)
+        goals = [turn.goal for turn in fake.turns if turn.role == IMPLEMENT]
+        self.assertIn(kept_message, goals[1])
+        self.assertIn(kept_message, goals[2])
+        self.assertNotIn("the cache is never warmed", goals[2])
+
 
 if __name__ == "__main__":
     unittest.main()
