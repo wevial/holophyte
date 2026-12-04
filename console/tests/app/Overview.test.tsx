@@ -583,15 +583,14 @@ function gatedWeekFleet(pages: Record<string, ShippedRow[][]>) {
   const base = weekFleet(pages);
   let holding = false;
   const pending: (() => void)[] = [];
-  const fetchImpl: Fetch = async (url, init) => {
-    const response = base(url, init);
-    if (holding && url.includes("/shipped?limit=200")) {
-      await new Promise<void>((resolve) => pending.push(resolve));
-    }
-    return response;
-  };
   return {
-    fetchImpl,
+    fetchImpl: async (url: string, init?: RequestInit) => {
+      const response = base(url, init);
+      if (holding && url.includes("/shipped?limit=200")) {
+        await new Promise<void>((resolve) => pending.push(resolve));
+      }
+      return response;
+    },
     hold: () => { holding = true; },
     release: async () => {
       holding = false;

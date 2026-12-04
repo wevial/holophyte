@@ -110,12 +110,8 @@ export function Overview() {
   const kept = !loaded || mergedReady || since == null
     ? []
     : lastMerged.current.filter((row) => row.ended_ms >= since && (row.daemon == null || hostBases.has(row.daemon)));
-  const listed = mergedReady ? merged : kept;
   const mergedCount = mergedReady ? shown(merged.length) : undefined;
   const more = merged.length - SHOWN_MERGES;
-  const previewRange = (option: MergedRange) => {
-    prefetchMergedSince(client, view.hosts, rangeSince(option, view.now), deps.fetch);
-  };
   const weekBars = useRef<HTMLDivElement>(null);
   const page = useRef<HTMLDivElement>(null);
   useHeightVariable(weekBars, page, "--week-bars-height");
@@ -190,11 +186,11 @@ export function Overview() {
                       {more} more <span aria-hidden="true">→</span>
                     </Link>
                   )}
-                  <Segmented label="Merged range" options={MERGED_RANGES} value={range} onPick={setRange} onPreview={previewRange} />
+                  <Segmented label="Merged range" options={MERGED_RANGES} value={range} onPick={setRange} onPreview={(option) => prefetchMergedSince(client, view.hosts, rangeSince(option, view.now), deps.fetch)} />
                 </>
               )}
             >
-              <MergedRows rows={listed.slice(0, SHOWN_MERGES)} colours={colours} now={view.now} />
+              <MergedRows rows={(mergedReady ? merged : kept).slice(0, SHOWN_MERGES)} colours={colours} now={view.now} />
             </Section>
           </div>
         </div>
