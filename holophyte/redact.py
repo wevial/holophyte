@@ -363,8 +363,12 @@ def _document_private_patterns(document):
 
 
 def _active_values():
+    scope = _project_scope.get()
     with _environment_lock:
-        return _environment_values.union(_process_held_counts, _held_values.get())
+        shared = _environment_values | frozenset(_process_held_counts)
+        scoped = (frozenset(_project_values.get(scope, ()))
+                  if scope is not None else frozenset())
+    return shared | _held_values.get() | scoped
 
 
 @contextlib.contextmanager
@@ -383,14 +387,16 @@ def register_values(values):
     if not normalized:
         return
     scope = _project_scope.get()
+    held = _held_values.get()
     with _environment_lock:
-        new = normalized.difference(_held_counts, _process_held_counts)
-        if not new:
-            return
         if scope is not None:
-            _project_values.setdefault(scope, set()).update(new)
+            new = normalized.difference(held, _process_held_counts)
+            if new:
+                _project_values.setdefault(scope, set()).update(new)
             return
-        _environment_values = _environment_values | new
+        new = normalized.difference(_held_counts, _process_held_counts)
+        if new:
+            _environment_values = _environment_values | new
 
 
 @contextlib.contextmanager
@@ -442,10 +448,11 @@ def known_secrets(document, environ=None):
     patterns = _normalized_values(_document_private_patterns(document))
     scope = _project_scope.get()
     with _environment_lock:
-        held = _environment_values.union(
-            _process_held_counts, _project_values.get(scope, ()),
-            patterns.intersection(_held_counts), _held_values.get())
-    return frozenset(v for v in values if v.strip()) | held
+        shared = _environment_values | frozenset(_process_held_counts)
+        scoped = frozenset(_project_values.get(scope, ()))
+        own_held = patterns & frozenset(_held_counts)
+    return (frozenset(v for v in values if v.strip())
+            | shared | scoped | _held_values.get() | own_held)
 
 
 _SECRETS_SEEN = {}
@@ -466,7 +473,8 @@ def seen_secrets(config_path):
 
 def redact_prose(text, secrets=(), *, assignments=True):
     """Outbound payloads disable assignment matching to preserve unrelated links."""
-    text = _replace_values(text, _active_values().union(v for v in secrets if v))
+    values = _active_values() | frozenset(v for v in secrets if v)
+    text = _replace_values(text, values)
     return (PROSE_PAIR.sub(lambda m: m.group(1) + REDACTED, text)
             if assignments else text)
 

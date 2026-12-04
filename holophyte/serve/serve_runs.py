@@ -646,48 +646,62 @@ RUN_TURNS_PATH = re.compile(r"^/runs/([^/]+)/turns$")
 RUN_TRANSCRIPT_PATH = re.compile(r"^/runs/([^/]+/turns/[^/]+)/transcript$")
 
 
-def run_turns(project, text):
+def _load_turns(project, text):
     from holophyte.agents.transcripts import turns
     failed, run = locate_run(project, text)
     if failed is not None:
-        return failed
+        return failed, None, None
     conn = store.read.open_readonly(project.store_path)
     try:
-        body = {"turns": turns(turn_events(conn, run.id))}
+        return None, run, turns(turn_events(conn, run.id))
     finally:
         conn.close()
-    return scrubbed_answer(project, run.id, body)
+
+
+def run_turns(project, text):
+    failed, run, loaded = _load_turns(project, text)
+    if failed is not None:
+        return failed
+    return scrubbed_answer(project, run.id, {"turns": loaded})
+
+
+def _render_transcript(path, turn, secrets):
+    from holophyte.agents.transcripts import render
+    from holophyte.redact import outbound
+    entries = transcript_window(render(path), turn)
+    for entry in entries:
+        text = outbound(entry['text'], secrets)
+        entry['text'] = text[:TRANSCRIPT_ENTRY_CHARS]
+        entry['cut'] = len(text) > TRANSCRIPT_ENTRY_CHARS
+        if entry['summary'] is not None:
+            entry['summary'] = outbound(entry['summary'], secrets)
+    return entries
 
 
 def run_transcript(project, segment):
-    from holophyte.agents.transcripts import locate, render
+    from holophyte.agents.transcripts import locate
     from holophyte.config.serve_settings import serve_config
-    from holophyte.redact import known_secrets, outbound, seen_secrets
     roots = serve_config(project).transcripts
     missing = (404, {"error": "transcript unavailable"})
     if not roots:
         return missing
     run_id, _, turn_id = segment.split('/')
-    code, body = run_turns(project, run_id)
-    if code != 200:
-        return code, body
-    turn = next((t for t in body['turns'] if str(t['id']) == turn_id), None)
+    failed, run, loaded = _load_turns(project, run_id)
+    if failed is not None:
+        return failed
+    secrets = current_secrets(project)
+    if secrets is None:
+        return 503, {"error": "the project config cannot be read, so its"
+                              " secrets cannot be redacted", "run": run.id}
+    turn = next((t for t in loaded if str(t['id']) == turn_id), None)
     if turn is None:
         return missing
-    secrets = known_secrets(project.config()) | seen_secrets(project.config_path)
     for root in roots:
         for kind in ('codex', 'devin', 'claude'):
             try:
                 path = locate(kind, turn['session_id'], root)
                 if path is not None:
-                    entries = transcript_window(render(path), turn)
-                    for entry in entries:
-                        text = outbound(entry['text'], secrets)
-                        entry['text'] = text[:TRANSCRIPT_ENTRY_CHARS]
-                        entry['cut'] = len(text) > TRANSCRIPT_ENTRY_CHARS
-                        if entry['summary'] is not None:
-                            entry['summary'] = outbound(entry['summary'], secrets)
-                    return 200, {"entries": entries}
+                    return 200, {"entries": _render_transcript(path, turn, secrets)}
             except (OSError, UnicodeError, RuntimeError):
                 continue
     return missing

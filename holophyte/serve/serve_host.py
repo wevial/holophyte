@@ -23,8 +23,6 @@ from holophyte.loop.pool_handoff import workers_on_previous_build
 from holophyte.loop.reexec import SWEEP_UNIT, systemctl_user
 from holophyte.redact import known_secrets, outbound, project_scope
 from holophyte.scout.filing import SCOUT_FILE_ACTION
-from holophyte.scout.launch import SCOUT_ACTION
-from holophyte.scout.thread_action import SCOUT_MESSAGE_ACTION
 from holophyte.serve.console_build import console_state, refresh_console
 from holophyte.serve.serve_actions import (
     ACTIONS,
@@ -60,8 +58,6 @@ RESTART_DAEMON = "restart-daemon"
 HOST_LEDGER = "host-actions.jsonl"
 HOST_ACTIONS = ACTIONS - {"restart-supervisor"}
 MACHINE_ONLY = (ACTIONS_PREFIX + MERGE_ACTION, ACTIONS_PREFIX + SCOUT_FILE_ACTION)
-UNSCOPED_POSTS = (ACTIONS_PREFIX + SCOUT_ACTION,
-                  ACTIONS_PREFIX + SCOUT_MESSAGE_ACTION)
 # The sweep unit's `TimeoutStartSec`.
 SWEEP_TIMEOUT_SEC = 120
 SWEEP_FIELDS = ("started", "ended", "revision", "pid", "exit", "projects")
@@ -329,8 +325,7 @@ def restart_daemon(home, body):
 
 def _request_scope(scope):
     return project_scope(
-        None if scope is None or scope.project is None
-        else scope.project.config_path)
+        None if scope.project is None else scope.project.config_path)
 
 
 class HostHandler(StatusHandler):
@@ -404,7 +399,7 @@ class HostHandler(StatusHandler):
             return
         scope, path = found
         if scope is not None:
-            with _request_scope(None if path in UNSCOPED_POSTS else scope):
+            with _request_scope(scope):
                 board = post_path(path)
                 if board is not None:
                     return post_ticket(self, scope, path, *board)
