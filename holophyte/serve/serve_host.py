@@ -21,7 +21,7 @@ from holophyte.host.registry import HostError, settings
 from holophyte.host.supervisor import SWEEPABLE_PHASES, factory_revision
 from holophyte.loop.pool_handoff import workers_on_previous_build
 from holophyte.loop.reexec import SWEEP_UNIT, systemctl_user
-from holophyte.redact import known_secrets, outbound
+from holophyte.redact import known_secrets, outbound, project_scope
 from holophyte.scout.filing import SCOUT_FILE_ACTION
 from holophyte.serve.console_build import console_state, refresh_console
 from holophyte.serve.serve_actions import (
@@ -102,7 +102,8 @@ def each_project(entries, read):
         return []
 
     def bounded(entry):
-        with store.read.lock_wait(HOST_READ_WAIT_S):
+        with store.read.lock_wait(HOST_READ_WAIT_S), \
+                project_scope(entry.target.config_path):
             return read(entry)
     with ThreadPoolExecutor(min(len(entries), ROOT_READERS)) as pool:
         return list(pool.map(bounded, entries))
@@ -322,6 +323,11 @@ def restart_daemon(home, body):
                  "recorded": str(home / HOST_LEDGER)}
 
 
+def _request_scope(scope):
+    return project_scope(
+        None if scope.project is None else scope.project.config_path)
+
+
 class HostHandler(StatusHandler):
     def handle_one_request(self):
         with store.read.lock_wait(HOST_READ_WAIT_S):
@@ -345,7 +351,8 @@ class HostHandler(StatusHandler):
             return
         scope, path = found
         if scope is not None:
-            return self.get(scope, path, parts.query)
+            with _request_scope(scope):
+                return self.get(scope, path, parts.query)
         if path in ("/status", "/attention"):
             if not self.admitted(self.server.read_token):
                 return self.answer(401, {})
@@ -392,13 +399,14 @@ class HostHandler(StatusHandler):
             return
         scope, path = found
         if scope is not None:
-            board = post_path(path)
-            if board is not None:
-                return post_ticket(self, scope, path, *board)
-            if path in MACHINE_ONLY and self.server.actions \
-                    and not self.admitted(self.server.write_token):
-                return self.answer(401, {})
-            return self.post(scope, path)
+            with _request_scope(scope):
+                board = post_path(path)
+                if board is not None:
+                    return post_ticket(self, scope, path, *board)
+                if path in MACHINE_ONLY and self.server.actions \
+                        and not self.admitted(self.server.write_token):
+                    return self.answer(401, {})
+                return self.post(scope, path)
         if not path.startswith(ACTIONS_PREFIX):
             return self.refuse()
         server = self.server
@@ -432,10 +440,11 @@ class HostHandler(StatusHandler):
         scope, path = found
         if scope is None:
             return put_prefs(self) if path == PREFS_PATH else self.refuse()
-        identifier = ticket_path(path)
-        if identifier is not None:
-            return put_ticket(self, scope, path, identifier)
-        self.put(scope, path)
+        with _request_scope(scope):
+            identifier = ticket_path(path)
+            if identifier is not None:
+                return put_ticket(self, scope, path, identifier)
+            self.put(scope, path)
 
     def edit_config(self, scope, body):
         refused = self.refused(scope)
@@ -460,13 +469,14 @@ class HostHandler(StatusHandler):
 
     def failure(self, scope, path, bad):
         name = scope.unit_name
-        if isinstance(bad, (SchemaNewer, sqlite3.Error)):
-            if isinstance(bad, SchemaNewer) and self.server.code_check:
-                self.server.code_check.check_now()
-            return 503, {"error": project_error(scope.project, bad),
-                         "project": name}
-        code, body = action_failure(scope.project, scope.prefix + path, bad)
-        return code, {**body, "project": name}
+        with _request_scope(scope):
+            if isinstance(bad, (SchemaNewer, sqlite3.Error)):
+                if isinstance(bad, SchemaNewer) and self.server.code_check:
+                    self.server.code_check.check_now()
+                return 503, {"error": project_error(scope.project, bad),
+                             "project": name}
+            code, body = action_failure(scope.project, scope.prefix + path, bad)
+            return code, {**body, "project": name}
 
 
 class HostServer(StatusServer):

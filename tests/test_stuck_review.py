@@ -6,6 +6,7 @@ committing its ADDRESS and DECLINE lines as a real implementer would.
 
 Run: python3 -m unittest discover -s tests -p 'test_stuck_review*.py'
 """
+import json
 import subprocess
 import tempfile
 import unittest
@@ -28,6 +29,7 @@ from holophyte.loop import (
     stuck_review,
 )
 from holophyte.loop.gates import InfraFailure
+from holophyte.review.json_reply import read_reply
 from holophyte.serve.serve_findings import stop_kind
 from tests.test_store_board import body
 
@@ -53,6 +55,27 @@ FIX_DROP = ("THREAD 1: FIX -- alpha blocks the criterion\n"
 
 def review(*findings):
     return "\n".join(findings) + "\nVERDICT: REQUEST_CHANGES"
+
+
+def json_finding(path, line, message):
+    return {"path": path, "line": line, "severity": "p1",
+            "category": "correctness", "target": "code", "message": message}
+
+
+JSON_ALPHA = json_finding("orders/export.py", 1, "alpha drops the last order")
+JSON_BETA = json_finding("orders/legacy.py", 2, "beta breaks the legacy path")
+JSON_DELTA = json_finding("orders/export.py", 4, "delta misnames a column")
+
+
+def json_review(*findings):
+    return json.dumps({
+        "verdict": "REQUEST_CHANGES",
+        "criteria": [],
+        "findings": list(findings),
+        "follow_ups": [],
+        "scope": [],
+        "refuted": [],
+    })
 
 
 class StuckReviewTests(unittest.TestCase):
@@ -429,6 +452,106 @@ class StuckReviewTests(unittest.TestCase):
         self.assertIn("FIX -- alpha blocks the criterion", reason)
         self.assertIn("FIX -- beta blocks it too", reason)
         self.assertEqual(self.roles().count("adjudicate"), 1)
+
+    def test_json_drop_ruling_omits_dropped_finding_when_another_stays(self):
+        gamma = json_finding("app/(client)/contracts/[id]/page.tsx", 12,
+                             "gamma skips the contract guard")
+        file_wide = json_finding(
+            "orders/export.py", None,
+            "orders/export.py.bak overwrites the live export")
+
+        self.drive([json_review(JSON_ALPHA, JSON_BETA),
+                    json_review(JSON_ALPHA, JSON_BETA, gamma, file_wide),
+                    json_review(JSON_DELTA)],
+                   FIX_DROP, cap=3, criteria=[])
+
+        handed = self.fixes[1]
+        for expected in (
+            "orders/export.py:1 [p1] alpha drops the last order",
+            "- orders/export.py:1: FIX -- alpha blocks the criterion",
+            "app/(client)/contracts/[id]/page.tsx:12 [p1] gamma skips the"
+            " contract guard",
+            "- orders/export.py [p1] orders/export.py.bak overwrites the live"
+            " export",
+        ):
+            self.assertIn(expected, handed)
+        self.assertNotIn("orders/legacy.py:2", handed)
+        self.assertNotIn("beta breaks the legacy path", handed)
+
+    def test_json_repeated_finding_on_criteria_file_is_adjudicated(self):
+        criteria_file = json_finding("criteria", 12, "drops the trailing newline")
+
+        self.drive([json_review(criteria_file), json_review(criteria_file),
+                    json_review(JSON_DELTA)],
+                   "THREAD 1: DROP -- trailing newline is out of scope",
+                   cap=3, criteria=[])
+
+        self.assertEqual(self.roles(), ["review", "fix", "review", "adjudicate",
+                                        "review", "fix"])
+        self.assertEqual(self.trips, [None] * 6)
+
+    def test_json_round_pairs_repeated_legacy_finding_ahead_of_new_same_key_finding(
+            self):
+        repeated = json_finding("src/loader.py", 4,
+                                "drops the empty-input default.")
+        fresh = json_finding("src/loader.py", 4,
+                             "raises KeyError on missing header.")
+        legacy_rendered, _ = read_reply(json_review(JSON_ALPHA, repeated))
+
+        self.drive([str(legacy_rendered),
+                    json_review(JSON_ALPHA, fresh, repeated),
+                    json_review(JSON_DELTA)],
+                   FIX_DROP, cap=3, criteria=[])
+
+        (brief,) = self.goals("adjudicate")
+        self.assertIn(
+            "THREAD 2 -- src/loader.py:4 [p1]\ndrops the empty-input default.",
+            brief)
+        self.assertNotIn("raises KeyError on missing header.", brief)
+        handed = self.fixes[1]
+        self.assertIn("raises KeyError on missing header.", handed)
+        self.assertNotIn("drops the empty-input default.", handed)
+
+    def test_json_fresh_description_finding_is_not_paired_with_earlier_one(self):
+        def description(message):
+            return {"path": None, "line": None, "severity": "p2",
+                    "category": "docs", "target": "description",
+                    "message": message}
+
+        self.drive([json_review(JSON_ALPHA, description("update the PR title")),
+                    json_review(JSON_ALPHA,
+                                description("explain the migration risk")),
+                    json_review(JSON_DELTA)],
+                   "THREAD 1: DROP -- alpha is out of scope",
+                   cap=3, criteria=[])
+
+        (brief,) = self.goals("adjudicate")
+        self.assertIn("THREAD 1 -- orders/export.py:1", brief)
+        self.assertNotIn("THREAD 2", brief)
+        self.assertNotIn("explain the migration risk", brief)
+        handed = self.fixes[1]
+        self.assertIn("- PR description [p2] explain the migration risk", handed)
+        self.assertNotIn("alpha drops the last order", handed)
+
+    def test_json_same_description_finding_is_paired_alongside_repeated_code(
+            self):
+        same = {"path": None, "line": None, "severity": "p2",
+                "category": "docs", "target": "description",
+                "message": "update the PR title"}
+
+        self.drive([json_review(JSON_ALPHA, same),
+                    json_review(JSON_ALPHA, same),
+                    json_review(JSON_DELTA)],
+                   "THREAD 1: FIX -- alpha blocks the criterion\n"
+                   "THREAD 2: DROP -- PR title is fine",
+                   cap=3, criteria=[])
+
+        (brief,) = self.goals("adjudicate")
+        self.assertIn("THREAD 2 -- PR description [p2]\nupdate the PR title",
+                      brief)
+        handed = self.fixes[1]
+        self.assertNotIn("update the PR title", handed)
+        self.assertIn("alpha drops the last order", handed)
 
 
 if __name__ == "__main__":

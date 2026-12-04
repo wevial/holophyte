@@ -37,6 +37,7 @@ from holophyte.loop.implement import _check_run_cap, _timed
 from holophyte.loop.runs import (
     heartbeat_while,
     record_round,
+    review_findings,
     review_round_cap,
     set_phase,
 )
@@ -196,6 +197,13 @@ def review_text(project, sha, refs, ticket, mode, place, notes, *, verify,
         + brief)
 
 
+def _handed_findings(verdict, decision, extra, ruling):
+    if ruling is None or getattr(verdict, "council_findings", None) is not None:
+        return consolidate.primary_findings(verdict, decision, extra)
+    asked = review_findings(verdict) if decision == "REQUEST_CHANGES" else []
+    return asked + extra
+
+
 def _review(project, conn, run_id, provider, task_id, wt, beat_s, base_sha, sha,
             ticket, verify_cmd, criteria, mode, rnd, ok, out, stale, leaks,
             witness, branch, attempt, checks):
@@ -280,8 +288,10 @@ def _review(project, conn, run_id, provider, task_id, wt, beat_s, base_sha, sha,
     adversarial = stuck_review.kept_findings(
         consolidate.adversary_findings(conn, run_id, rnd) if plan else None,
         ruling)
-    primary = stuck_review.kept_findings(consolidate.primary_findings(
-        verdict, decision, unwitnessed + factory_findings), ruling)
+    primary = stuck_review.kept_findings(
+        _handed_findings(verdict, decision, unwitnessed + factory_findings,
+                         ruling),
+        ruling)
     handed = (adversarial is not None and (adversarial or not seats)
               and not consolidated_by and consolidate.handed_on(
                   project, conn, run_id, provider, task_id, rnd, primary,
@@ -294,7 +304,7 @@ def _review(project, conn, run_id, provider, task_id, wt, beat_s, base_sha, sha,
         consolidate.handed_on(project, conn, run_id, provider, task_id, rnd, [],
                               verdict.council_concerns, False, None)
     held = council.held_here(project, verdict)
-    asked = consolidate.primary_findings(verdict, decision, unwitnessed)
+    asked = _handed_findings(verdict, decision, unwitnessed, ruling)
     kept = stuck_review.kept_findings(asked, ruling)
     settled = [council.held_line(finding) for finding in asked
                if seats and council.pr_mode(project)

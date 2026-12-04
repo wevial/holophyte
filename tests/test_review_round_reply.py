@@ -24,6 +24,7 @@ from holophyte.babysit.description_review import (  # noqa: E402
     description_findings,
     round_description_findings,
 )
+from holophyte.loop import stuck_review  # noqa: E402
 from holophyte.loop.runs import record_round  # noqa: E402
 from holophyte.review.json_reply import read_reply  # noqa: E402
 
@@ -198,6 +199,62 @@ class RoundReplyTests(ServeTestCase):
         self.assertEqual(body["rounds"][1]["criteria"], [
             {"id": "C1", "n": 1, "status": "met", "note": ""},
             {"id": "C2", "n": 2, "status": "not_met", "note": "added late"}])
+
+    def test_a_json_round_stores_each_finding_at_the_path_and_line_the_reply_gave(self):
+        findings = [
+            {"path": "app/(client)/contracts/[id]/page.tsx", "line": 12,
+             "severity": "p1", "category": "correctness", "target": "code",
+             "message": "drops the missing contract guard"},
+            {"path": "Dockerfile", "line": 3, "severity": "p2",
+             "category": "maintainability", "target": "code",
+             "message": "pins an unversioned base image"},
+        ]
+        reply, _ = read_reply(json_reply(
+            ("C1", "met", "requeued", "tests/test_a.py::T::test_one"),
+            ("C2", "met", "names it", "tests/test_b.py::T::test_two"),
+            findings=findings))
+
+        self.record(2, reply)
+
+        self.assertEqual(
+            json.loads(store.read.rounds_of(self.conn, self.run)[1].findings),
+            findings)
+
+    def test_a_json_round_with_no_findings_keeps_the_raw_finding(self):
+        reply, _ = read_reply(json_reply(
+            ("C1", "met", "requeued", "tests/test_a.py::T::test_one"),
+            ("C2", "met", "names it", "tests/test_b.py::T::test_two")))
+
+        self.record(2, reply)
+
+        [finding] = json.loads(store.read.rounds_of(self.conn, self.run)[1].findings)
+        self.assertTrue(finding["path"].startswith("(unparsed):"), finding)
+        self.assertEqual(finding["severity"], "p2")
+        self.assertIn("VERDICT: REQUEST_CHANGES", finding["message"])
+
+    def test_pathless_json_findings_share_normalized_key_and_keep_messages(self):
+        linked = "Violates the [retry contract](https://example.test/retry)."
+        plain = "Violates the retry contract (https://example.test/retry)."
+        for rnd, message in ((2, linked), (3, plain)):
+            reply, _ = read_reply(json_reply(
+                ("C1", "met", "requeued", "tests/test_a.py::T::test_one"),
+                ("C2", "met", "names it", "tests/test_b.py::T::test_two"),
+                findings=[{"path": None, "line": None, "severity": "p2",
+                           "category": "correctness", "target": "code",
+                           "message": message}]))
+            self.record(rnd, reply)
+
+        rounds = store.read.rounds_of(self.conn, self.run)
+        first = json.loads(rounds[1].findings)
+        second = json.loads(rounds[2].findings)
+        self.assertEqual(first[0]["message"], linked)
+        self.assertEqual(second[0]["message"], plain)
+        self.assertTrue(first[0]["path"].startswith("(unparsed):"), first[0])
+        self.assertEqual(first[0]["path"], second[0]["path"])
+        self.assertEqual(store.findings_overlap(first, second), 1.0)
+        repeated = stuck_review.repeats(self.conn, self.run, 0.8)
+        self.assertIsNotNone(repeated)
+        self.assertEqual(repeated[0], (2, 3, 1.0))
 
 
 class ReplyColumnMigrationTests(unittest.TestCase):

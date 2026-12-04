@@ -1,9 +1,11 @@
-import { useContext, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useContext, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
+import { useHeaderEffect } from "../appearance";
 import { projectColours } from "../dayLog";
 import { DayLog } from "../components/DayLog";
 import { FocusCard, useOpenEntry } from "../components/FocusCard";
+import { BAND_HEIGHT_PX } from "../components/Haze";
 import { Hint } from "../components/Hint";
 import { MergedRows, SHOWN_MERGES } from "../components/MergedRows";
 import { FirstLoad, Notices } from "../components/Notices";
@@ -68,6 +70,8 @@ function useHeightVariable(source: RefObject<HTMLElement | null>, target: RefObj
   }, [source, target, variable]);
 }
 
+const BAND_OFFSET_STYLE = { "--band-offset": `calc(${BAND_HEIGHT_PX}px - 0.875rem)` } as CSSProperties;
+
 const COLUMNS = [
   "grid grid-cols-[minmax(0,780px)]",
   "min-[1200px]:grid-cols-[minmax(0,780px)_290px] min-[1200px]:grid-rows-[auto_auto_1fr] min-[1200px]:gap-x-[46px]",
@@ -113,11 +117,18 @@ export function Overview() {
     : lastMerged.current.filter((row) => row.ended_ms >= since && (row.daemon == null || hostBases.has(row.daemon)));
   const mergedCount = mergedReady ? shown(merged.length) : undefined;
   const more = merged.length - SHOWN_MERGES;
+  const { effect } = useHeaderEffect();
+  const hasBand = effect !== "none";
+  const bandOffset = hasBand ? " min-[1200px]:mt-(--band-offset)" : "";
   const weekBars = useRef<HTMLDivElement>(null);
   const page = useRef<HTMLDivElement>(null);
   useHeightVariable(weekBars, page, "--week-bars-height");
   return (
-    <div ref={page} className="pt-3.5 pr-8 pb-7 pl-8 min-[1200px]:pl-[54px]">
+    <div
+      ref={page}
+      style={hasBand ? BAND_OFFSET_STYLE : undefined}
+      className="pt-3.5 pr-8 pb-7 pl-8 min-[1200px]:pl-[54px]"
+    >
       <div className={COLUMNS}>
         <div data-overview-column="now" className="col-start-1 row-start-1 flex min-w-0 flex-col gap-10">
           <div className="flex min-w-0 max-w-[780px] flex-col gap-6">
@@ -171,7 +182,7 @@ export function Overview() {
           </Section>
         </div>
         <div data-overview-column="landed" className="contents min-[1680px]:col-start-2 min-[1680px]:row-start-1 min-[1680px]:flex min-[1680px]:min-w-0 min-[1680px]:flex-col min-[1680px]:gap-10">
-          <div ref={weekBars} className="relative z-20 col-start-2 row-span-full hidden min-w-0 self-start min-[1200px]:sticky min-[1200px]:top-(--column-top) min-[1200px]:block min-[1680px]:static min-[1680px]:z-auto min-[1680px]:self-auto">
+          <div ref={weekBars} className={`relative z-20 col-start-2 row-span-full hidden min-w-0 self-start min-[1200px]:sticky min-[1200px]:top-(--column-top) min-[1200px]:block min-[1680px]:static min-[1680px]:z-auto min-[1680px]:self-auto${bandOffset}`}>
             <WeekBars rows={week.rows} now={view.now} colours={colours} />
           </div>
           <div className="col-start-1 row-start-2 mt-10 min-w-0 min-[1680px]:mt-0">
@@ -195,7 +206,7 @@ export function Overview() {
             </Section>
           </div>
         </div>
-        <div data-overview-column="log" className="col-start-2 row-span-full hidden min-w-0 flex-col self-start pt-[calc(var(--week-bars-height,0px)+2rem)] min-[1200px]:sticky min-[1200px]:top-(--column-top) min-[1200px]:flex min-[1200px]:h-[max(calc(var(--panel-height)-2.625rem),var(--log-floor))] min-[1680px]:col-start-3 min-[1680px]:row-auto min-[1680px]:pt-0">
+        <div data-overview-column="log" className={`col-start-2 row-span-full hidden min-w-0 flex-col self-start pt-[calc(var(--week-bars-height,0px)+2rem)] min-[1200px]:sticky min-[1200px]:top-(--column-top) min-[1200px]:flex min-[1200px]:h-[max(calc(var(--panel-height)-2.625rem),var(--log-floor))] min-[1680px]:col-start-3 min-[1680px]:row-auto min-[1680px]:pt-0${bandOffset}`}>
           <DayLog entries={log.entries} className="min-h-0 flex-1" />
         </div>
       </div>

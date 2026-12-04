@@ -109,7 +109,8 @@ QUOTED_REASON_CHARS = 200
 def _criterion_reasons(findings):
     reasons = collections.defaultdict(list)
     for finding in findings:
-        if finding.get("path") == store.CRITERIA_PATH:
+        if (finding.get("target") is None
+                and finding.get("path") == store.CRITERIA_PATH):
             first_line = (finding.get("message") or "").partition("\n")[0]
             matched = CRITERION_LINE_RE.match(first_line)
             reasons[finding.get("line")].append(
