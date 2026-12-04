@@ -374,7 +374,7 @@ def _babysit_pass(run, beat_s, ticket, verify_cmd, contracts, criteria=(),
             continue
         if merge.approve == "auto" or approved:
             try:
-                merge_sha, sha, pushed_state = _merge_or_fix_checks(
+                merge_sha, sha, pushed_state, verified = _merge_or_fix_checks(
                     replace(run, sha=sha), beat_s, pull, state, reviewed,
                     verified, ticket, verify_cmd, contracts, pass_no, check_fix)
                 if merge_sha is None:

@@ -911,22 +911,25 @@ class PrGateCheckTests(ConflictingMainHelpers, MergeModeFixture):
         lock = gates.merge_lock_path(self.project)
         self.configure(
             UNTRIMMED
-            + '[merge]\nmode = "pr"\nui_paths = ["ui/**"]\n'
+            + '[merge]\nmode = "pr"\napprove = "human"\nui_paths = ["ui/**"]\n'
               'ui_capture = "true"\nui_capture_local = true\n'
             + check_table(
-                "spec", "implement", ["test -f KO-131.capture.ts"], "required"))
+                "spec", "implement",
+                [f"test -f KO-131.capture.ts || test -e {shlex.quote(str(lock))}"],
+                "required"))
         self.fake_route(push_sh=push_sh, states=[self.pr_state()])
 
-        with patch.object(gates, "MERGE_LOCK_WAIT_SEC", 0):
-            self.loop(
-                Commit("work", path="KO-131.capture.ts", body="spec\n"),
-                LockDuringApprove(lock), Idle(""), provider=self.provider())
+        self.loop(
+            Commit("work", path="KO-131.capture.ts", body="spec\n"),
+            APPROVE, Idle(""), provider=self.provider())
 
-        self.assertEqual(self.read("SELECT outcome, failureKind, parkKind FROM runs"),
-                         [("failed", "merge_lock", "merge_lock")])
-        self.assertIsNone(self.pushed_branch_sha(bare))
+        self.assertEqual(self.read("SELECT phase, outcome, prUrl FROM runs"),
+                         [("awaiting_merge_approval", None, self.URL)])
+        pushed = self.pushed_branch_sha(bare)
+        self.assertEqual(pushed, self.git("rev-parse", BRANCH).strip())
         attempts = self.stage_attempts("spec")
-        self.assertFalse(any(detail.get("gate") for *_, detail in attempts))
+        self.assertEqual(attempts[-1][:3], (pushed, "pass", "next"))
+        self.assertTrue(attempts[-1][3]["gate"])
 
     def test_a_first_pr_push_holds_the_merge_lock_during_unchanged_head_checks(self):
         bare, push_sh = self.bare_remote()

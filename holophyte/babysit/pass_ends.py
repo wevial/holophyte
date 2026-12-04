@@ -43,20 +43,22 @@ def _merge_or_fix_checks(run, beat_s, pull, state, reviewed, verified, ticket,
                 run.issue_id, run.branch, run.wt, run.sha, beat_s, pull,
                 reviewed, verified, verify_cmd, contracts, ticket,
                 run.budget_min, merge_config(run.project).approve == "auto"
-            ), run.sha, None
+            ), run.sha, None, run.sha
         except merge_queue.QueueRemoved as removed:
+            verified = run.sha
             failed, group = removed.failed, removed.group
             why = "the merge queue removed the pull request"
             if merge_config(run.project).queue_full_label:
                 requeued, failed = queue_eject.requeue_or_park(
                     run, beat_s, pull, removed, requeued, reviewed)
-                verified, group = run.sha, None
+                group = None
     check_fix.reran = check_fix.reran or group is None
     set_phase(run.conn, run.run_id, "merge_gate", f"{why}; fixing its checks")
-    return (None, *fix_checks_or_park(
+    fixed, pushed_state = fix_checks_or_park(
         run, beat_s, pull, replace(
             state, checks="failure", failed_checks=failed),
-        ticket, verify_cmd, contracts, pass_no, reviewed, check_fix, group))
+        ticket, verify_cmd, contracts, pass_no, reviewed, check_fix, group)
+    return None, fixed, pushed_state, verified
 
 
 def _merged_meanwhile(run, beat_s, pull, reviewed):

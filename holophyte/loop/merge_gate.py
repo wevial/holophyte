@@ -8,7 +8,7 @@ from holophyte.babysit.babysitter import _babysit
 from holophyte.board.projection import block_ticket, ledger, merge_drift, mirror_task
 from holophyte.commit_hygiene import strip_attribution
 from holophyte.config.config_tables import merge_config, sweep_config, verify_config
-from holophyte.config.pipeline_settings import current_checks
+from holophyte.config.pipeline_settings import current_checks, pipeline_checks
 from holophyte.environment_git import refuse_environment_history
 from holophyte.isolation.launcher import SignalExit
 from holophyte.loop import run as run_state
@@ -425,14 +425,25 @@ def _has_required_checks(project, conn, run_id):
     try:
         pinned = (pipelines.run_pipelines(conn, [run_id]).get(run_id)
                   if conn is not None and run_id is not None else None)
-        stages = (pinned.get("stages", []) if pinned
-                  else current_checks(project))
+        if pinned and not record.checks_unpinned(conn, run_id):
+            stages = pinned.get("stages", [])
+        else:
+            stages = _live_gate_checks(project, pinned is not None)
     except SignalExit:
         raise
     except (Exception, SystemExit):
         return True
     return any("after" in stage and stage.get("mode") == "required"
                for stage in stages)
+
+
+def _live_gate_checks(project, pinned):
+    try:
+        return current_checks(project)
+    except SystemExit as error:
+        if not pinned or "[[pipeline.check]]" in str(error):
+            raise
+        return pipeline_checks(project)
 
 
 def _fail_gate_verify(conn, run_id, provider, task_id, branch, wt, synced,
