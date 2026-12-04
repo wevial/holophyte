@@ -19,7 +19,6 @@ export function OverviewTab() {
   const value = chosen ?? saved.mergedRows;
   const pick = (choice: Choice) => {
     const next = MERGED_ROWS.find((option) => option.value === choice)!.raw;
-    if (next === value) return;
     setChosen(next);
     saved.setMergedRows(next);
   };
