@@ -1,4 +1,4 @@
-import type { MouseEvent } from "react";
+import { useEffect, useRef, type MouseEvent } from "react";
 import { Link } from "@tanstack/react-router";
 import { formatAge } from "../../lib/format";
 import { STATES, type State, type Tone } from "../state";
@@ -21,6 +21,17 @@ const LOOKS: Record<Look, { card: string; title: string }> = {
 const OPEN_RING = "shadow-[inset_0_0_0_1px_var(--accent),0_0_0_1px_var(--accent)]! forced-colors:outline-2 forced-colors:outline-solid forced-colors:outline-[Highlight]";
 
 export const cardElementId = (card: Pick<TicketCard, "project" | "key">) => `card-${card.project}-${card.key}`;
+
+export const scrollCardIntoView = (element: HTMLElement) =>
+  element.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+
+export const isFocusVisible = (element: HTMLElement) => {
+  try {
+    return element.matches(":focus-visible");
+  } catch {
+    return true;
+  }
+};
 
 export function TicketGlyph({ state, tone }: { state: State; tone: Tone }) {
   if (state !== "merged") return <StateDot state={state} hideWord tone={tone} />;
@@ -51,6 +62,16 @@ export function BoardCard({
   const look = LOOK_OF[column];
   const state = cardState(card);
   const tone: Tone = look === "backlog" ? "ink-3" : STATES[state].tone;
+  const pointerDown = useRef(false);
+  const clearPointer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(clearPointer.current), []);
+  const markPointer = () => {
+    pointerDown.current = true;
+    clearTimeout(clearPointer.current);
+    clearPointer.current = setTimeout(() => {
+      pointerDown.current = false;
+    }, 0);
+  };
   return (
     <Link
       id={cardElementId(card)}
@@ -59,12 +80,21 @@ export function BoardCard({
       search={keepScope}
       aria-haspopup="dialog"
       data-open={open || undefined}
+      onPointerDown={markPointer}
+      onMouseDown={markPointer}
       onClick={(event) => {
         if (modified(event) || event.button !== 0) return;
         event.preventDefault();
         onOpen(card);
       }}
-      className="block text-inherit no-underline"
+      onFocus={(event) => {
+        const fromPointer = pointerDown.current;
+        pointerDown.current = false;
+        clearTimeout(clearPointer.current);
+        if (fromPointer || !isFocusVisible(event.currentTarget)) return;
+        scrollCardIntoView(event.currentTarget);
+      }}
+      className="block scroll-m-3 scroll-mt-14 text-inherit no-underline"
     >
       <article
         data-look={look}

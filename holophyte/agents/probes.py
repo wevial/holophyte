@@ -15,6 +15,7 @@ from holophyte.agents.probe_log import record_probe
 from holophyte.agents.review_workspace import (
     critic_workspace,
     publish_review_refs,
+    review_refs,
     review_scratch,
     table_review,
 )
@@ -308,11 +309,15 @@ def review_probe(project, role, fallback, goal, cmd):
 
 
 def probe_configured_review(seat, role, goal, cmd, clone, cap):
-    if seat is None:
+    if role not in SHA_ROLES:
         return run_capped(cmd, clone, cap)
     env = {key: value for key, value in os.environ.items()
            if key != "HOLOPHYTE_REVIEW_RESUME"}
+    env["HOLOPHYTE_REVIEW_CANDIDATE"] = review_refs(None)[1]
     with review_scratch(clone) as scratch:
+        env["HOLOPHYTE_REVIEW_SCRATCH"] = str(scratch)
+        if seat is None:
+            return run_capped(cmd, clone, cap, env=env)
         output = table_review(seat, goal, clone, scratch, cap, env, role)
     if output.timed_out:
         raise subprocess.TimeoutExpired(cmd, cap, output="")
