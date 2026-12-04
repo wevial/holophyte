@@ -6,6 +6,7 @@ import { ConsoleApp } from "../../src/app/router";
 import { readStoredScope } from "../../src/app/projects";
 import { CONFIG_EDIT_OFF, PATH_MATCH_DEBOUNCE_MS } from "../../src/lib/config";
 import type { DayLogPrefs, LedgerEntry, Status } from "../../src/lib/contract.gen";
+import type { MergedRows } from "../../src/app/dayLog";
 import { addressOf } from "../../src/lib/hosts";
 import { tokenedFetch, type Fetch } from "../../src/lib/poll";
 import { tokenKey } from "../../src/lib/token";
@@ -27,7 +28,12 @@ const LEDGERS: Record<string, LedgerEntry[]> = {
   [WRITER]: [logged(4, "WRITER-1", "merge", "MERGED to main as 3c9a2f1.")],
 };
 
-function fleet(configFetch: Fetch = async () => config(), dayLog: DayLogPrefs | null = null, configEdit = false) {
+function fleet(
+  configFetch: Fetch = async () => config(),
+  dayLog: DayLogPrefs | null = null,
+  configEdit = false,
+  prefs: { mergedRows?: MergedRows | null; get?: () => Response; put?: () => Response } = {},
+) {
   const puts: { body: unknown; authorization: string | null }[] = [];
   const status = (project: string, host: string): Status => ({ ...working, runs: [], project: `/srv/${project}`, host, config_edit: configEdit, admission: project === "relos" ? "held" : "enabled" });
   const demo = status("demo", "writer-host");
@@ -40,8 +46,13 @@ function fleet(configFetch: Fetch = async () => config(), dayLog: DayLogPrefs | 
   const poll = peersFetch(ORIGIN, daemons);
   const fetch: Fetch = async (url, init) => {
     if (url === `${ORIGIN}/prefs`) {
-      if (init?.method === "PUT") puts.push({ body: JSON.parse(String(init.body)), authorization: new Headers(init.headers).get("authorization") });
-      return Response.json({ day_log: dayLog, updated_ms: null });
+      if (init?.method === "PUT") {
+        puts.push({ body: JSON.parse(String(init.body)), authorization: new Headers(init.headers).get("authorization") });
+        if (prefs.put) return prefs.put();
+      } else if (prefs.get) {
+        return prefs.get();
+      }
+      return Response.json({ day_log: dayLog, ...(prefs.mergedRows !== undefined ? { merged_rows: prefs.mergedRows } : {}), updated_ms: null });
     }
     const ledger = Object.keys(LEDGERS).find((base) => url.startsWith(`${base}/ledger?`));
     if (ledger) return Response.json({ entries: LEDGERS[ledger], active_outages: [], since: 0, limit: 1000 });
@@ -124,7 +135,7 @@ test("Review presents ordered grouped sections with matching host badge and curr
   expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Review");
   const nav = screen.getByRole("navigation", { name: "Settings sections" });
   const links = within(nav).getAllByRole("link");
-  expect(links.map((link) => link.textContent)).toEqual(["Appearance", "Today's log", "Hosts1", "General", "Review", "Agents", "Capture", "Hold", "Raw TOML"]);
+  expect(links.map((link) => link.textContent)).toEqual(["Appearance", "Today's log", "Overview", "Hosts1", "General", "Review", "Agents", "Capture", "Hold", "Raw TOML"]);
   expect(nav.textContent).not.toContain("You · this browser");
   expect(links.filter((link) => link.getAttribute("aria-current") === "page").map((link) => link.textContent)).toEqual(["Review"]);
   const footer = screen.getByRole("link", { name: "Settings, 1 host needs attention" });
@@ -710,4 +721,45 @@ test("Review maps adversary = true to Auto, updates the line when High is picked
   await act(settle);
   await act(settle);
   expect(writes).toEqual([{ patch: { "review.adversary": "high" } }]);
+});
+
+const mergedRowsButtons = () => within(screen.getByRole("group", { name: "Merged rows" })).getAllByRole("button");
+const mergedRowsPressed = () => mergedRowsButtons().map((button) => [button.textContent, button.getAttribute("aria-pressed")]);
+
+test("Overview is in the You group after Today's log, defaults Merged rows to 10 when unset or unreadable, and presses the saved count", async () => {
+  await mount("#/settings/overview");
+  const nav = screen.getByRole("navigation", { name: "Settings sections" });
+  const navLinks = within(nav).getAllByRole("link");
+  expect(navLinks.slice(0, 3).map((link) => link.textContent)).toEqual(["Appearance", "Today's log", "Overview"]);
+  expect(within(nav).getByRole("link", { name: "Overview" }).getAttribute("href")).toMatch(/#\/settings\/overview$/);
+  expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Overview");
+  expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "true"], ["20", "false"], ["All", "false"]]);
+  cleanup();
+
+  await mount("#/settings/overview", fleet(undefined, null, false, { get: () => new Response("not found", { status: 404 }) }));
+  expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "true"], ["20", "false"], ["All", "false"]]);
+  cleanup();
+
+  await mount("#/settings/overview", fleet(undefined, null, false, { mergedRows: 20 }));
+  expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "true"], ["All", "false"]]);
+});
+
+test("pressing All on Overview sends PUT /prefs with merged_rows all and a refused write reports the failure in a toast", async () => {
+  localStorage.setItem(tokenKey(addressOf(ORIGIN)), "machine-token");
+  const view = await mount("#/settings/overview");
+  await click(within(screen.getByRole("group", { name: "Merged rows" })).getByRole("button", { name: "All" }));
+  expect(view.puts).toEqual([{ body: { merged_rows: "all" }, authorization: "Bearer machine-token" }]);
+  expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "false"], ["All", "true"]]);
+  await click(within(screen.getByRole("navigation", { name: "Settings sections" })).getByRole("link", { name: "Appearance" }));
+  await click(within(screen.getByRole("navigation", { name: "Settings sections" })).getByRole("link", { name: "Overview" }));
+  expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "false"], ["All", "true"]]);
+  cleanup();
+
+  const refused = fleet(undefined, null, false, { put: () => Response.json({ error: "actions are off" }, { status: 404 }) });
+  await mount("#/settings/overview", refused);
+  await click(within(screen.getByRole("group", { name: "Merged rows" })).getByRole("button", { name: "All" }));
+  expect(refused.puts).toHaveLength(1);
+  expect(refused.puts[0]!.body).toEqual({ merged_rows: "all" });
+  expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "false"], ["All", "true"]]);
+  expect(document.querySelector("[data-toast]")?.textContent).toBe("Merged rows not saved: actions are off");
 });

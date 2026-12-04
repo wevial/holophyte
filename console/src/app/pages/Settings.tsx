@@ -18,6 +18,7 @@ import { AppearanceHeader, AppearanceTab } from "../components/AppearanceTab";
 import { DayLogTab } from "../components/DayLogTab";
 import { HoldTab } from "../components/HoldTab";
 import { HostsTab } from "../components/HostsTab";
+import { OverviewTab } from "../components/OverviewTab";
 import { TomlEditor, type TomlCheckState } from "../components/TomlEditor";
 import { NotFound } from "./Placeholder";
 
@@ -156,7 +157,7 @@ function SettingsProjectPage({ tab, project }: { tab: Tab; project: string }) {
             onChange={(text) => { setRawRefusal(null); draft.editRaw(project, text === answer.config.text ? null : text); }}
             onRevert={() => { setRawRefusal(null); draft.editRaw(project, null); }}
             onCheck={(state) => { setCheck(state); if (!state.pending) setCheckRefused(state.error !== null); }} onSave={() => { setRefusal(null); setConfirm("raw"); }}
-          /> : tab.id === "appearance" ? <AppearanceTab /> : tab.id === "log" ? <DayLogTab heading={heading} /> : tab.id === "hosts" ? <HostsTab /> : <p className="mt-6 break-words font-mono text-[13px] text-ink-3">{panelLine(tab, answer, file, project, host ? hostLabel : null)}</p>}
+          /> : tab.id === "appearance" ? <AppearanceTab /> : tab.id === "log" ? <DayLogTab heading={heading} /> : tab.id === "overview" ? <OverviewTab /> : tab.id === "hosts" ? <HostsTab /> : <p className="mt-6 break-words font-mono text-[13px] text-ink-3">{panelLine(tab, answer, file, project, host ? hostLabel : null)}</p>}
         </section>
         {confirm && <ConfirmDialog label="Save · holophyte" heading={rawMode ? `Save ${file}?` : "Save these changes?"} confirm="Save" busyLabel="Saving…" busy={save.isPending} confirmDisabled={!canSave} cancelLabel="Keep editing" onCancel={() => { if (!save.isPending) setConfirm(null); }} onConfirm={() => void write()}
           refusal={refusal && <p role="alert" className="mt-4 font-mono text-[13px] text-bad">{refusal}</p>}>
