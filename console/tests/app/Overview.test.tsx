@@ -579,8 +579,8 @@ test("Merged's header wraps its overflow link and range control, and merge rows 
   expect(classes(meta)).toEqual(expect.arrayContaining(["@max-[400px]:col-start-2", "@max-[400px]:flex-wrap"]));
 });
 
-function gatedWeekFleet(pages: Record<string, ShippedRow[][]>, asked: string[] = []) {
-  const base = weekFleet(pages, asked);
+function gatedWeekFleet(pages: Record<string, ShippedRow[][]>) {
+  const base = weekFleet(pages);
   let holding = false;
   const pending: (() => void)[] = [];
   const fetchImpl: Fetch = async (url, init) => {
