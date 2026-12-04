@@ -723,8 +723,8 @@ test("Review maps adversary = true to Auto, updates the line when High is picked
   expect(writes).toEqual([{ patch: { "review.adversary": "high" } }]);
 });
 
-const mergedRowsButtons = () => within(screen.getByRole("group", { name: "Merged rows" })).getAllByRole("button");
-const mergedRowsPressed = () => mergedRowsButtons().map((button) => [button.textContent, button.getAttribute("aria-pressed")]);
+const mergedRows = () => within(screen.getByRole("group", { name: "Merged rows" }));
+const mergedRowsPressed = () => mergedRows().getAllByRole("button").map((button) => [button.textContent, button.getAttribute("aria-pressed")]);
 
 test("Overview is in the You group after Today's log, defaults Merged rows to 10 when unset or unreadable, and presses the saved count", async () => {
   await mount("#/settings/overview");
@@ -747,7 +747,7 @@ test("Overview is in the You group after Today's log, defaults Merged rows to 10
 test("pressing All on Overview sends PUT /prefs with merged_rows all and a refused write reports the failure in a toast", async () => {
   localStorage.setItem(tokenKey(addressOf(ORIGIN)), "machine-token");
   const view = await mount("#/settings/overview");
-  await click(within(screen.getByRole("group", { name: "Merged rows" })).getByRole("button", { name: "All" }));
+  await click(mergedRows().getByRole("button", { name: "All" }));
   expect(view.puts).toEqual([{ body: { merged_rows: "all" }, authorization: "Bearer machine-token" }]);
   expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "false"], ["All", "true"]]);
   await click(within(screen.getByRole("navigation", { name: "Settings sections" })).getByRole("link", { name: "Appearance" }));
@@ -757,7 +757,7 @@ test("pressing All on Overview sends PUT /prefs with merged_rows all and a refus
 
   const refused = fleet(undefined, null, false, { put: () => Response.json({ error: "actions are off" }, { status: 404 }) });
   await mount("#/settings/overview", refused);
-  await click(within(screen.getByRole("group", { name: "Merged rows" })).getByRole("button", { name: "All" }));
+  await click(mergedRows().getByRole("button", { name: "All" }));
   expect(refused.puts).toHaveLength(1);
   expect(refused.puts[0]!.body).toEqual({ merged_rows: "all" });
   expect(mergedRowsPressed()).toEqual([["5", "false"], ["10", "false"], ["20", "false"], ["All", "true"]]);

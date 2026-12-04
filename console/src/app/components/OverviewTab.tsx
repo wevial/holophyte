@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useMergedRows, type MergedRows } from "../dayLog";
 import { Segmented, type SegmentedOption } from "./Segmented";
 
-type Choice = "5" | "10" | "20" | "all";
+type Choice = `${MergedRows}`;
 
 const MERGED_ROWS: readonly (SegmentedOption<Choice> & { raw: MergedRows })[] = [
   { value: "5", raw: 5, label: "5" },
@@ -40,7 +40,7 @@ export function OverviewTab() {
       </div>
       <div className="min-w-0">
         <p id="overview-merged-rows-help" className="mb-3 font-sans text-[13px] text-ink-3">How many merged rows the Overview lists at a time.</p>
-        <Segmented label="Merged rows" options={MERGED_ROWS} value={String(value) as Choice} onPick={pick} describedBy="overview-merged-rows-help" />
+        <Segmented label="Merged rows" options={MERGED_ROWS} value={`${value}`} onPick={pick} describedBy="overview-merged-rows-help" />
       </div>
     </div>
   );
