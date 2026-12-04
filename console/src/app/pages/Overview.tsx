@@ -102,10 +102,11 @@ export function Overview() {
   const shown = (count: number) => (loaded ? count : undefined);
   const merged = since == null ? view.mergedToday : ranged.rows;
   const mergedReady = since == null || ranged.settled;
+  const displayed = merged.slice(0, SHOWN_MERGES);
   const lastMerged = useRef<ShippedRow[]>([]);
   useLayoutEffect(() => {
-    if (loaded && mergedReady) lastMerged.current = merged;
-  }, [loaded, mergedReady, merged]);
+    if (loaded && mergedReady) lastMerged.current = displayed;
+  }, [loaded, mergedReady, displayed]);
   const hostBases = new Set(view.hosts.map((host) => host.base));
   const kept = !loaded || mergedReady || since == null
     ? []
@@ -181,7 +182,7 @@ export function Overview() {
               empty={picked.empty}
               aside={(
                 <>
-                  {mergedReady && more > 0 && (
+                  {more > 0 && (
                     <Link to="/runs" search={(previous: ScopeSearch) => ({ ...keepScope(previous), state: "merged", range })} className="inline-flex items-center gap-1.5 whitespace-nowrap font-sans text-[13px] text-ink-2 hover:text-ink">
                       {more} more <span aria-hidden="true">→</span>
                     </Link>
@@ -190,7 +191,7 @@ export function Overview() {
                 </>
               )}
             >
-              <MergedRows rows={(mergedReady ? merged : kept).slice(0, SHOWN_MERGES)} colours={colours} now={view.now} />
+              <MergedRows rows={mergedReady ? displayed : kept} colours={colours} now={view.now} />
             </Section>
           </div>
         </div>

@@ -582,18 +582,23 @@ test("Merged's header wraps its overflow link and range control, and merge rows 
 function gatedWeekFleet(pages: Record<string, ShippedRow[][]>) {
   const base = weekFleet(pages);
   let holding = false;
+  let heldHost: string | null = null;
   const pending: (() => void)[] = [];
   return {
     fetchImpl: async (url: string, init?: RequestInit) => {
       const response = base(url, init);
-      if (holding && url.includes("/shipped?limit=200")) {
+      if (holding && url.includes("/shipped?limit=200") && (heldHost == null || url.startsWith(`${heldHost}/`))) {
         await new Promise<void>((resolve) => pending.push(resolve));
       }
       return response;
     },
-    hold: () => { holding = true; },
+    hold: (host?: string) => {
+      holding = true;
+      heldHost = host ?? null;
+    },
     release: async () => {
       holding = false;
+      heldHost = null;
       while (pending.length > 0) pending.shift()!();
       for (let round = 0; round < 6; round += 1) await act(settle);
     },
@@ -607,13 +612,14 @@ test("picking 2d keeps Today's rows listed until the 2d fetch answers, hiding th
       merged(19, "CROTON-19", on(13, 16, 30)),
       merged(18, "CROTON-18", on(13, 15, 0)),
       merged(17, "CROTON-17", on(13, 14, 0)),
+      merged(16, "CROTON-16", on(13, 13, 0)),
     ]],
   });
   await mountWeek("#/", gate.fetchImpl);
   expect(mergedTickets()).toEqual(["HOLO-30"]);
   expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("1");
 
-  gate.hold();
+  gate.hold(DEMO);
   await pickMergedRange("2d");
   expect(mergedTickets()).toEqual(["HOLO-30"]);
   expect(within(mergedRegion()).queryByText("Nothing merged in the last 2 days.")).toBeNull();
@@ -622,8 +628,8 @@ test("picking 2d keeps Today's rows listed until the 2d fetch answers, hiding th
 
   await gate.release();
   expect(mergedTickets()).toEqual(["HOLO-30", "CROTON-19", "CROTON-18"]);
-  expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("4");
-  expect(within(mergedRegion()).getByRole("link", { name: "1 more" })).toBeTruthy();
+  expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("5");
+  expect(within(mergedRegion()).getByRole("link", { name: "2 more" })).toBeTruthy();
 });
 
 test("switching from 7d to 2d while the 2d fetch is pending keeps only the listed rows inside the 2d window", async () => {
@@ -648,6 +654,36 @@ test("switching from 7d to 2d while the 2d fetch is pending keeps only the liste
   await gate.release();
   expect(mergedTickets()).toEqual(["HOLO-30", "CROTON-19"]);
   expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("2");
+});
+
+test("switching project scope while a range fetch is pending does not reveal rows that were below the three-row limit", async () => {
+  const gate = gatedWeekFleet({
+    [DEMO]: [[
+      merged(30, "HOLO-30", on(14, 14, 5)),
+      merged(29, "HOLO-29", on(13, 16, 0)),
+      merged(28, "HOLO-28", on(13, 15, 0)),
+    ]],
+    [WRITER]: [[merged(19, "CROTON-19", on(13, 14, 0))]],
+  });
+  await mountWeek("#/", gate.fetchImpl);
+  await pickMergedRange("7d");
+  expect(mergedTickets()).toEqual(["HOLO-30", "HOLO-29", "HOLO-28"]);
+
+  gate.hold();
+  await pickMergedRange("2d");
+  expect(mergedTickets()).toEqual(["HOLO-30", "HOLO-29", "HOLO-28"]);
+
+  fireEvent.click(screen.getByRole("button", { name: /Switch project$/ }));
+  await act(settle);
+  fireEvent.click(screen.getByRole("option", { name: "croton" }));
+  for (let round = 0; round < 6; round += 1) await act(settle);
+  expect(mergedTickets()).toEqual([]);
+  expect(mergedRegion().querySelector("[data-count]")).toBeNull();
+  expect(within(mergedRegion()).queryByText("Nothing merged in the last 2 days.")).toBeNull();
+
+  await gate.release();
+  expect(mergedTickets()).toEqual(["CROTON-19"]);
+  expect(mergedRegion().querySelector("[data-count]")?.textContent).toBe("1");
 });
 
 test("pointing at or focusing an unpicked range prefetches its /shipped queries for each answering host, so picking it sends no second request", async () => {
