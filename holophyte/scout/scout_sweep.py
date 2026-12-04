@@ -225,8 +225,7 @@ def _start(name, target, row, out):
 
 def _config_refusal(target):
     try:
-        with project_scope(target.config_path):
-            check_config(target)
+        check_config(target)
     except (SystemExit, ValueError) as bad:
         return str(bad) or type(bad).__name__
     return None
