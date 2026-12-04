@@ -27,6 +27,7 @@ function resettle(effect: BandEffect, drawing: Handle, changed: (key: string) =>
   if (effect === "hyphae" && ["appetite", "food", "seed"].some(changed)) drawing.reset?.();
 }
 
+export const BAND_HEIGHT_PX = 188;
 export const LAVA_BOX = 4.73;
 
 const SPECTRA = { caustics, hyphae, lava, plume, ribbons };
@@ -148,8 +149,8 @@ export function Haze({ effect }: { effect: BandEffect }) {
       ref={band}
       aria-hidden="true"
       data-haze=""
-      style={{ "--haze-fade": `${values.fade}%`, "--haze-scale": effect === "haze" ? Number(values.strength) / 100 : 1, opacity: Number(values.opacity) / 100 } as CSSProperties}
-      className={`haze-band absolute inset-x-0 top-0 -z-10 h-[188px] overflow-hidden${fallback ? " haze-fallback" : ""}`}
+      style={{ height: `${BAND_HEIGHT_PX}px`, "--haze-fade": `${values.fade}%`, "--haze-scale": effect === "haze" ? Number(values.strength) / 100 : 1, opacity: Number(values.opacity) / 100 } as CSSProperties}
+      className={`haze-band absolute inset-x-0 top-0 -z-10 overflow-hidden${fallback ? " haze-fallback" : ""}`}
     >
       {/* Lava pools its wax at the bottom of its box, so the box runs past the band's clipped edge. */}
       {tall && <div ref={floored} style={{ position: "absolute", insetInline: 0, top: 0, height: `${Math.round(LAVA_BOX * 100)}%` }} />}

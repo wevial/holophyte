@@ -8,6 +8,7 @@ import { OriginContext, PollDepsContext } from "./scope";
 
 export type Preset = DayLogPrefs["preset"];
 export type DayLogFilter = DayLogPrefs;
+export type MergedRows = NonNullable<Prefs["merged_rows"]>;
 
 const item = (id: string, label: string, highlight = false) => ({ id, label, highlight });
 
@@ -207,13 +208,15 @@ const prefsKey = (origin: string) => ["prefs", origin] as const;
 
 const writes = new Map<string, Promise<unknown>>();
 
-async function putDayLog(fetch: (url: string, init?: RequestInit) => Promise<Response>, url: string, filter: DayLogFilter): Promise<string | null> {
+type PrefsPatch = { day_log: DayLogFilter } | { merged_rows: MergedRows };
+
+async function putPrefs(fetch: (url: string, init?: RequestInit) => Promise<Response>, url: string, patch: PrefsPatch): Promise<string | null> {
   let response: Response;
   try {
     response = await fetch(url, {
       method: "PUT",
       headers: { "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify({ day_log: filter }),
+      body: JSON.stringify(patch),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
   } catch (failure) {
@@ -224,10 +227,7 @@ async function putDayLog(fetch: (url: string, init?: RequestInit) => Promise<Res
   return typeof body?.error === "string" && body.error ? body.error : `${url} answered ${response.status}`;
 }
 
-/** The Today's log filter saved at the page's origin daemon's `/prefs`,
- *  Highlights when none is saved or the read fails, and its writer: the
- *  page takes each change at once and a refused write says so in a toast. */
-export function useDayLogFilter(): { filter: DayLogFilter; setFilter: (next: DayLogFilter) => void } {
+function usePrefs() {
   const origin = useContext(OriginContext);
   const deps = useContext(PollDepsContext);
   const client = useQueryClient();
@@ -239,15 +239,30 @@ export function useDayLogFilter(): { filter: DayLogFilter; setFilter: (next: Day
     staleTime: Number.POSITIVE_INFINITY,
     refetchOnWindowFocus: false,
   });
-  const setFilter = (next: DayLogFilter) => {
+  const save = (patch: PrefsPatch, label: string) => {
     void client.cancelQueries({ queryKey: prefsKey(origin) }).then(() =>
-      client.setQueryData<Prefs>(prefsKey(origin), (previous) => ({ updated_ms: null, ...previous, day_log: next })));
-    const write = (writes.get(origin) ?? Promise.resolve()).then(() => putDayLog(deps.fetch, url, next)).then((reason) => {
-      if (reason != null) toast(`Today's log filter not saved: ${reason}`);
+      client.setQueryData<Prefs>(prefsKey(origin), (previous) => ({ day_log: null, updated_ms: null, ...previous, ...patch })));
+    const write = (writes.get(origin) ?? Promise.resolve()).then(() => putPrefs(deps.fetch, url, patch)).then((reason) => {
+      if (reason != null) toast(`${label} not saved: ${reason}`);
     });
     writes.set(origin, write);
   };
-  return { filter: data?.day_log ?? HIGHLIGHTS, setFilter };
+  return { data, save };
+}
+
+/** The Today's log filter saved at the page's origin daemon's `/prefs`,
+ *  Highlights when none is saved or the read fails, and its writer: the
+ *  page takes each change at once and a refused write says so in a toast. */
+export function useDayLogFilter(): { filter: DayLogFilter; setFilter: (next: DayLogFilter) => void } {
+  const { data, save } = usePrefs();
+  return { filter: data?.day_log ?? HIGHLIGHTS, setFilter: (next) => save({ day_log: next }, "Today's log filter") };
+}
+
+/** How many merged rows the Overview lists at a time, saved at the page's
+ *  origin daemon's `/prefs`, 10 when none is saved or the read fails. */
+export function useMergedRows(): { mergedRows: MergedRows; setMergedRows: (next: MergedRows) => void } {
+  const { data, save } = usePrefs();
+  return { mergedRows: data?.merged_rows ?? 10, setMergedRows: (next) => save({ merged_rows: next }, "Merged rows") };
 }
 
 const PALETTE = ["violet", "teal", "green", "blue"] as const;
