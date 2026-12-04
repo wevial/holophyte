@@ -341,6 +341,7 @@ PROSE_PAIR = re.compile(
 # echoed. Never persist this registry.
 _environment_values = frozenset()
 _environment_lock = threading.Lock()
+_project_values = {}
 _held_values = contextvars.ContextVar("held_values", default=frozenset())
 _project_scope = contextvars.ContextVar("project_scope", default=None)
 _held_counts = collections.Counter()
@@ -367,10 +368,11 @@ def _document_private_patterns(document):
 
 
 def _active_values():
+    scope = _project_scope.get()
     with _environment_lock:
         shared = _environment_values | frozenset(_process_held_counts)
-    scope = _project_scope.get()
-    scoped = seen_secrets(scope) if scope is not None else frozenset()
+        scoped = (frozenset(_project_values.get(scope, ()))
+                  if scope is not None else frozenset())
     return shared | _held_values.get() | scoped
 
 
@@ -390,14 +392,15 @@ def register_values(values):
     if not normalized:
         return
     scope = _project_scope.get()
-    if scope is not None:
-        remember_secrets(scope, normalized)
-        return
     with _environment_lock:
         new = (normalized - _held_values.get()
                - frozenset(_held_counts) - frozenset(_process_held_counts))
-        if new:
-            _environment_values = _environment_values | new
+        if not new:
+            return
+        if scope is not None:
+            _project_values.setdefault(scope, set()).update(new)
+            return
+        _environment_values = _environment_values | new
 
 
 @contextlib.contextmanager
@@ -420,10 +423,14 @@ def values_held(values, *, process_wide=False):
             _held_values.reset(token)
 
 
-def redact_values(text):
-    for value in sorted(_active_values(), key=len, reverse=True):
+def _replace_values(text, values):
+    for value in sorted(values, key=len, reverse=True):
         text = text.replace(value, REDACTED)
     return text
+
+
+def redact_values(text):
+    return _replace_values(text, _active_values())
 
 
 def redact_document(value):
@@ -446,11 +453,14 @@ def known_secrets(document, environ=None):
     values = [str(v) for v in secret_leaves(document or {}).values()]
     values += [environ.get(name, "") for name in ENV_SECRETS]
     patterns = _normalized_values(_document_private_patterns(document))
+    scope = _project_scope.get()
     with _environment_lock:
         shared = _environment_values | frozenset(_process_held_counts)
+        scoped = (frozenset(_project_values.get(scope, ()))
+                  if scope is not None else frozenset())
         own_held = patterns & frozenset(_held_counts)
     return (frozenset(v for v in values if v.strip())
-            | shared | _held_values.get() | own_held)
+            | shared | scoped | _held_values.get() | own_held)
 
 
 _SECRETS_SEEN = {}
@@ -472,9 +482,8 @@ def seen_secrets(config_path):
 
 def redact_prose(text, secrets=(), *, assignments=True):
     """Outbound payloads disable assignment matching to preserve unrelated links."""
-    text = redact_values(text)
-    for value in sorted(secrets, key=len, reverse=True):
-        text = text.replace(value, REDACTED)
+    values = _active_values() | frozenset(v for v in secrets if v)
+    text = _replace_values(text, values)
     return (PROSE_PAIR.sub(lambda m: m.group(1) + REDACTED, text)
             if assignments else text)
 

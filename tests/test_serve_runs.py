@@ -36,7 +36,7 @@ from holophyte.config.config_tables import LOOP_KEYS  # noqa: E402
 from holophyte.config.project import Project  # noqa: E402
 from holophyte.host.registry import Host  # noqa: E402
 from tests.phase_fixture import finish_run
-from tests.test_serve_host import HostServeCase
+from tests.test_serve_host import MACHINE, HostServeCase, bearer
 from tests.ticket_url_fixture import assert_api_url
 from tests.transcript_fixture import TranscriptCase
 
@@ -1386,30 +1386,29 @@ class HostSecretsTests(HostServeCase):
         self.assert_stage_error('beta', f'ordinary {secret}')
         self.assert_stage_error('alpha', 'saw [redacted]', absent=secret)
 
+    def turn_id(self, name):
+        _, body = self.request('GET', f'/projects/{name}/runs/1/turns')
+        return body['turns'][0]['id']
+
+    def assert_transcript(self, name, turn, expected, absent=None):
+        code, body = self.request(
+            'GET', f'/projects/{name}/runs/1/turns/{turn}/transcript')
+        self.assertEqual((code, body['entries'][0]['text']), (200, expected))
+        if absent is not None:
+            self.assertNotIn(absent, json.dumps(body))
+
     def test_a_same_project_transcript_masks_a_pattern_held_by_pipeline(self):
         pattern = 'alpha-transcript-pattern-0123456789'
         alpha_root = self.seed_transcript('alpha', 'sess-alpha', f'saw {pattern}')
         beta_root = self.seed_transcript('beta', 'sess-beta', f'ordinary {pattern}')
-        self.set_config(
-            'alpha',
-            f'\n[serve]\ntranscripts = ["{alpha_root}"]\n'
-            f'[merge]\nprivate_patterns = ["{pattern}"]\n')
+        self.set_config('alpha', f'\n[serve]\ntranscripts = ["{alpha_root}"]\n'
+                        f'[merge]\nprivate_patterns = ["{pattern}"]\n')
         self.set_config('beta', f'\n[serve]\ntranscripts = ["{beta_root}"]\n')
         self.start()
-        _, alpha_turns = self.request('GET', '/projects/alpha/runs/1/turns')
-        _, beta_turns = self.request('GET', '/projects/beta/runs/1/turns')
-        alpha_turn = alpha_turns['turns'][0]['id']
-        beta_turn = beta_turns['turns'][0]['id']
+        alpha_turn, beta_turn = self.turn_id('alpha'), self.turn_id('beta')
         with self.paused_pipeline('alpha'):
-            code, body = self.request(
-                'GET', f'/projects/alpha/runs/1/turns/{alpha_turn}/transcript')
-            self.assertEqual((code, body['entries'][0]['text']),
-                             (200, 'saw [redacted]'))
-            self.assertNotIn(pattern, json.dumps(body))
-            code, beta_body = self.request(
-                'GET', f'/projects/beta/runs/1/turns/{beta_turn}/transcript')
-            self.assertEqual((code, beta_body['entries'][0]['text']),
-                             (200, f'ordinary {pattern}'))
+            self.assert_transcript('alpha', alpha_turn, 'saw [redacted]', pattern)
+            self.assert_transcript('beta', beta_turn, f'ordinary {pattern}')
 
     def test_a_transcript_masks_rotated_secret_and_pattern_during_pipeline(self):
         secret_a = 'alpha-rotated-transcript-a-0123456789'
@@ -1417,32 +1416,18 @@ class HostSecretsTests(HostServeCase):
         alpha_root = self.seed_transcript('alpha', 'sess-alpha', f'saw {secret_a}')
         beta_root = self.seed_transcript('beta', 'sess-beta', f'ordinary {secret_a}')
         self.set_config(
-            'alpha',
-            f'\n[serve]\ntranscripts = ["{alpha_root}"]\n'
-            f'[merge]\nprivate_patterns = ["{secret_a}"]\n',
-            api_key=secret_a)
+            'alpha', f'\n[serve]\ntranscripts = ["{alpha_root}"]\n'
+            f'[merge]\nprivate_patterns = ["{secret_a}"]\n', api_key=secret_a)
         self.set_config('beta', f'\n[serve]\ntranscripts = ["{beta_root}"]\n')
         self.start()
-        _, alpha_turns = self.request('GET', '/projects/alpha/runs/1/turns')
-        _, beta_turns = self.request('GET', '/projects/beta/runs/1/turns')
-        alpha_turn = alpha_turns['turns'][0]['id']
-        beta_turn = beta_turns['turns'][0]['id']
+        alpha_turn, beta_turn = self.turn_id('alpha'), self.turn_id('beta')
         with self.paused_pipeline('alpha'):
             self.set_config(
-                'alpha',
-                f'\n[serve]\ntranscripts = ["{alpha_root}"]\n'
-                f'[merge]\nprivate_patterns = ["{secret_b}"]\n',
-                api_key=secret_b)
+                'alpha', f'\n[serve]\ntranscripts = ["{alpha_root}"]\n'
+                f'[merge]\nprivate_patterns = ["{secret_b}"]\n', api_key=secret_b)
             self.assertEqual(self.request('GET', '/status')[0], 200)
-            code, body = self.request(
-                'GET', f'/projects/alpha/runs/1/turns/{alpha_turn}/transcript')
-            self.assertEqual((code, body['entries'][0]['text']),
-                             (200, 'saw [redacted]'))
-            self.assertNotIn(secret_a, json.dumps(body))
-            code, beta_body = self.request(
-                'GET', f'/projects/beta/runs/1/turns/{beta_turn}/transcript')
-            self.assertEqual((code, beta_body['entries'][0]['text']),
-                             (200, f'ordinary {secret_a}'))
+            self.assert_transcript('alpha', alpha_turn, 'saw [redacted]', secret_a)
+            self.assert_transcript('beta', beta_turn, f'ordinary {secret_a}')
 
     def test_a_removed_pipeline_pattern_stays_redacted_for_that_project_only(self):
         pattern = 'alpha-removed-pattern-0123456789'
@@ -1455,3 +1440,58 @@ class HostSecretsTests(HostServeCase):
         self.assertEqual(self.request('GET', '/status')[0], 200)
         self.assert_stage_error('alpha', 'saw [redacted]', absent=pattern)
         self.assert_stage_error('beta', f'ordinary {pattern}')
+
+    def test_rotated_secret_keeps_pipeline_revision_and_masks_response(self):
+        from holophyte.stages.standard import resolve
+        secret_a = 'pipeline-revision-secret-a-0123456789'
+        verify = f'\n[verify]\nalways = ["echo {secret_a}"]\n'
+        self.set_config('alpha', verify, api_key=secret_a)
+        self.start()
+        self.set_config('alpha', verify, api_key='pipeline-revision-secret-b-9876')
+        alpha = Project.locate(self.paths['alpha'])
+        with store.open(str(alpha.store_path)) as conn:
+            store.pipelines.pin_pipeline(conn, 1, 'Holophyte standard', resolve(alpha))
+        code, body = self.request('GET', '/projects/alpha/pipeline')
+        self.assertEqual((code, body['pipeline']['revision']), (200, 1))
+        self.assertNotIn(secret_a, json.dumps(body))
+
+    def test_scout_message_post_preserves_retired_secret_before_storage(self):
+        secret_a = 'scout-message-secret-a-0123456789'
+        self.set_config('alpha', api_key=secret_a)
+        self.host_config(machine_token_file=self.machine(), actions=True)
+        store_path = str(Project.locate(self.paths['alpha']).store_path)
+        with store.open(store_path) as conn:
+            scout_id = store.scouts.create_scout(conn, 1, 'check', 'research', 10)
+        self.start()
+        self.set_config('alpha', api_key='scout-message-secret-b-9876543210')
+        self.assertEqual(self.request('GET', '/status')[0], 200)
+        code, body = self.request(
+            'POST', '/projects/alpha/actions/scout-message', bearer(MACHINE),
+            {'scout': scout_id, 'mode': 'ask', 'text': f'ordinary {secret_a}'})
+        self.assertEqual((code, body['ok']), (200, True), body)
+        with store.open(store_path) as conn:
+            (stored,) = conn.execute(
+                'SELECT text FROM threadMessages WHERE id = ?',
+                (body['message'],)).fetchone()
+        self.assertEqual(stored, f'ordinary {secret_a}')
+
+    def test_harnesses_masks_rotated_secret_whose_prefix_was_remembered(self):
+        import holophyte.serve.server as serve_server
+        secret_a = 'harness-prefix-secret-0123456789'
+        secret_b = secret_a + '-new-suffix'
+        self.set_config('alpha', f'\n[merge]\nprivate_patterns = ["{secret_a}"]\n',
+                        api_key=secret_a)
+        self.start()
+        self.assertEqual(self.request('GET', '/projects/alpha/runs/1')[0], 200)
+        real_harnesses = serve_server.harnesses
+
+        def rotate_in_flight(project, query):
+            self.set_config('alpha', f'\n[harnesses]\ncodex = "/tmp/{secret_b}"\n',
+                            api_key=secret_b)
+            return real_harnesses(project, query)
+
+        with patch.dict(serve_server.QUERY_ROUTES, {'/harnesses': rotate_in_flight}):
+            code, body = self.request('GET', '/projects/alpha/harnesses')
+        codex = next(h for h in body['harnesses'] if h['name'] == 'codex')
+        self.assertEqual((code, codex['binary']), (200, '/tmp/[redacted]'))
+        self.assertNotIn('new-suffix', json.dumps(body))
