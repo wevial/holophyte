@@ -201,8 +201,8 @@ def _source_lines(pieces):
 
 def _statement(lines, lineno):
     parts = []
-    for raw in lines[lineno - 1:]:
-        before, close, _ = raw.rstrip("\n").split("#", 1)[0].partition(")")
+    for index in range(lineno - 1, len(lines)):
+        before, close, _ = lines[index].rstrip("\n").split("#", 1)[0].partition(")")
         parts.append(before + close)
         if close:
             break
@@ -322,7 +322,8 @@ def _recover_scan(lines, offset, col, prefix_len, cursor, last_end, err, fstring
 
 def _record_reached(reached, offset, col, prefix, token, fstrings):
     if (token.start >= token.end
-            or token.type in (tokenize.DEDENT, tokenize.ENDMARKER)
+            or token.type in (tokenize.DEDENT, tokenize.ENDMARKER,
+                              tokenize.ERRORTOKEN)
             or (fstrings and token.type not in _STRING_TOKENS)):
         return
     start_line = offset + token.start[0]

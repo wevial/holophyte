@@ -1,4 +1,5 @@
 """Mechanical baseline verification and the merge lock."""
+import io
 import json
 import os
 import shlex
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import threading
 import time
+import tokenize
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -916,6 +918,49 @@ class ImportingTestsTests(unittest.TestCase):
         self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
         self.assertNotIn("test_00_unicode_escape_", out)
         self.assertIn("SyntaxError", out)
+
+    def test_multiline_errortoken_keeps_frozen_base_importer_while_string_skips_it(
+            self):
+        self.add_test(
+            "test_00_backslash_quoted", "pkg.b", label="backslash_quoted",
+            preamble='X = "abc \\\nfrom pkg.a import ("\n')
+        broken = 'X = "abc \\\nfrom pkg.a import (\n    VALUE,\n)\n'
+        (self.wt / "tests/test_a.py").write_bytes(broken.encode("utf-8"))
+        self.onto_main()
+        self.change_a("1  # touched")
+
+        real_generate_tokens = tokenize.generate_tokens
+        py311_tokens = (
+            tokenize.TokenInfo(tokenize.NAME, "X", (1, 0), (1, 1), 'X = "abc \\\n'),
+            tokenize.TokenInfo(tokenize.OP, "=", (1, 2), (1, 3), 'X = "abc \\\n'),
+            tokenize.TokenInfo(
+                tokenize.ERRORTOKEN, '"abc \\\nfrom pkg.a import (\n',
+                (1, 4), (2, 20), 'X = "abc \\\nfrom pkg.a import (\n'),
+            tokenize.TokenInfo(tokenize.INDENT, "    ", (3, 0), (3, 4), "    VALUE,\n"),
+            tokenize.TokenInfo(tokenize.NAME, "VALUE", (3, 4), (3, 9), "    VALUE,\n"),
+            tokenize.TokenInfo(tokenize.OP, ",", (3, 9), (3, 10), "    VALUE,\n"),
+            tokenize.TokenInfo(
+                tokenize.NEWLINE, "\n", (3, 10), (3, 11), "    VALUE,\n"),
+            tokenize.TokenInfo(tokenize.DEDENT, "", (4, 0), (4, 0), ")\n"),
+            tokenize.TokenInfo(tokenize.OP, ")", (4, 0), (4, 1), ")\n"),
+            tokenize.TokenInfo(tokenize.NEWLINE, "\n", (4, 1), (4, 2), ")\n"),
+            tokenize.TokenInfo(tokenize.ENDMARKER, "", (5, 0), (5, 0), ""),
+        )
+
+        def generate_tokens_311(readline):
+            text = "".join(iter(readline, ""))
+            if text == broken:
+                yield from py311_tokens
+                return
+            yield from real_generate_tokens(io.StringIO(text).readline)
+
+        with patch.object(tokenize, "generate_tokens",
+                          side_effect=generate_tokens_311):
+            ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+        self.assertIn("SyntaxError", out)
+        self.assertNotIn("backslash_quoted", self.ran())
 
     def test_moving_head_after_grep_still_reads_the_searched_commits_blobs(self):
         self.add_test("test_a", "a", import_stmt="from pkg import (\n    a,\n)")
