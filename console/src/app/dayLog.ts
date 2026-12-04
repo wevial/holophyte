@@ -212,8 +212,8 @@ type PutResult = { ok: true; prefs: Prefs | null } | { ok: false; reason: string
 interface OriginPrefsState {
   chain: Promise<unknown>;
   nextId: number;
+  reads: number;
   pending: { day_log?: { id: number; value: DayLogFilter }; merged_rows?: { id: number; value: MergedRows } };
-  refusedDayLog?: DayLogFilter;
   version: number;
   listeners: Set<() => void>;
   subscribe: (listener: () => void) => () => void;
@@ -234,6 +234,7 @@ function stateFor(client: QueryClient, origin: string): OriginPrefsState {
     state = {
       chain: Promise.resolve(),
       nextId: 0,
+      reads: 0,
       pending: {},
       version: 0,
       listeners,
@@ -253,6 +254,12 @@ function notify(state: OriginPrefsState) {
   for (const listener of state.listeners) listener();
 }
 
+async function fetchPrefs(fetch: (url: string, init?: RequestInit) => Promise<Response>, url: string): Promise<Prefs> {
+  const prefs = await fetchJson(fetch, url, prefsSchema, AbortSignal.timeout(REQUEST_TIMEOUT_MS));
+  if (prefs.error != null) throw new Error(prefs.error || "prefs read failed");
+  return prefs;
+}
+
 async function putPrefs(fetch: (url: string, init?: RequestInit) => Promise<Response>, url: string, patch: PrefsPatch): Promise<PutResult> {
   let response: Response;
   try {
@@ -268,7 +275,7 @@ async function putPrefs(fetch: (url: string, init?: RequestInit) => Promise<Resp
   const body = await response.json().catch(() => null);
   if (response.ok) {
     const parsed = prefsSchema.safeParse(body);
-    return { ok: true, prefs: parsed.success ? parsed.data : null };
+    return { ok: true, prefs: parsed.success && parsed.data.error == null ? parsed.data : null };
   }
   const error = (body as { error?: unknown } | null)?.error;
   return { ok: false, reason: typeof error === "string" && error ? error : `${url} answered ${response.status}` };
@@ -284,15 +291,19 @@ function usePrefs() {
   useSyncExternalStore(state.subscribe, state.snapshot);
   const { data } = useQuery({
     queryKey: prefsKey(origin),
-    queryFn: () => fetchJson(deps.fetch, url, prefsSchema, AbortSignal.timeout(REQUEST_TIMEOUT_MS)),
+    queryFn: async ({ signal }) => {
+      const prefs = await fetchPrefs(deps.fetch, url);
+      if (!signal.aborted) state.reads += 1;
+      return prefs;
+    },
     staleTime: Number.POSITIVE_INFINITY,
     refetchOnWindowFocus: false,
   });
   const save = (patch: PrefsPatch, label: string) => {
     const id = ++state.nextId;
+    const readsAtStart = state.reads;
     if ("day_log" in patch) {
       state.pending.day_log = { id, value: patch.day_log };
-      state.refusedDayLog = undefined;
     } else {
       state.pending.merged_rows = { id, value: patch.merged_rows };
     }
@@ -308,7 +319,9 @@ function usePrefs() {
         }
       } else {
         toast(`${label} not saved: ${result.reason}`);
-        if ("day_log" in patch && state.pending.day_log?.id === id) state.refusedDayLog = patch.day_log;
+        if ("day_log" in patch && state.pending.day_log?.id === id && state.reads === readsAtStart && client.getQueryData<Prefs>(prefsKey(origin)) != null) {
+          client.setQueryData<Prefs>(prefsKey(origin), (previous) => previous && { ...previous, day_log: patch.day_log });
+        }
       }
       if ("day_log" in patch && state.pending.day_log?.id === id) state.pending.day_log = undefined;
       if ("merged_rows" in patch && state.pending.merged_rows?.id === id) state.pending.merged_rows = undefined;
@@ -324,7 +337,7 @@ function usePrefs() {
 export function useDayLogFilter(): { filter: DayLogFilter; setFilter: (next: DayLogFilter) => void } {
   const { data, state, save } = usePrefs();
   return {
-    filter: state.pending.day_log?.value ?? state.refusedDayLog ?? data?.day_log ?? HIGHLIGHTS,
+    filter: state.pending.day_log?.value ?? data?.day_log ?? HIGHLIGHTS,
     setFilter: (next) => save({ day_log: next }, "Today's log filter"),
   };
 }
