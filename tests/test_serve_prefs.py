@@ -73,23 +73,13 @@ class PrefsReadWriteTests(PrefsCase):
     def test_put_merged_rows_stores_each_choice_and_preserves_day_log(self):
         self.start_writable()
         self.request("PUT", "/prefs", bearer(MACHINE), {"day_log": DAY_LOG})
-        for choice in (20, "all", 5, 10):
+        for choice in (20, "all", 5, 10, None):
             with self.subTest(choice=choice):
                 code, body = self.request("PUT", "/prefs", bearer(MACHINE),
                                           {"merged_rows": choice})
-                self.assertEqual(code, 200, body)
-                self.assertEqual((body["merged_rows"], body["day_log"]),
-                                 (choice, DAY_LOG))
-                read_code, read_body = self.request("GET", "/prefs")
-                self.assertEqual(read_code, 200)
-                self.assertEqual((read_body["merged_rows"],
-                                  read_body["day_log"]), (choice, DAY_LOG))
-        code, _ = self.request("PUT", "/prefs", bearer(MACHINE),
-                               {"merged_rows": None})
-        self.assertEqual(code, 200)
-        read_body = self.request("GET", "/prefs")[1]
-        self.assertEqual((read_body["merged_rows"], read_body["day_log"]),
-                         (None, DAY_LOG))
+                self.assertEqual((code, body["merged_rows"], body["day_log"]),
+                                 (200, choice, DAY_LOG))
+                self.assertEqual(self.request("GET", "/prefs"), (200, body))
         self.request("PUT", "/prefs", bearer(MACHINE), {"merged_rows": 20})
         self.request("PUT", "/prefs", bearer(MACHINE), {"day_log": None})
         read_body = self.request("GET", "/prefs")[1]
@@ -172,8 +162,8 @@ class PrefsRefusalTests(PrefsCase):
         before = self.prefs_file().read_bytes()
         for bad in (7, 5.0, "5", True, "some", []):
             with self.subTest(bad=bad):
-                code, body = self.send(
-                    json.dumps({"merged_rows": bad}).encode(), bearer(MACHINE))
+                code, body = self.request("PUT", "/prefs", bearer(MACHINE),
+                                          {"merged_rows": bad})
                 self.assertEqual(code, 400, body)
                 self.assertIn("merged_rows", body["error"])
                 self.assertEqual(self.prefs_file().read_bytes(), before)
