@@ -1,4 +1,5 @@
 """Mechanical baseline verification and the merge lock."""
+import io
 import json
 import os
 import shlex
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import threading
 import time
+import tokenize
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -194,9 +196,11 @@ class ImportingTestsTests(unittest.TestCase):
         (self.wt / path).parent.mkdir(parents=True, exist_ok=True)
         (self.wt / path).write_text(text)
 
-    def add_test(self, name, module, directory="tests", preamble="", label=None):
+    def add_test(self, name, module, directory="tests", preamble="", label=None,
+                 import_stmt=None):
+        imported = import_stmt or f"import {module}"
         self.write(f"{directory}/{name}.py", (
-            f"import unittest\nimport {module}\n{preamble}\n\n"
+            f"import unittest\n{imported}\n{preamble}\n\n"
             f"class T(unittest.TestCase):\n"
             f"    def test_value(self):\n"
             f"        with open({str(self.log)!r}, 'a') as log:\n"
@@ -441,6 +445,786 @@ class ImportingTestsTests(unittest.TestCase):
         ok, out = self.gate()
         self.assertFalse(ok, out)
         self.assertIn("FAILED: pkg/test_relative.py imports a changed module", out)
+
+    def test_a_multiline_parenthesized_importer_fails_the_gate(self):
+        self.add_test("test_a", "a", import_stmt="from pkg import (\n    a,\n)")
+        self.onto_main()
+        self.change_a(2)
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertEqual(set(self.ran()), {"test_a", "test_unrelated"})
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+
+    def test_a_multiline_importer_without_space_before_paren_fails_the_gate(self):
+        self.add_test("test_a", "a", import_stmt="from pkg import(\n    a,\n)")
+        self.onto_main()
+        self.change_a(2)
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertEqual(set(self.ran()), {"test_a", "test_unrelated"})
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+
+    def test_a_multiline_package_importer_without_space_fails_when_init_changes(self):
+        self.write("pkg/__init__.py", "VALUE = 1\n")
+        self.write("tests/test_pkg.py", (
+            "import unittest\nfrom pkg import(\n    VALUE,\n)\n\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_value(self):\n"
+            "        self.assertEqual(VALUE, 1)\n"))
+        self.onto_main()
+        self.write("pkg/__init__.py", "VALUE = 2\n")
+        self.git("commit", "-q", "-am", "change pkg.__init__")
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("FAILED: tests/test_pkg.py imports a changed module", out)
+
+    def test_a_multiline_importer_after_a_commented_line_runs(self):
+        self.add_test("test_a", "a", import_stmt=(
+            "from pkg import (\n    b,  # noqa: E402\n    a,\n)"))
+        self.onto_main()
+        self.change_a("1  # touched")
+        ok, out = self.gate()
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), ["test_a", "test_unrelated"])
+
+    def test_multiple_multiline_importers_read_blobs_in_one_batch(self):
+        self.add_test("test_a", "a", import_stmt=(
+            "from pkg import (\n    b,  # see (note) — keep\n    a,\n)"))
+        self.add_test("test_more", "a", import_stmt="from pkg import (\n    a,\n)")
+        self.onto_main()
+        self.change_a("1  # touched")
+        with patch.object(subprocess, "run", wraps=subprocess.run) as run:
+            ok, out = self.gate()
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), ["test_a", "test_more", "test_unrelated"])
+        blob_reads = [call.args[0] for call in run.call_args_list
+                      if call.args[0][:2] in (["git", "cat-file"], ["git", "show"])]
+        self.assertEqual(blob_reads, [["git", "cat-file", "--batch"]])
+
+    def add_passing_importers(self, count=9):
+        for index in range(1, count + 1):
+            self.write(f"tests/test_{index:02}.py", (
+                "import unittest\nimport pkg.a\n\n\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_value(self):\n"
+                f"        with open({str(self.log)!r}, 'a') as log:\n"
+                f"            log.write('imp{index:02}\\n')\n"
+                "        self.assertTrue(hasattr(pkg.a, 'VALUE'))\n"))
+
+    def test_a_quoted_multiline_import_does_not_displace_an_importer_at_the_cap(self):
+        self.add_test("test_00_quoted", "pkg.b", label="quoted", preamble=(
+            'EXAMPLE = """\nfrom pkg import (\n    a,\n)\n"""\n'
+            "INLINE = '''\nfrom pkg import (a,\n    b,\n)\n'''\n"))
+        self.add_passing_importers()
+        self.onto_main()
+        self.change_a(2)
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("test_a", self.ran())
+        self.assertNotIn("quoted", self.ran())
+        self.assertIn("FAIL: test_value (test_a.T.test_value)", out)
+
+    def test_a_quoted_multiline_package_import_does_not_run_when_init_changes(self):
+        self.write("pkg/__init__.py", "VALUE = 1\n")
+        self.add_test("test_quoted_init", "pkg.b", label="quoted_init", preamble=(
+            'SPACED = """\nfrom pkg import (\n    VALUE,\n)\n"""\n'
+            'COMPACT = """\nfrom pkg import(\n    VALUE,\n)\n"""\n'))
+        self.onto_main()
+        self.write("pkg/__init__.py", "VALUE = 2\n")
+        self.git("commit", "-q", "-am", "change pkg.__init__")
+        ok, out = self.gate()
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), ["test_unrelated"])
+
+    def test_a_multiline_importer_after_triple_quotes_or_before_syntax_error_runs(self):
+        self.add_test(
+            "test_a", "a", label="after_quotes",
+            import_stmt='MARKER = \'"""\'\n# """\nfrom pkg import (\n    a,\n)')
+        self.write("tests/test_broken_multiline.py",
+                   "from pkg import (\n    a,\n)\n\ndef broken(:\n")
+        self.onto_main()
+        self.change_a("1  # touched")
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertEqual(set(self.ran()), {"after_quotes", "test_unrelated"})
+        self.assertIn("test_broken_multiline.py", out)
+        self.assertIn("SyntaxError", out)
+
+    def test_a_multiline_importer_after_a_bad_dedent_fails_the_gate(self):
+        self.write("tests/test_00_quoted_then_dedent.py", (
+            'DOC = """\nfrom pkg import (\n    a,\n)\n"""\n\n'
+            'def helper():\n    if True:\n        return 1\n  return 2\n'))
+        self.write("tests/test_a.py", (
+            'def helper():\n    if True:\n        return 1\n  return 2\n\n\n'
+            'from pkg import (\n    a,\n)\n'))
+        self.onto_main()
+        self.change_a("1  # touched")
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+        self.assertIn("IndentationError", out)
+
+    def test_quoted_multiline_imports_after_lexer_errors_do_not_displace_an_importer(
+            self):
+        self.write("tests/test_00_dedent_then_quoted.py", (
+            'def helper():\n    if True:\n        return 1\n  return 2\n\n'
+            'DOC = """\nfrom pkg import (\n    a,\n)\n"""\n'))
+        self.write("tests/test_00_dedent_on_quote.py", (
+            'def helper():\n    if True:\n        return 1\n'
+            '  DOC = """\nfrom pkg import (\n    a,\n)\n"""\n'))
+        self.write("tests/test_00_unterminated_then_quoted.py", (
+            'BROKEN = "unterminated\n'
+            'DOC = """\nfrom pkg import (\n    a,\n)\n"""\n'))
+        self.write("tests/test_00_unterminated_triple.py", (
+            'DOC = """\nfrom pkg import (\n    a,\n)\n'))
+        self.write("tests/test_00_broken_fstring_quoted.py", (
+            'DOC = f"""\n}\nfrom pkg import (\n    a,\n)\n"""\n'))
+        self.write("tests/test_00_same_line_triple_after_fstring_error.py", (
+            'DOC = f"}" """\nfrom pkg import (\n    a,\n)\n"""\n'))
+        self.write("tests/test_00_same_line_triple_after_num_error.py", (
+            'DOC = 1_ """\nfrom pkg import (\n    a,\n)\n"""\n'))
+        self.add_passing_importers()
+        self.onto_main()
+        self.change_a(2)
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("test_a", self.ran())
+        self.assertNotIn("test_00_", out)
+        self.assertIn("FAIL: test_value (test_a.T.test_value)", out)
+
+    def test_a_multiline_importer_recovers_after_midfile_lexer_errors(self):
+        cases = (
+            ("dedent_on_from",
+             'def helper():\n    if True:\n        return 1\n'
+             '  from pkg import (\n    a,\n)\n',
+             "IndentationError"),
+            ("unterminated_string",
+             'BROKEN = "unterminated\nfrom pkg import (\n    a,\n)\n',
+             "SyntaxError"),
+            ("broken_triple_fstring",
+             'BROKEN = f"""\n}\n"""\nfrom pkg import (\n    a,\n)\n',
+             "SyntaxError"),
+            ("fstring_then_multiline_string",
+             'DOC = f"}" """\nhello\n"""\nfrom pkg import (\n    a,\n)\n',
+             "SyntaxError"),
+            ("fstring_glued_triple_quote",
+             'DOC = f"}""""\nhello\n"""\nfrom pkg import (\n    a,\n)\n',
+             "SyntaxError"),
+            ("invalid_literal_then_multiline_string",
+             'DOC = 1_ """\nhello\n"""\nfrom pkg import (\n    a,\n)\n',
+             "SyntaxError"),
+            ("line_continuation_then_multiline_string",
+             'DOC = 1\\  """\nhello\n"""\nfrom pkg import (\n    a,\n)\n',
+             "SyntaxError"),
+            ("broken_fstring_expr_then_multiline_string",
+             'DOC = f"{1_:#x}" """\nhello\n"""\nfrom pkg import (\n    a,\n)\n',
+             "SyntaxError"),
+            ("unterminated_string_in_triple_fstring_expr",
+             'DOC = f"""{\n    "unterminated\n    """example"""\n}"""\n'
+             'from pkg import (\n    a,\n)\n',
+             "SyntaxError"),
+        )
+        for index, (label, source, error_kind) in enumerate(cases, 1):
+            with self.subTest(case=label):
+                self.write("tests/test_a.py", source)
+                self.onto_main()
+                self.change_a(f"1  # touch {index}")
+                ok, out = self.gate()
+                self.assertFalse(ok, out)
+                self.assertIn(
+                    "FAILED: tests/test_a.py imports a changed module", out)
+                self.assertIn(error_kind, out)
+
+    def test_a_shift_jis_multiline_importer_fails_the_gate(self):
+        (self.wt / "tests/test_00_sjis_quoted.py").write_bytes((
+            '# -*- coding: shift_jis -*-\n'
+            'import unittest\n'
+            'import pkg.b\n'
+            'LABEL = "ソ"\n'
+            'EXAMPLE = """\nfrom pkg import (\n    a,\n)\n"""\n\n\n'
+            'class T(unittest.TestCase):\n'
+            '    def test_value(self):\n'
+            f'        with open({str(self.log)!r}, "a") as log:\n'
+            '            log.write("sjis_quoted\\n")\n'
+            '        self.assertEqual(pkg.b.VALUE, 1)\n'
+        ).encode("shift_jis"))
+        (self.wt / "tests/test_a.py").write_bytes((
+            '# -*- coding: shift_jis -*-\n'
+            '"""ソ"""\n'
+            'import unittest\n'
+            'from pkg import (\n'
+            '    a,\n'
+            ')\n\n\n'
+            'class T(unittest.TestCase):\n'
+            '    """check value"""\n'
+            '    def test_value(self):\n'
+            f'        with open({str(self.log)!r}, "a") as log:\n'
+            '            log.write("test_a\\n")\n'
+            '        self.assertEqual(a.VALUE, 1)\n'
+        ).encode("shift_jis"))
+        self.onto_main()
+        self.change_a(2)
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertEqual(set(self.ran()), {"test_a", "test_unrelated"})
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+
+    def test_a_unicode_escape_surrogate_before_a_multiline_importer_fails_the_gate(
+            self):
+        (self.wt / "tests/test_00_surrogate_quoted.py").write_bytes(
+            b'# coding: unicode_escape\n'
+            b'DOC = """\\ud800\n'
+            b'from pkg import (\n'
+            b'    a,\n'
+            b')\n'
+            b'"""\n'
+        )
+        (self.wt / "tests/test_a.py").write_bytes(
+            b'# coding: unicode_escape\n'
+            b'X = "\\ud800"\n'
+            b'from pkg import (\n'
+            b'    a,\n'
+            b')\n'
+        )
+        self.onto_main()
+        self.change_a("1  # touched")
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+        self.assertNotIn("test_00_surrogate_quoted", out)
+        self.assertIn("SyntaxError", out)
+
+    def test_a_utf8_bom_first_line_multiline_importer_fails_the_gate(self):
+        (self.wt / "tests/test_a.py").write_bytes(b"\xef\xbb\xbf" + (
+            "from pkg import (\n"
+            "    a,\n"
+            ")\n"
+            "import unittest\n\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_value(self):\n"
+            f"        with open({str(self.log)!r}, 'a') as log:\n"
+            "            log.write('test_a\\n')\n"
+            "        self.assertEqual(a.VALUE, 1)\n"
+        ).encode("utf-8"))
+        self.onto_main()
+        self.change_a(2)
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertEqual(set(self.ran()), {"test_a", "test_unrelated"})
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+
+    def test_a_latin1_multiline_importer_of_a_non_ascii_package_fails_the_gate(self):
+        self.write("café/__init__.py", "")
+        self.write("café/a.py", "VALUE = 1\n")
+        (self.wt / "tests/test_00_latin1_quoted.py").write_bytes((
+            "# -*- coding: latin-1 -*-\n"
+            "import unittest\n"
+            "import pkg.b\n"
+            'DOC = """\nfrom café import (\n    a,\n)\n"""\n\n\n'
+            "class T(unittest.TestCase):\n"
+            "    def test_value(self):\n"
+            f"        with open({str(self.log)!r}, 'a') as log:\n"
+            "            log.write('latin1_quoted\\n')\n"
+            "        self.assertEqual(pkg.b.VALUE, 1)\n"
+        ).encode("latin-1"))
+        (self.wt / "tests/test_a.py").write_bytes((
+            "# -*- coding: latin-1 -*-\n"
+            "import unittest\n"
+            "from café import (\n"
+            "    a,\n"
+            ")\n\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_value(self):\n"
+            f"        with open({str(self.log)!r}, 'a') as log:\n"
+            "            log.write('test_a\\n')\n"
+            "        self.assertEqual(a.VALUE, 1)\n"
+        ).encode("latin-1"))
+        self.onto_main()
+        self.write("café/a.py", "VALUE = 2\n")
+        self.git("commit", "-q", "-am", "change café.a")
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertEqual(set(self.ran()), {"test_a", "test_unrelated"})
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+
+    def test_a_multiline_importer_after_a_cr_terminated_comment_fails_the_gate(self):
+        body = (
+            "class T(unittest.TestCase):\n"
+            "    def test_value(self):\n"
+            f"        with open({str(self.log)!r}, 'a') as log:\n"
+            "            log.write('test_a\\n')\n"
+            "        self.assertEqual(a.VALUE, 1)\n"
+        )
+        cases = (
+            ("cr_after_comment",
+             "import unittest\nfrom pkg import (\n"
+             "    b,  # noqa: E402\r    a,\n)\n\n\n" + body),
+            ("cr_before_from_and_after_comment",
+             "import unittest\rX = 1\nfrom pkg import (\n"
+             "    b,  # noqa: E402\r    a,\n)\n\n\n" + body),
+            ("cr_only_file",
+             ("# header\rimport unittest\rfrom pkg import (\r"
+              "    b,  # noqa: E402\r    a,\r)\r\r\r"
+              + body.replace("\n", "\r"))),
+        )
+        for index, (label, source) in enumerate(cases, 2):
+            with self.subTest(case=label):
+                self.log.write_text("")
+                (self.wt / "tests/test_a.py").write_bytes(source.encode("utf-8"))
+                self.onto_main()
+                self.change_a(index)
+                ok, out = self.gate()
+                self.assertFalse(ok, out)
+                self.assertEqual(set(self.ran()), {"test_a", "test_unrelated"})
+                self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+
+    def test_quoted_single_line_imports_after_bare_cr_do_not_displace_an_importer(
+            self):
+        for name, label, quoted in (
+            ("test_00_cr_quoted_import", "cr_import",
+             'DOC = """hello\rimport pkg.a\r"""\n'
+             "OTHER = '''\nhello\rimport pkg.a as a\n'''\n"),
+            ("test_00_cr_quoted_from", "cr_from",
+             'DOC = """hello\rfrom pkg import a\r"""\n'
+             'INLINE = """\nhello\rfrom pkg.a import VALUE\n"""\n'
+             "CLOSED = '''hello\rfrom pkg import (a)\r'''\n"),
+        ):
+            (self.wt / f"tests/{name}.py").write_bytes((
+                "import unittest\nimport pkg.b\n" + quoted + "\n\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_value(self):\n"
+                f"        with open({str(self.log)!r}, 'a') as log:\n"
+                f"            log.write({label!r} + '\\n')\n"
+                "        self.assertEqual(pkg.b.VALUE, 1)\n"
+            ).encode("utf-8"))
+        self.add_passing_importers()
+        self.onto_main()
+        self.change_a(2)
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("test_a", self.ran())
+        self.assertNotIn("cr_import", self.ran())
+        self.assertNotIn("cr_from", self.ran())
+        self.assertIn("FAIL: test_value (test_a.T.test_value)", out)
+
+    def test_unterminated_string_in_fstring_expr_does_not_expose_nested_cr_import(
+            self):
+        for name, content in (
+            ("test_00_fstring_expr_cr_import",
+             b'DOC = f"""{\n'
+             b'    "unterminated\n'
+             b'    """example\rimport pkg.a\r"""\n'
+             b'}"""\n'),
+            ("test_00_nested_fstring_expr_cr_import",
+             b'DOC = f"""{\n'
+             b'    f"{\n'
+             b"        'unterminated\n"
+             b'        """example\rimport pkg.a\r"""\n'
+             b'    }"\n'
+             b'    """other\rimport pkg.a\r"""\n'
+             b'}"""\n'),
+        ):
+            (self.wt / f"tests/{name}.py").write_bytes(content)
+        self.add_passing_importers()
+        self.onto_main()
+        self.change_a(2)
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("test_a", self.ran())
+        self.assertNotIn("test_00_", out)
+        self.assertIn("FAIL: test_value (test_a.T.test_value)", out)
+
+    def test_unreachable_statements_after_lexer_errors_keep_frozen_base_importers(
+            self):
+        cases = (
+            ("unclosed_fstring_before_from_pkg_a",
+             'X = f"{1\nfrom pkg.a import (\n    VALUE,\n)\n'),
+            ("unclosed_triple_fstring_before_from_pkg_a",
+             'X = f"""{1\n"""\nfrom pkg.a import (\n    VALUE,\n)\n'),
+            ("unterminated_backslash_string_before_from_pkg_a",
+             'X = "abc \\\nfrom pkg.a import (\n    VALUE,\n)\n'),
+            ("unclosed_fstring_before_inline_from_pkg",
+             'X = f"{1\nfrom pkg import (a,\n    b,\n)\n'),
+            ("unterminated_triple_before_from_pkg_a",
+             'DOC = """\nfrom pkg.a import (\n    VALUE,\n)\n'),
+            ("unclosed_fstring_closed_later_before_from_pkg_a",
+             'X = f"{1\nfrom pkg.a import (\n    VALUE,\n)\nY = 1}"\n'),
+            ("cr_before_unterminated_triple_and_from_pkg_a",
+             'X = 1\rY = 2\nDOC = """\nfrom pkg.a import (\n    VALUE,\n)\n'),
+            ("indent_and_vtab_before_from_pkg_a",
+             'if True:\n \x0bfrom pkg.a import (\n    VALUE,\n)\n'),
+        )
+        for index, (label, source) in enumerate(cases, 1):
+            with self.subTest(case=label):
+                (self.wt / "tests/test_a.py").write_bytes(source.encode("utf-8"))
+                self.onto_main()
+                self.change_a(f"1  # touch {index}")
+                ok, out = self.gate()
+                self.assertFalse(ok, out)
+                self.assertIn(
+                    "FAILED: tests/test_a.py imports a changed module", out)
+                self.assertIn("SyntaxError", out)
+
+    def test_unterminated_string_with_cr_prefixed_import_keeps_the_gate_green(self):
+        (self.wt / "tests/test_a.py").unlink()
+        for name, content in (
+            ("test_00_unterminated_cr_import",
+             b'DOC = """hello\n\rimport pkg.a\r\n'),
+            ("test_00_unterminated_cr_from",
+             b'DOC = """hello\n\rfrom pkg import a\r\n'),
+            ("test_00_unterminated_cr_open_from",
+             b'DOC = """hello\n\rfrom pkg.a import (\r\n    VALUE,\n)\n'),
+        ):
+            (self.wt / f"tests/{name}.py").write_bytes(content)
+        self.onto_main()
+        self.change_a("1  # touched")
+        ok, out = self.gate()
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), ["test_unrelated"])
+
+    def test_a_relative_multiline_importer_without_space_before_import_fails_the_gate(
+            self):
+        (self.wt / "tests/test_a.py").unlink()
+        self.write("pkg/sub/__init__.py", "")
+        cases = (
+            ("dot_import_space_paren", "pkg/test_relative.py",
+             "from .import (\n    a,\n)"),
+            ("dot_import_paren", "pkg/test_relative.py",
+             "from .import(\n    a,\n)"),
+            ("from_dot_import", "pkg/test_relative.py",
+             "from.import (\n    a,\n)"),
+            ("double_dot_import", "pkg/sub/test_relative.py",
+             "from ..import (\n    a,\n)"),
+        )
+        for index, (label, path, import_stmt) in enumerate(cases, 2):
+            with self.subTest(case=label):
+                for stale in ("pkg/test_relative.py", "pkg/sub/test_relative.py"):
+                    (self.wt / stale).unlink(missing_ok=True)
+                self.write(path, (
+                    f"import unittest\n{import_stmt}\n\n\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_value(self):\n"
+                    "        self.assertEqual(a.VALUE, 1)\n"))
+                self.onto_main()
+                self.change_a(index)
+                ok, out = self.gate()
+                self.assertFalse(ok, out)
+                self.assertIn(f"FAILED: {path} imports a changed module", out)
+                self.assertIn("FAIL: test_value", out)
+
+    def test_unicode_escape_line_shifts_preserve_unreached_fallback_and_skip_quoted(
+            self):
+        (self.wt / "tests/test_00_unicode_escape_quoted_expanded.py").write_bytes(
+            b'# coding: unicode_escape\n'
+            b'X = """a\\nb\\nc"""\n'
+            b'DOC = """\n'
+            b'from pkg.a import (\n'
+            b'    VALUE,\n'
+            b')\n'
+            b'"""\n'
+        )
+        (self.wt / "tests/test_00_unicode_escape_quoted_collapsed.py").write_bytes(
+            b'# coding: unicode_escape\n'
+            b'X = "a\\\n'
+            b'b\\\n'
+            b'c\\\n'
+            b'd\\\n'
+            b'e"\n'
+            b'DOC = """\n'
+            b'from pkg.a import (\n'
+            b'    VALUE,\n'
+            b')\n'
+            b'"""\n'
+        )
+        (self.wt / "tests/test_a.py").write_bytes(
+            b'# coding: unicode_escape\n'
+            b'X = """a\\nb\\nc"""\n'
+            b'DOC = """\n'
+            b'from pkg.a import (\n'
+            b'    VALUE,\n'
+            b')\n'
+        )
+        self.onto_main()
+        self.change_a("1  # touched")
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+        self.assertNotIn("test_00_unicode_escape_", out)
+        self.assertIn("SyntaxError", out)
+
+    def test_multiline_errortoken_keeps_frozen_base_importer_while_string_skips_it(
+            self):
+        self.add_test(
+            "test_00_backslash_quoted", "pkg.b", label="backslash_quoted",
+            preamble='X = "abc \\\nfrom pkg.a import ("\n')
+        broken = 'X = "abc \\\nfrom pkg.a import (\n    VALUE,\n)\n'
+        (self.wt / "tests/test_a.py").write_bytes(broken.encode("utf-8"))
+        self.onto_main()
+        self.change_a("1  # touched")
+
+        real_generate_tokens = tokenize.generate_tokens
+        py311_tokens = (
+            tokenize.TokenInfo(tokenize.NAME, "X", (1, 0), (1, 1), 'X = "abc \\\n'),
+            tokenize.TokenInfo(tokenize.OP, "=", (1, 2), (1, 3), 'X = "abc \\\n'),
+            tokenize.TokenInfo(
+                tokenize.ERRORTOKEN, '"abc \\\nfrom pkg.a import (\n',
+                (1, 4), (2, 20), 'X = "abc \\\nfrom pkg.a import (\n'),
+            tokenize.TokenInfo(tokenize.INDENT, "    ", (3, 0), (3, 4), "    VALUE,\n"),
+            tokenize.TokenInfo(tokenize.NAME, "VALUE", (3, 4), (3, 9), "    VALUE,\n"),
+            tokenize.TokenInfo(tokenize.OP, ",", (3, 9), (3, 10), "    VALUE,\n"),
+            tokenize.TokenInfo(
+                tokenize.NEWLINE, "\n", (3, 10), (3, 11), "    VALUE,\n"),
+            tokenize.TokenInfo(tokenize.DEDENT, "", (4, 0), (4, 0), ")\n"),
+            tokenize.TokenInfo(tokenize.OP, ")", (4, 0), (4, 1), ")\n"),
+            tokenize.TokenInfo(tokenize.NEWLINE, "\n", (4, 1), (4, 2), ")\n"),
+            tokenize.TokenInfo(tokenize.ENDMARKER, "", (5, 0), (5, 0), ""),
+        )
+
+        def generate_tokens_311(readline):
+            text = "".join(iter(readline, ""))
+            if text == broken:
+                yield from py311_tokens
+                return
+            yield from real_generate_tokens(io.StringIO(text).readline)
+
+        with patch.object(tokenize, "generate_tokens",
+                          side_effect=generate_tokens_311):
+            ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+        self.assertIn("SyntaxError", out)
+        self.assertNotIn("backslash_quoted", self.ran())
+
+    def test_moving_head_after_grep_still_reads_the_searched_commits_blobs(self):
+        self.add_test("test_a", "a", import_stmt="from pkg import (\n    a,\n)")
+        self.onto_main()
+        self.change_a(2)
+        self.git("checkout", "-q", "-b", "next_commit")
+        self.write("tests/test_a.py", "import unittest\n")
+        self.git("commit", "-q", "-am", "drop importer on next commit")
+        moved_to = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=self.wt, text=True).strip()
+        self.git("checkout", "-q", "task")
+
+        real_run = subprocess.run
+        moved = False
+
+        def move_head_after_grep(*args, **kwargs):
+            nonlocal moved
+            result = real_run(*args, **kwargs)
+            if not moved and args and args[0][:2] == ["git", "grep"]:
+                moved = True
+                real_run(["git", "update-ref", "HEAD", moved_to],
+                         cwd=self.wt, check=True, capture_output=True)
+            return result
+
+        with patch.object(subprocess, "run", side_effect=move_head_after_grep):
+            ok, out = self.gate()
+        self.assertTrue(moved)
+        self.assertFalse(ok, out)
+        self.assertEqual(set(self.ran()), {"test_a", "test_unrelated"})
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+
+    def test_unclosed_multiline_imports_ignore_continuations_and_keep_header_matches(
+            self):
+        (self.wt / "tests/test_a.py").unlink()
+        for name, source in (
+            ("test_00_unclosed_assign", "from pkg import (\n    b,\n\na = 42\n"),
+            ("test_00_unclosed_call", "from pkg import (\n    b,\n\na = foo()\n"),
+            ("test_00_unclosed_before_other",
+             "from pkg import (\n    b,\nfrom other import (\n    a,\n)\n"),
+        ):
+            self.write(f"tests/{name}.py", source)
+        self.onto_main()
+        self.change_a("1  # touched")
+        ok, out = self.gate()
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), ["test_unrelated"])
+
+        for stale in ("test_00_unclosed_assign", "test_00_unclosed_call",
+                      "test_00_unclosed_before_other"):
+            (self.wt / f"tests/{stale}.py").unlink()
+        for index, (label, source, changed_path) in enumerate((
+            ("module_in_header",
+             "from pkg.a import (\n    VALUE,\n\nc = 42\n", "pkg/a.py"),
+            ("name_in_header",
+             "from pkg import (a,\n    b,\n\nc = 42\n", "pkg/a.py"),
+            ("package_in_header",
+             "from pkg import (\n    b,\n\na = 42\n", "pkg/__init__.py"),
+        ), 1):
+            with self.subTest(case=label):
+                self.write("tests/test_a.py", source)
+                self.onto_main()
+                self.write(changed_path, f"VALUE = {index}  # touch\n")
+                self.git("commit", "-q", "-am", f"change {changed_path}")
+                ok, out = self.gate()
+                self.assertFalse(ok, out)
+                self.assertIn(
+                    "FAILED: tests/test_a.py imports a changed module", out)
+                self.assertIn("SyntaxError", out)
+
+    def test_a_combining_mark_multiline_importer_fails_the_gate(self):
+        self.write("क़/__init__.py", "")
+        self.write("क़/a.py", "VALUE = 1\n")
+        self.write("pkg/क़/__init__.py", "")
+        self.write("pkg/क़/a.py", "VALUE = 1\n")
+        self.add_test("test_00_quoted_combining", "pkg.b", label="quoted_combining",
+                      preamble='DOC = """\nfrom क़ import (\n    a,\n)\n"""\n')
+        cases = (
+            ("combining_mark", "tests", "test_a", "क़/a.py",
+             "from क़ import (\n    a,\n)"),
+            ("nfkc_equivalent", "tests", "test_a", "क़/a.py",
+             "from \u0958 import (\n    a,\n)"),
+            ("relative_combining_mark", "pkg", "test_rel", "pkg/क़/a.py",
+             "from .क़ import (\n    a,\n)"),
+        )
+        for index, (label, directory, name, changed_path, import_stmt) in enumerate(
+                cases, 2):
+            with self.subTest(case=label):
+                self.log.write_text("")
+                (self.wt / "tests/test_a.py").unlink(missing_ok=True)
+                (self.wt / "pkg/test_rel.py").unlink(missing_ok=True)
+                self.add_test(name, "a", directory=directory, import_stmt=import_stmt)
+                self.onto_main()
+                self.write(changed_path, f"VALUE = {index}\n")
+                self.git("commit", "-q", "-am", f"change {changed_path} {index}")
+                ok, out = self.gate()
+                self.assertFalse(ok, out)
+                self.assertEqual(set(self.ran()), {name, "test_unrelated"})
+                self.assertIn(
+                    f"FAILED: {directory}/{name}.py imports a changed module", out)
+
+    def test_many_unfinished_multiline_headers_scan_lines_linearly(self):
+        from collections.abc import Sequence
+
+        from holophyte.review import blast_radius
+
+        class CountingLines(Sequence):
+            def __init__(self, items):
+                self._items = list(items)
+                self.reads = 0
+
+            def __len__(self):
+                return len(self._items)
+
+            def __getitem__(self, key):
+                value = self._items[key]
+                self.reads += len(value) if isinstance(key, slice) else 1
+                return value
+
+        (self.wt / "tests/test_a.py").unlink()
+        self.write("tests/test_unfinished.py", "from pkg import (\n    b,\n" * 400)
+        self.onto_main()
+        self.change_a("1  # touched")
+
+        real_source_lines = blast_radius._source_lines
+        observed = []
+
+        def counting_source_lines(pieces):
+            lines, lf_start = real_source_lines(pieces)
+            counted = CountingLines(lines)
+            observed.append(counted)
+            return counted, lf_start
+
+        with patch.object(blast_radius, "_source_lines",
+                          side_effect=counting_source_lines):
+            ok, out = self.gate()
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), ["test_unrelated"])
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(len(observed[0]), 800)
+        self.assertLess(observed[0].reads, len(observed[0]) * 10)
+
+    def test_blob_read_failure_keeps_direct_and_header_importers(self):
+        self.write("tests/test_0_header.py", (
+            "import unittest\nfrom pkg.a import (\n    VALUE,\n)\n\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_value(self):\n"
+            f"        with open({str(self.log)!r}, 'a') as log:\n"
+            "            log.write('header\\n')\n"
+            "        self.assertEqual(VALUE, 2)\n"))
+        self.add_test("test_multi", "a", import_stmt="from pkg import (\n    a,\n)")
+        self.onto_main()
+        self.change_a(2)
+        real_run = subprocess.run
+
+        def fail_cat_file(*args, **kwargs):
+            if args and args[0][:2] == ["git", "cat-file"]:
+                raise subprocess.CalledProcessError(128, args[0], b"", b"bad object")
+            return real_run(*args, **kwargs)
+
+        with patch.object(subprocess, "run", side_effect=fail_cat_file):
+            ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertEqual(set(self.ran()), {"header", "test_a", "test_unrelated"})
+        self.assertIn("FAIL: test_value (test_a.T.test_value)", out)
+
+    def test_malformed_multiline_imports_ignore_continuations_and_keep_header_matches(
+            self):
+        (self.wt / "tests/test_a.py").unlink()
+        for name, source in (
+            ("test_00_backslash_close", "from pkg import (\n    a,\n    \\)\n"),
+            ("test_00_extra_close", "from pkg import (\n    a,\n))\n"),
+            ("test_00_missing_comma", "from pkg import (\n    a b,\n)\n"),
+            ("test_00_dangling_as", "from pkg import (\n    a as,\n)\n"),
+            ("test_00_trailing_backslash", "from pkg import (\n    a,\n) \\\nx = 1\n"),
+        ):
+            self.write(f"tests/{name}.py", source)
+        self.add_test("test_valid_cont", "a", label="valid_cont", import_stmt=(
+            "from pkg import (\n    b, \\\n    a as a,\n); X = 1"))
+        self.onto_main()
+        self.change_a("1  # touched")
+        ok, out = self.gate()
+        self.assertTrue(ok, out)
+        self.assertEqual(self.ran(), ["test_unrelated", "valid_cont"])
+
+        (self.wt / "tests/test_valid_cont.py").unlink()
+        for stale in ("test_00_backslash_close", "test_00_extra_close",
+                      "test_00_missing_comma", "test_00_dangling_as",
+                      "test_00_trailing_backslash"):
+            (self.wt / f"tests/{stale}.py").unlink()
+        self.write("tests/test_a.py", "from pkg import (a,\n    b,\n    \\)\n")
+        self.onto_main()
+        self.change_a("1  # header kept")
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+        self.assertIn("SyntaxError", out)
+
+    def test_unicode_alias_rules_accept_combining_marks_and_skip_invalid_identifiers(
+            self):
+        self.write("pkg/__init__.py", "from\u0301 = 1\n")
+        self.write("tests/test_00_invalid_alias.py", (
+            "from pkg import (\n    a as b\u00b2,\n)\n"))
+        self.add_test("test_a", "a\u0301", import_stmt=(
+            "from pkg import (\n    from\u0301,\n    a as a\u0301,\n)"))
+        self.onto_main()
+        self.change_a(2)
+
+        real_generate_tokens = tokenize.generate_tokens
+
+        def py311_combining_split(readline):
+            for tok in real_generate_tokens(readline):
+                if tok.type == tokenize.NAME and "\u0301" in tok.string:
+                    head, _, tail = tok.string.partition("\u0301")
+                    line, col = tok.start
+                    yield tokenize.TokenInfo(
+                        tokenize.NAME, head, (line, col),
+                        (line, col + len(head)), tok.line)
+                    yield tokenize.TokenInfo(
+                        tokenize.ERRORTOKEN, "\u0301" + tail,
+                        (line, col + len(head)), tok.end, tok.line)
+                else:
+                    yield tok
+
+        with patch.object(tokenize, "generate_tokens",
+                          side_effect=py311_combining_split):
+            ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertEqual(set(self.ran()), {"test_a", "test_unrelated"})
+        self.assertIn("FAILED: tests/test_a.py imports a changed module", out)
+        self.assertIn("FAIL: test_value (test_a.T.test_value)", out)
+        self.assertNotIn("test_00_invalid_alias", out)
 
 
 class MergeLockTests(unittest.TestCase):

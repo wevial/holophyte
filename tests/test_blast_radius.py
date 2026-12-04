@@ -143,6 +143,59 @@ class FanInTests(unittest.TestCase):
         self.assertEqual((found.tier, sources(found)), ("medium", ["fan-in"]))
         self.assertIn("src/pkg/core.py has 10 importers", found.reasons[0])
 
+    def test_semicolon_separated_imports_scan_line_prefix_linearly(self):
+        import tokenize
+        from unittest.mock import patch
+
+        from holophyte.review import blast_radius
+
+        class CountingStr(str):
+            def __new__(cls, text):
+                obj = super().__new__(cls, text)
+                obj.scanned = 0
+                return obj
+
+            def __getitem__(self, key):
+                result = super().__getitem__(key)
+                self.scanned += len(result) if isinstance(key, slice) else 1
+                return result
+
+            def lstrip(self, *args):
+                self.scanned += len(self)
+                return super().lstrip(*args)
+
+            def strip(self, *args):
+                self.scanned += len(self)
+                return super().strip(*args)
+
+        long_line = "import x; " * 400 + "\n"
+        repo = Repository(self, {
+            "pkg/__init__.py": "",
+            "pkg/core.py": "VALUE = 1\n",
+            "users/u0.py": "from pkg import (\n    core,\n)\n" + long_line,
+        })
+        sha = repo.candidate("pkg/core.py")
+        real_generate_tokens = tokenize.generate_tokens
+        observed = []
+
+        def counting_tokens(readline):
+            wrapped = {}
+            for tok in real_generate_tokens(readline):
+                line = wrapped.get(tok.start[0])
+                if line is None:
+                    line = CountingStr(tok.line)
+                    wrapped[tok.start[0]] = line
+                    if tok.line == long_line:
+                        observed.append(line)
+                yield tok._replace(line=line)
+
+        with patch.object(tokenize, "generate_tokens",
+                          side_effect=counting_tokens):
+            found = blast_radius.importers(repo.root, sha, {"pkg.core": "pkg/core.py"})
+        self.assertEqual(found, {"pkg/core.py": {"users/u0.py"}})
+        self.assertEqual(len(observed), 1)
+        self.assertLess(observed[0].scanned, len(long_line) * 4)
+
 
 class RaisingTests(unittest.TestCase):
     def test_the_ticket_field_raises_a_readme_change_to_high(self):
