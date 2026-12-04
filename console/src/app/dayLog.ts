@@ -9,7 +9,6 @@ import { OriginContext, PollDepsContext } from "./scope";
 export type Preset = DayLogPrefs["preset"];
 export type DayLogFilter = DayLogPrefs;
 export type MergedRows = NonNullable<Prefs["merged_rows"]>;
-export const DEFAULT_MERGED_ROWS: MergedRows = 10;
 
 const item = (id: string, label: string, highlight = false) => ({ id, label, highlight });
 
@@ -263,7 +262,7 @@ export function useDayLogFilter(): { filter: DayLogFilter; setFilter: (next: Day
  *  origin daemon's `/prefs`, 10 when none is saved or the read fails. */
 export function useMergedRows(): { mergedRows: MergedRows; setMergedRows: (next: MergedRows) => void } {
   const { data, save } = usePrefs();
-  return { mergedRows: data?.merged_rows ?? DEFAULT_MERGED_ROWS, setMergedRows: (next) => save({ merged_rows: next }, "Merged rows") };
+  return { mergedRows: data?.merged_rows ?? 10, setMergedRows: (next) => save({ merged_rows: next }, "Merged rows") };
 }
 
 const PALETTE = ["violet", "teal", "green", "blue"] as const;

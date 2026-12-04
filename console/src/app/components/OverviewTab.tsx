@@ -32,17 +32,15 @@ export function OverviewTab() {
     saved.setMergedRows(next);
   };
   return (
-    <div>
-      <div className="grid gap-x-3 gap-y-3 py-4 min-[860px]:grid-cols-[128px_minmax(0,1fr)]">
-        <div className="flex items-center gap-1 self-start pt-0.5">
-          <h3 id="overview-merged-rows" className="flex min-h-7 items-center gap-2 font-sans text-[14px] font-semibold text-ink">
-            <span className="text-ink-2"><RowsGlyph /></span>Merged rows
-          </h3>
-        </div>
-        <div className="min-w-0">
-          <p id="overview-merged-rows-help" className="mb-3 font-sans text-[13px] text-ink-3">How many merged rows the Overview lists at a time.</p>
-          <Segmented label="Merged rows" options={MERGED_ROWS} value={String(value) as Choice} onPick={pick} describedBy="overview-merged-rows-help" />
-        </div>
+    <div className="grid gap-x-3 gap-y-3 py-4 min-[860px]:grid-cols-[128px_minmax(0,1fr)]">
+      <div className="flex items-center gap-1 self-start pt-0.5">
+        <h3 id="overview-merged-rows" className="flex min-h-7 items-center gap-2 font-sans text-[14px] font-semibold text-ink">
+          <span className="text-ink-2"><RowsGlyph /></span>Merged rows
+        </h3>
+      </div>
+      <div className="min-w-0">
+        <p id="overview-merged-rows-help" className="mb-3 font-sans text-[13px] text-ink-3">How many merged rows the Overview lists at a time.</p>
+        <Segmented label="Merged rows" options={MERGED_ROWS} value={String(value) as Choice} onPick={pick} describedBy="overview-merged-rows-help" />
       </div>
     </div>
   );

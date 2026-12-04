@@ -32,7 +32,7 @@ function fleet(
   configFetch: Fetch = async () => config(),
   dayLog: DayLogPrefs | null = null,
   configEdit = false,
-  prefs: { mergedRows?: MergedRows | null; get?: () => Response; put?: () => Response } = {},
+  prefs: { mergedRows?: MergedRows; get?: () => Response; put?: () => Response } = {},
 ) {
   const puts: { body: unknown; authorization: string | null }[] = [];
   const status = (project: string, host: string): Status => ({ ...working, runs: [], project: `/srv/${project}`, host, config_edit: configEdit, admission: project === "relos" ? "held" : "enabled" });
