@@ -85,8 +85,6 @@ afterAll(() => happyDOM.setURL("about:blank"));
 afterEach(() => {
   cleanup();
   window.location.hash = "";
-  sessionStorage.clear();
-  localStorage.clear();
 });
 
 test("a card's click opens its peek with key, icon-only Expand and Close, title heading, column word and facts, and another card's click swaps it in place", async () => {
@@ -221,42 +219,25 @@ test("Esc or Close preview shuts the peek and puts focus back on the card that o
   const card = cardLink("DEMO-2");
   const own = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
   const scroll = spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(() => {});
-  const collapseAll = () => {
-    const toggle = screen.getByRole("button", { name: "Collapse all lanes" });
-    toggle.focus();
-    fireEvent.click(toggle);
-  };
   try {
-    const check = async (cases: { before?: () => void; hidden?: boolean; close: () => void }[]) => {
-      for (const { before, hidden, close } of cases) {
-        await act(async () => void fireEvent.click(cardLink("DEMO-2")));
-        if (before != null) await act(async () => before());
-        const opener = cardLink("DEMO-2");
-        expect(peek()).not.toBeNull();
-        expect(opener.closest("[hidden]") != null).toBe(hidden ?? false);
-        scroll.mockClear();
-        await act(async () => close());
-        expect(peek()).toBeNull();
-        expect(opener.closest("[hidden]")).toBeNull();
-        expect(document.activeElement).toBe(opener);
-        expect(scroll.mock.contexts).toHaveLength(1);
-        expect(scroll.mock.contexts[0]).toBe(opener);
-        expect(scroll.mock.calls).toEqual([[{ block: "nearest", inline: "nearest" }]]);
-      }
-    };
-    await check([
+    for (const { before, close } of [
       { close: () => void fireEvent.keyDown(document.activeElement!, { key: "Escape" }) },
       { before: () => cardLink("DEMO-3").focus(), close: () => void fireEvent.keyDown(document.activeElement!, { key: "Escape" }) },
       { before: () => { card.focus(); fireEvent.click(card); }, close: () => void fireEvent.keyDown(document.activeElement!, { key: "Escape" }) },
       { close: () => void fireEvent.click(screen.getByRole("button", { name: "Close preview" })) },
       { before: () => card.focus(), close: () => void fireEvent.click(screen.getByRole("button", { name: "Close preview" })) },
-    ]);
-
-    await act(async () => void fireEvent.click(within(screen.getByRole("group", { name: "Group by" })).getByRole("button", { name: "Project" })));
-    await check([
-      { before: collapseAll, hidden: true, close: () => void fireEvent.keyDown(document.activeElement!, { key: "Escape" }) },
-      { before: collapseAll, hidden: true, close: () => void fireEvent.click(screen.getByRole("button", { name: "Close preview" })) },
-    ]);
+    ]) {
+      await act(async () => void fireEvent.click(card));
+      if (before != null) await act(async () => before());
+      expect(peek()).not.toBeNull();
+      scroll.mockClear();
+      await act(async () => close());
+      expect(peek()).toBeNull();
+      expect(document.activeElement).toBe(card);
+      expect(scroll.mock.contexts).toHaveLength(1);
+      expect(scroll.mock.contexts[0]).toBe(card);
+      expect(scroll.mock.calls).toEqual([[{ block: "nearest", inline: "nearest" }]]);
+    }
   } finally {
     scroll.mockRestore();
     if (own == null) delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView;

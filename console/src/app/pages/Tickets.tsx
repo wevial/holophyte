@@ -3,7 +3,7 @@ import { useNavigate, useSearch } from "@tanstack/react-router";
 import { projectName } from "../../lib/derive";
 import { Btn } from "../components/Btn";
 import { PageHeader } from "../components/PageHeader";
-import { cardElementId, scrollCardIntoView } from "../components/BoardCard";
+import { cardElementId, isFocusVisible, scrollCardIntoView } from "../components/BoardCard";
 import { BoardLane, GRID, LaneGrid } from "../components/BoardLane";
 import { GroupBy, readGroup, writeGroup } from "../components/GroupBy";
 import { FilterSelect, SearchField } from "../components/ListFilters";
@@ -59,8 +59,9 @@ function focusOpener(id: string) {
   if (target == null) return;
   const alreadyFocused = document.activeElement === target;
   target.focus();
-  // Focusing an already-focused element fires no focus event, so scroll explicitly.
-  if (alreadyFocused && target.closest("[data-board-scroll]") != null) scrollCardIntoView(target);
+  if (document.activeElement !== target || target.closest("[data-board-scroll]") == null) return;
+  // Already-focused or non-focus-visible openers skip scroll in onFocus, so scroll explicitly.
+  if (alreadyFocused || !isFocusVisible(target)) scrollCardIntoView(target);
 }
 
 export function Tickets() {
