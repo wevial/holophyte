@@ -38,6 +38,7 @@ from retire_fixture import (  # noqa: E402
     RETIRE_VERIFY,
     SOUND_RETIRE,
     TRIMMED,
+    Files,
     RetireFixture,
 )
 from test_pipeline_checks import PausingCommit, check_table  # noqa: E402
@@ -78,6 +79,18 @@ class VerbatimCommit(Commit):
             ["git", "commit", "-q", "--cleanup=verbatim", "-F", "-"],
             cwd=cwd, input=self.message.encode("utf-8"), check=True)
         return f"committed {self.path}"
+
+
+class DetachedRetire(Files):
+    """A retire turn that detaches HEAD before making the retire commit."""
+
+    def __init__(self):
+        super().__init__(SOUND_RETIRE.message, SOUND_RETIRE.files)
+
+    def play(self, cwd, turn):
+        subprocess.run(["git", "checkout", "-q", "--detach", "HEAD"],
+                       cwd=cwd, check=True)
+        return super().play(cwd, turn)
 
 
 class LockDuringApprove(type(APPROVE)):
@@ -572,6 +585,40 @@ class RetireCheckTests(RetireFixture):
         self.assert_reverted("required checks moved HEAD")
         self.assertEqual(self.git("rev-parse", "main^2").strip(), self.approved)
         self.assertFalse((self.target / "extra.txt").exists())
+
+    def test_a_retire_turn_committing_on_detached_head_is_reverted(self):
+        self.retired(DetachedRetire(), config=TRIMMED)
+
+        self.assert_reverted("detached HEAD")
+        self.assertEqual(self.git("rev-parse", "main^2").strip(), self.approved)
+
+    def test_merge_gate_refuses_when_head_and_branch_diverge_before_verify(self):
+        wt = self.worktrees / "diverged"
+        self.git("worktree", "add", "-q", "-b", "diverged", str(wt), "main")
+        (wt / "test_copy.py").write_text("test_dropped\n")
+        self.git("add", "test_copy.py", cwd=wt)
+        self.git("commit", "-qm", "approved", cwd=wt)
+        approved = self.git("rev-parse", "HEAD", cwd=wt).strip()
+        self.git("checkout", "-q", "--detach", "HEAD", cwd=wt)
+        (wt / "test_copy.py").write_text("test_kept\n")
+        self.git("add", "test_copy.py", cwd=wt)
+        self.git("commit", "-qm", "detached", cwd=wt)
+        detached = self.git("rev-parse", "HEAD", cwd=wt).strip()
+        marker = self.db.parent / "verify-ran.flag"
+        self.configure(
+            UNTRIMMED
+            + '[verify]\nbefore_merge = ["! grep -q test_dropped test_copy.py"]\n')
+        verify_cmd = f"touch {shlex.quote(str(marker))}"
+
+        for gated, expected in ((approved, "HEAD"), (detached, "diverged")):
+            with self.subTest(gated=expected):
+                with self.assertRaises(gates.RunFailure) as raised:
+                    merge_gate._merge_gate(
+                        self.project, None, None, None, "KO-131", "iss-131",
+                        "diverged", wt, 60, gated, verify_cmd, [], "ticket", 5,
+                        sync_main=False, run_checks=False)
+                self.assertEqual(raised.exception.failure_kind, "verify")
+                self.assertFalse(marker.exists())
 
     def test_local_merge_without_required_checks_preserves_verify_then_clean(self):
         self.configure(
@@ -1095,6 +1142,87 @@ class PrGateCheckTests(MergeModeFixture):
                 github.push_branch(self.project, BRANCH, sha=bad)
 
         self.assertIsNone(self.pushed_branch_sha(bare))
+
+    def test_a_first_pr_push_refuses_a_ticket_edited_during_unchanged_head_checks(self):
+        bare, push_sh = self.bare_remote()
+        edited = self.db.parent / "ticket-edited.flag"
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\npr_quiet_sec = 0\n'
+            + check_table(
+                "gate_edit", "trim", [f"touch {shlex.quote(str(edited))}"],
+                "required", paths=["late.txt"]))
+        self.fake_route(push_sh=push_sh, states=[self.pr_state()])
+        provider = self.provider()
+        real_fetch = provider.fetch_task
+
+        def live_fetch(issue_id):
+            task = real_fetch(issue_id)
+            if task and edited.exists():
+                task["verify"] = "pytest -q"
+            return task
+
+        provider.fetch_task = live_fetch
+
+        self.loop(
+            Commit("work", path="app.txt"), REQUEST_CHANGES,
+            Commit("add late file", path="late.txt"), APPROVE, Idle(""),
+            provider=provider)
+
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("failed",)])
+        self.assertIsNone(self.pushed_branch_sha(bare))
+        self.assertEqual([v for kind, v in self.api_calls() if kind == "merge"],
+                         [])
+        [(failure_text,)] = self.read(
+            "SELECT text FROM ledger WHERE kind = 'failure'")
+        self.assertIn("MERGE REFUSED: the ticket drifted", failure_text)
+
+    def test_a_first_pr_push_aborts_a_ticket_canceled_during_unchanged_checks(self):
+        bare, push_sh = self.bare_remote()
+        canceled = self.db.parent / "ticket-canceled.flag"
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\npr_quiet_sec = 0\n'
+            + check_table(
+                "gate_cancel", "trim", [f"touch {shlex.quote(str(canceled))}"],
+                "required", paths=["late.txt"]))
+        self.fake_route(push_sh=push_sh, states=[self.pr_state()])
+
+        class StorePrProvider(StubProvider):
+            store_mode = True
+
+            def __init__(self, task):
+                super().__init__(task)
+                self.pushed_states = self.states
+                self.states = self.board_states
+
+            def board_states(self, identifiers):
+                state = ("canceled" if canceled.exists() else "open")
+                return {i: {"state": state, "name": state, "column": state}
+                        for i in identifiers}
+
+            def set_state(self, issue_id, state):
+                self.pushed_states.append((issue_id, state))
+
+            def listing(self):
+                return [dict(task, blocked_by=[]) for task in self.queue]
+
+        provider = StorePrProvider(dict(a_task(), body=self.BODY))
+
+        self.loop(
+            Commit("work", path="app.txt"), REQUEST_CHANGES,
+            Commit("add late file", path="late.txt"), APPROVE, Idle(""),
+            provider=provider)
+
+        self.assertEqual(self.read("SELECT outcome FROM runs"),
+                         [("abandoned",)])
+        self.assertIsNone(self.pushed_branch_sha(bare))
+        self.assertEqual([v for kind, v in self.api_calls() if kind == "merge"],
+                         [])
+        self.assertEqual(
+            self.read('SELECT source, "trigger" FROM interventions'
+                      " WHERE action = 'abort'"),
+            [("factory", "linear_cancelled")])
 
 
 if __name__ == "__main__":

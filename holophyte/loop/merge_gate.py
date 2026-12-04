@@ -298,6 +298,26 @@ def _head_refs(wt, branch):
             sh(["git", "rev-parse", f"refs/heads/{branch}"], wt))
 
 
+def _head_mismatch(before, expected, branch, label):
+    if before[1] != expected:
+        return (f"{branch} is at {before[1][:12]}, not gated"
+                f" {expected[:12]} before {label}")
+    if before[0] != expected:
+        return (f"HEAD is at {before[0][:12]}, not gated"
+                f" {expected[:12]} before {label}")
+    return None
+
+
+def _require_gate_head(conn, run_id, provider, task_id, branch, wt, synced,
+                       sha, label):
+    expected = sh(["git", "rev-parse", "--verify", f"{sha}^{{commit}}"], wt)
+    before = _head_refs(wt, branch)
+    if mismatch := _head_mismatch(before, expected, branch, label):
+        _fail_gate_verify(conn, run_id, provider, task_id, branch, wt, synced,
+                          before[1], label, mismatch)
+    return before
+
+
 def _head_drift(before, after, branch, label):
     if after[1] != before[1]:
         return (f"{label} changed {branch} from {before[1][:12]}"
@@ -310,7 +330,8 @@ def _head_drift(before, after, branch, label):
 
 def _verify_at_gate(project, conn, run_id, provider, task_id, branch, wt,
                     beat_s, verify_cmd, contracts, synced, sha):
-    before = _head_refs(wt, branch)
+    before = _require_gate_head(conn, run_id, provider, task_id, branch, wt,
+                                synced, sha, "verify")
     with heartbeat_while(conn, run_id, beat_s):
         ok, out = run_verify(verify_cmd, wt, contracts,
                              verify_config(project).timeout_sec, conn=conn,
@@ -330,11 +351,40 @@ def _verify_at_gate(project, conn, run_id, provider, task_id, branch, wt,
     return ok, out
 
 
+def _check_contract_at_gate(conn, run_id, provider, task_id, issue_id, branch,
+                            sha):
+    # A body edited since the claim is a contract this candidate never answered.
+    store_mode = getattr(provider, "store_mode", False) is True
+    if store_mode:
+        _end_if_canceled(conn, run_id, provider, task_id)
+    drift, live = merge_drift(conn, run_id, provider, issue_id)
+    if drift and store_mode:
+        _requeue_drift(conn, run_id, provider, task_id, live, drift, branch,
+                       sha)
+    if drift:
+        warn_on_run(conn, run_id,
+                    f"{task_id} changed while the run was working "
+                    f"({', '.join(drift)}); not merging {branch} at {sha} — "
+                    "the candidate answers the ticket as it was claimed, not "
+                    "as it now reads")
+        ledger(conn, run_id, task_id, "failure",
+               "MERGE REFUSED: the ticket drifted from the contract "
+               f"this run was claimed under ({', '.join(drift)}). "
+               f"Branch {branch} preserved at {sha}. Work it again "
+               "against the body as it now reads, or restore the "
+               "body the run was claimed under.", provider)
+        raise RunFailure(f"ticket drifted from the claimed contract"
+                         f" ({', '.join(drift)}); branch {branch} preserved"
+                         f" at {sha[:12]}")
+
+
 def _gate(project, conn, run_id, provider, task_id, issue_id, branch, wt,
           beat_s, sha, verify_cmd, contracts, ticket, budget_min, sync_main,
           run_checks):
     verify_cmd = adopted_verify(conn, run_id, verify_cmd)
     set_phase(conn, run_id, "merge_gate", "pre-merge verify, then the autonomy gate")
+    _require_gate_head(conn, run_id, provider, task_id, branch, wt, False, sha,
+                       "verify")
     reviewed, shared = sha, None
     if sync_main:
         shared = shared_files(conn, run_id, wt, sha)
@@ -364,30 +414,8 @@ def _gate(project, conn, run_id, provider, task_id, issue_id, branch, wt,
     if run_checks:
         _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
                      beat_s, synced, sha)
-
-    # A body edited since the claim is a contract this candidate never answered.
-    store_mode = getattr(provider, "store_mode", False) is True
-    if store_mode:
-        _end_if_canceled(conn, run_id, provider, task_id)
-    drift, live = merge_drift(conn, run_id, provider, issue_id)
-    if drift and store_mode:
-        _requeue_drift(conn, run_id, provider, task_id, live, drift, branch,
-                       sha)
-    if drift:
-        warn_on_run(conn, run_id,
-                    f"{task_id} changed while the run was working "
-                    f"({', '.join(drift)}); not merging {branch} at {sha} — "
-                    "the candidate answers the ticket as it was claimed, not "
-                    "as it now reads")
-        ledger(conn, run_id, task_id, "failure",
-               "MERGE REFUSED: the ticket drifted from the contract "
-               f"this run was claimed under ({', '.join(drift)}). "
-               f"Branch {branch} preserved at {sha}. Work it again "
-               "against the body as it now reads, or restore the "
-               "body the run was claimed under.", provider)
-        raise RunFailure(f"ticket drifted from the claimed contract"
-                         f" ({', '.join(drift)}); branch {branch} preserved"
-                         f" at {sha[:12]}")
+    _check_contract_at_gate(conn, run_id, provider, task_id, issue_id, branch,
+                            sha)
     return ok, sha
 
 
@@ -460,11 +488,14 @@ def _gate_pr_under_lock(project, conn, run_id, provider, task_id, issue_id,
                                      sync_main=False)
                 gated = sha
             elif gated != sha:
-                _gate_attempt(
-                    conn, run_id, sha, wt,
-                    lambda: (_gate_checks(project, conn, run_id, provider,
-                                          task_id, branch, wt, beat_s, False,
-                                          sha), sha))
+                def check_unchanged():
+                    _gate_checks(project, conn, run_id, provider, task_id,
+                                 branch, wt, beat_s, False, sha)
+                    _check_contract_at_gate(conn, run_id, provider, task_id,
+                                            issue_id, branch, sha)
+                    return True, sha
+
+                _gate_attempt(conn, run_id, sha, wt, check_unchanged)
                 gated = sha
             fresh = tuple(dict.fromkeys((*notes, *private_texts(conn, run_id))))
             if fresh == notes:
@@ -489,7 +520,8 @@ def _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
                  beat_s, synced, sha):
     if not _has_required_checks(project, conn, run_id):
         return
-    before = _head_refs(wt, branch)
+    before = _require_gate_head(conn, run_id, provider, task_id, branch, wt,
+                                synced, sha, "required checks")
     findings, incomplete = [], []
     done = record.checks_guarded(conn, run_id, lambda: findings.extend(
         checks.run_required(project, conn, run_id, beat_s, wt,

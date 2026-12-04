@@ -112,18 +112,18 @@ def retire(project, conn, run_id, beat_s, wt, base_sha, sha, ticket,
         commands=_commands_brief(project, verify_cmd).strip())
     out, reason = _turn(project, conn, run_id, beat_s, wt, config.budget_min,
                         goal)
-    _land(wt, _below_swept_wip(wt, sha), untracked)
-    head = _head(wt)
-    if not reason and not _commits(wt, sha) and head == sha:
-        record("nothing", None, out=out)
-        return sha
-    green = partial(_retire_green, project, conn, run_id, beat_s, wt, base_sha,
-                    head, verify_cmd, contracts)
-    reason = reason or _unsound(wt, base, sha, head, ticket, candidates, green)
+    reason = reason or _branch_drift(wt, ref)
+    if not reason:
+        _land(wt, _below_swept_wip(wt, sha), untracked)
+        head = _head(wt)
+        if not _commits(wt, sha) and head == sha:
+            record("nothing", None, out=out)
+            return sha
+        green = partial(_retire_green, project, conn, run_id, beat_s, wt,
+                        base_sha, head, verify_cmd, contracts)
+        reason = _unsound(wt, base, sha, head, ticket, candidates, green)
     if reason:
-        if ref and _symbolic_head(wt) != ref:
-            sh(["git", "symbolic-ref", "HEAD", ref], cwd=wt)
-        _land(wt, sha, untracked)
+        _restore_branch(wt, ref, sha, untracked)
         record("reverted", reason, out=out)
         return sha
     record("kept", None, retired=_retired(wt, sha, head), final=head, out=out)
@@ -252,6 +252,23 @@ def _unsound(wt, base, sha, head, ticket, candidates, green):
 def _symbolic_head(wt):
     return subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=wt,
                           capture_output=True, text=True).stdout.strip()
+
+
+def _branch_drift(wt, ref):
+    current = _symbolic_head(wt)
+    if not ref:
+        return None if not current else f"the turn switched HEAD to {current}"
+    if current == ref:
+        return None
+    if not current:
+        return f"the turn detached HEAD from {ref}"
+    return f"the turn switched HEAD from {ref} to {current}"
+
+
+def _restore_branch(wt, ref, sha, untracked):
+    if ref and _symbolic_head(wt) != ref:
+        sh(["git", "symbolic-ref", "HEAD", ref], cwd=wt)
+    _land(wt, sha, untracked)
 
 
 def _ref_state(wt):
