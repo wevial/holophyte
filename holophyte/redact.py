@@ -390,8 +390,7 @@ def register_values(values):
         return
     scope = _project_scope.get()
     with _environment_lock:
-        new = (normalized - _held_values.get()
-               - frozenset(_held_counts) - frozenset(_process_held_counts))
+        new = normalized.difference(_held_counts, _process_held_counts)
         if not new:
             return
         if scope is not None:
@@ -453,8 +452,7 @@ def known_secrets(document, environ=None):
     scope = _project_scope.get()
     with _environment_lock:
         shared = _environment_values | frozenset(_process_held_counts)
-        scoped = (frozenset(_project_values.get(scope, ()))
-                  if scope is not None else frozenset())
+        scoped = frozenset(_project_values.get(scope, ()))
         own_held = patterns & frozenset(_held_counts)
     return (frozenset(v for v in values if v.strip())
             | shared | scoped | _held_values.get() | own_held)
