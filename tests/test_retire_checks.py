@@ -19,6 +19,7 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
+from babysit_fixture import ConflictingMainHelpers  # noqa: E402
 from fake_agent import (  # noqa: E402 - after the sys.path insert
     APPROVE,
     REQUEST_CHANGES,
@@ -700,7 +701,7 @@ class RetireCheckTests(RetireFixture):
         return fake, buf.getvalue()
 
 
-class PrGateCheckTests(MergeModeFixture):
+class PrGateCheckTests(ConflictingMainHelpers, MergeModeFixture):
     def bare_remote(self):
         bare = Path(self.enterContext(tempfile.TemporaryDirectory())) / "origin.git"
         subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
@@ -716,11 +717,22 @@ class PrGateCheckTests(MergeModeFixture):
             capture_output=True, text=True)
         return result.stdout.strip() if result.returncode == 0 else None
 
-    def stage_attempts(self, stage_id):
+    def stage_attempts(self, stage_id, run_id=None):
+        where = f" AND runId = {int(run_id)}" if run_id is not None else ""
         return [(sha, outcome, edge, json.loads(detail))
                 for sha, outcome, edge, detail in self.read(
                     "SELECT inputSha, outcome, edge, detail FROM stageAttempts"
-                    f" WHERE stageId = '{stage_id}' ORDER BY id")]
+                    f" WHERE stageId = '{stage_id}'{where} ORDER BY id")]
+
+    def move_remote_main(self, path, body):
+        test = self
+
+        class MoveRemoteMain(Idle):
+            def play(self, cwd, turn):
+                test.remote_main(path, body)
+                return super().play(cwd, turn)
+
+        return MoveRemoteMain("")
 
     def test_a_first_pr_push_checks_the_head_after_capture_cleanup(self):
         bare, push_sh = self.bare_remote()
@@ -1307,9 +1319,24 @@ class PrGateCheckTests(MergeModeFixture):
                       " WHERE action = 'abort'"),
             [("factory", "linear_cancelled")])
 
-    def test_approving_a_parked_pr_runs_required_checks_and_blocks_failure(self):
+    def approve_parked_pr(self, before_approve=None):
         import holophyte.cli.operator
 
+        self.fake_route(states=[self.pr_state()])
+        self.loop(Commit("work", path="app.txt"), APPROVE, Idle(""),
+                  provider=self.provider())
+        approved = self.git("rev-parse", f"refs/heads/{BRANCH}").strip()
+        if before_approve is not None:
+            before_approve()
+        for path in self.api_dir.iterdir():
+            path.unlink()
+        self.serve(self.pr_state(head=approved, review="APPROVED"))
+        holophyte.cli.operator.approve(self.project, "KO-131", "looks fine",
+                                       out=io.StringIO())
+        self.loop(provider=self.provider())
+        return approved
+
+    def test_approving_a_parked_pr_runs_required_checks_and_blocks_failure(self):
         marker = self.db.parent / "gate-check-fail.flag"
         self.configure(
             UNTRIMMED
@@ -1317,18 +1344,7 @@ class PrGateCheckTests(MergeModeFixture):
             + check_table("gate_check", "implement",
                           [f"test ! -e {shlex.quote(str(marker))}"],
                           "required"))
-        self.fake_route(states=[self.pr_state()])
-        self.loop(Commit("work", path="app.txt"), APPROVE, Idle(""),
-                  provider=self.provider())
-        approved = self.git("rev-parse", f"refs/heads/{BRANCH}").strip()
-        marker.write_text("fail\n")
-        for path in self.api_dir.iterdir():
-            path.unlink()
-        self.serve(self.pr_state(head=approved, review="APPROVED"))
-        holophyte.cli.operator.approve(self.project, "KO-131", "looks fine",
-                                       out=io.StringIO())
-
-        self.loop(provider=self.provider())
+        approved = self.approve_parked_pr(lambda: marker.write_text("fail\n"))
 
         self.assertEqual(
             self.read("SELECT outcome, failureKind, mergeSha FROM runs"
@@ -1336,11 +1352,7 @@ class PrGateCheckTests(MergeModeFixture):
             [("failed", "verify", None)])
         self.assertEqual([v for kind, v in self.api_calls() if kind == "merge"],
                          [])
-        run2_attempts = [
-            (sha, outcome, edge, json.loads(detail))
-            for sha, outcome, edge, detail in self.read(
-                "SELECT inputSha, outcome, edge, detail FROM stageAttempts"
-                " WHERE runId = 2 AND stageId = 'gate_check' ORDER BY id")]
+        run2_attempts = self.stage_attempts("gate_check", run_id=2)
         self.assertEqual(len(run2_attempts), 1)
         self.assertEqual(run2_attempts[0][:3], (approved, "fail", "on_fail"))
         self.assertTrue(run2_attempts[0][3]["gate"])
@@ -1349,41 +1361,23 @@ class PrGateCheckTests(MergeModeFixture):
         self.assertIn("gate_check", failure_text)
 
     def test_approving_a_parked_pr_runs_required_checks_before_merging(self):
-        import holophyte.cli.operator
-
         self.configure(
             UNTRIMMED
             + '[merge]\nmode = "pr"\napprove = "human"\npr_quiet_sec = 0\n'
             + check_table("gate_check", "implement", ["true"], "required"))
-        self.fake_route(states=[self.pr_state()])
-        self.loop(Commit("work", path="app.txt"), APPROVE, Idle(""),
-                  provider=self.provider())
-        approved = self.git("rev-parse", f"refs/heads/{BRANCH}").strip()
-        for path in self.api_dir.iterdir():
-            path.unlink()
-        self.serve(self.pr_state(head=approved, review="APPROVED"))
-        holophyte.cli.operator.approve(self.project, "KO-131", "looks fine",
-                                       out=io.StringIO())
-
-        self.loop(provider=self.provider())
+        approved = self.approve_parked_pr()
 
         self.assertEqual(
             self.read("SELECT outcome, mergeSha FROM runs WHERE id = 2"),
             [("merged", self.MERGE_SHA)])
         self.assertEqual([v["sha"] for kind, v in self.api_calls()
                           if kind == "merge"], [approved])
-        run2_attempts = [
-            (sha, outcome, edge, json.loads(detail))
-            for sha, outcome, edge, detail in self.read(
-                "SELECT inputSha, outcome, edge, detail FROM stageAttempts"
-                " WHERE runId = 2 AND stageId = 'gate_check' ORDER BY id")]
+        run2_attempts = self.stage_attempts("gate_check", run_id=2)
         self.assertEqual(len(run2_attempts), 1)
         self.assertEqual(run2_attempts[0][:3], (approved, "pass", "next"))
         self.assertTrue(run2_attempts[0][3]["gate"])
 
     def test_approving_a_parked_pr_holds_the_merge_lock_during_required_checks(self):
-        import holophyte.cli.operator
-
         lock = gates.merge_lock_path(self.project)
         marker = self.db.parent / "approval-run.flag"
         self.configure(
@@ -1394,29 +1388,15 @@ class PrGateCheckTests(MergeModeFixture):
                 [f"test ! -e {shlex.quote(str(marker))}"
                  f" || test -e {shlex.quote(str(lock))}"],
                 "required"))
-        self.fake_route(states=[self.pr_state()])
-        self.loop(Commit("work", path="app.txt"), APPROVE, Idle(""),
-                  provider=self.provider())
-        approved = self.git("rev-parse", f"refs/heads/{BRANCH}").strip()
-        marker.write_text("require lock\n")
-        for path in self.api_dir.iterdir():
-            path.unlink()
-        self.serve(self.pr_state(head=approved, review="APPROVED"))
-        holophyte.cli.operator.approve(self.project, "KO-131", "looks fine",
-                                       out=io.StringIO())
-
-        self.loop(provider=self.provider())
+        approved = self.approve_parked_pr(
+            lambda: marker.write_text("require lock\n"))
 
         self.assertEqual(
             self.read("SELECT outcome, mergeSha FROM runs WHERE id = 2"),
             [("merged", self.MERGE_SHA)])
         self.assertEqual([v["sha"] for kind, v in self.api_calls()
                           if kind == "merge"], [approved])
-        run2_attempts = [
-            (sha, outcome, edge, json.loads(detail))
-            for sha, outcome, edge, detail in self.read(
-                "SELECT inputSha, outcome, edge, detail FROM stageAttempts"
-                " WHERE runId = 2 AND stageId = 'locked_gate' ORDER BY id")]
+        run2_attempts = self.stage_attempts("locked_gate", run_id=2)
         self.assertEqual(len(run2_attempts), 1)
         self.assertEqual(run2_attempts[0][:3], (approved, "pass", "next"))
         self.assertTrue(run2_attempts[0][3]["gate"])
@@ -1444,6 +1424,61 @@ class PrGateCheckTests(MergeModeFixture):
         self.assertEqual([v["sha"] for kind, v in self.api_calls()
                           if kind == "merge"], [fixed])
         self.assertEqual(gates.read_merge_lock(lock)[0], 7)
+
+    def test_a_clean_pr_refresh_failing_a_required_check_blocks_merge(self):
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "auto"\npr_quiet_sec = 0\n'
+            + check_table(
+                "combined_lint", "implement",
+                ["! (test -f from_main.txt && test -f app.txt)"], "required"))
+        self.fake_route(states=[self.pr_state(mergeable="CONFLICTING"),
+                                self.pr_state()])
+
+        self.loop(Commit("work", path="app.txt"), APPROVE,
+                  self.move_remote_main("from_main.txt", "from main\n"),
+                  provider=self.provider())
+
+        self.assertEqual(
+            self.read("SELECT outcome, failureKind, mergeSha FROM runs"),
+            [("failed", "verify", None)])
+        self.assertEqual([v for kind, v in self.api_calls() if kind == "merge"],
+                         [])
+        original, refreshed = [sha for _, sha in self.pushed()]
+        self.assertNotEqual(refreshed, original)
+        attempts = self.stage_attempts("combined_lint")
+        self.assertEqual(attempts[0][:3], (original, "pass", "next"))
+        self.assertEqual(attempts[-1][:3], (refreshed, "fail", "on_fail"))
+        self.assertTrue(attempts[-1][3]["gate"])
+        [(failure_text,)] = self.read(
+            "SELECT text FROM ledger WHERE kind = 'failure'")
+        self.assertIn("combined_lint", failure_text)
+
+    def test_a_clean_pr_refresh_runs_required_checks_under_the_merge_lock(self):
+        lock = gates.merge_lock_path(self.project)
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "auto"\npr_quiet_sec = 0\n'
+            + check_table(
+                "locked_refresh", "implement",
+                [f"test ! -f from_main.txt || test -e {shlex.quote(str(lock))}"],
+                "required"))
+        self.fake_route(states=[self.pr_state(), self.pr_state()])
+
+        self.loop(Commit("work", path="app.txt"), APPROVE,
+                  self.move_remote_main("from_main.txt", "from main\n"),
+                  provider=self.provider())
+
+        self.assertEqual(self.read("SELECT outcome, mergeSha FROM runs"),
+                         [("merged", self.MERGE_SHA)])
+        original, refreshed = [sha for _, sha in self.pushed()]
+        self.assertNotEqual(refreshed, original)
+        self.assertEqual([v["sha"] for kind, v in self.api_calls()
+                          if kind == "merge"], [refreshed])
+        attempts = self.stage_attempts("locked_refresh")
+        self.assertEqual(attempts[0][:3], (original, "pass", "next"))
+        self.assertEqual(attempts[-1][:3], (refreshed, "pass", "next"))
+        self.assertTrue(attempts[-1][3]["gate"])
 
 
 if __name__ == "__main__":

@@ -16,9 +16,9 @@ SUBJECT = "Retrigger missing checks: "
 class Retrigger:
     """Pushed on the babysitter's own push path, so later pushes fast-forward."""
 
-    def __init__(self, run, beat_s, pull, sha, reviewed):
+    def __init__(self, run, beat_s, pull, sha, reviewed, verified=None):
         self.run, self.beat_s, self.pull = run, beat_s, pull
-        self.sha, self.reviewed = sha, reviewed
+        self.sha, self.reviewed, self.verified = sha, reviewed, verified
 
     def __call__(self, names):
         run = self.run
@@ -41,6 +41,8 @@ class Retrigger:
               f" ({listed}); pushed empty commit {sha[:12]} to retrigger them")
         if self.reviewed == self.sha:
             self.reviewed = sha
+        if sha != self.sha:
+            self.verified = None
         self.sha = sha
         return _just_pushed_state(
             run.project, run.conn, run.run_id, run.provider, run.task_id,

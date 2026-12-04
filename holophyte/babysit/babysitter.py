@@ -241,13 +241,19 @@ def _babysit(run, *args, **kwargs):
     return result.merge_sha if legacy else result
 
 
-def _resettle(run, sha, beat_s, pull, state, reviewed, refreshes, **kw):
-    if state.mergeable != "CONFLICTING":
-        return sha, None, reviewed, refreshes
-    sha, pushed_state, reviewed = _merge_origin_main(
+def _refresh_branch(run, sha, beat_s, pull, reviewed, verified, refreshes, **kw):
+    merged, pushed_state, reviewed = _merge_origin_main(
         run.project, run.conn, run.run_id, run.provider, run.task_id, run.branch,
         run.wt, sha, beat_s, pull, run.budget_min, reviewed=reviewed, **kw)
-    return sha, pushed_state, reviewed, refreshes + 1
+    kept = verified if merged == sha else None
+    return merged, pushed_state, reviewed, kept, refreshes + 1
+
+
+def _resettle(run, sha, beat_s, pull, state, reviewed, verified, refreshes, **kw):
+    if state.mergeable != "CONFLICTING":
+        return sha, None, reviewed, verified, refreshes
+    return _refresh_branch(run, sha, beat_s, pull, reviewed, verified,
+                           refreshes, **kw)
 
 
 def _pull_of(url, branch, sha):
@@ -282,13 +288,13 @@ def _babysit_pass(run, beat_s, ticket, verify_cmd, contracts, criteria=(),
     while pass_no < merge.pr_rounds and refreshes < merge.pr_main_refreshes:
         pass_no += 1
         stop_if_requested(conn, run_id, "merge_gate")
-        retrigger = Retrigger(run, beat_s, pull, sha, reviewed)
+        retrigger = Retrigger(run, beat_s, pull, sha, reviewed, verified)
         state = _settled_or_park(
             project, conn, run_id, beat_s, pull, pushed_state, provider,
             task_id, branch, sha, reviewed, refresh, retrigger,
             park_ci=sha == run.sha and not check_fix.reran,
             approval=approved_sha if approved else None)
-        sha, reviewed = retrigger.sha, retrigger.reviewed
+        sha, reviewed, verified = retrigger.sha, retrigger.reviewed, retrigger.verified
         pushed_state = None
         ticket = maintainer_notes.amended_ticket(conn, run_id, contract, url)
         stop_if_requested(conn, run_id, "merge_gate")
@@ -305,10 +311,11 @@ def _babysit_pass(run, beat_s, ticket, verify_cmd, contracts, criteria=(),
         # UNKNOWN is not a conflict.
         if state.mergeable == "CONFLICTING" or (state is not answered
                                                 and not state.threads):
-            sha, pushed_state, reviewed, refreshes = _resettle(
-                run, sha, beat_s, pull, state, reviewed, refreshes, refresh=refresh,
-                verify_cmd=verify_cmd, contracts=contracts, ticket=ticket,
-                previous=state if state is answered else None, criteria=criteria)
+            sha, pushed_state, reviewed, verified, refreshes = _resettle(
+                run, sha, beat_s, pull, state, reviewed, verified, refreshes,
+                refresh=refresh, verify_cmd=verify_cmd, contracts=contracts,
+                ticket=ticket, previous=state if state is answered else None,
+                criteria=criteria)
             pass_no -= 1
             continue
         rnd = _next_round(conn, run_id)
@@ -376,14 +383,11 @@ def _babysit_pass(run, beat_s, ticket, verify_cmd, contracts, criteria=(),
             except github.MergeRefused as refused:
                 set_phase(conn, run_id, "merge_gate",
                           f"GitHub refused the merge: {refused}")
-                verified = sha
-                sha, pushed_state, reviewed = _merge_origin_main(
-                    project, conn, run_id, provider, task_id, branch, wt, sha,
-                    beat_s, pull, budget_min, reviewed=reviewed,
-                    refusal=refused, previous=state, refresh=refresh,
-                    verify_cmd=verify_cmd, contracts=contracts, ticket=ticket,
-                    criteria=criteria)
-                pass_no, refreshes = pass_no - 1, refreshes + 1
+                sha, pushed_state, reviewed, verified, refreshes = _refresh_branch(
+                    run, sha, beat_s, pull, reviewed, sha, refreshes, refusal=refused,
+                    previous=state, refresh=refresh, verify_cmd=verify_cmd,
+                    contracts=contracts, ticket=ticket, criteria=criteria)
+                pass_no -= 1
                 continue
         _park_on_pr(project, conn, run_id, provider, task_id, branch, sha, pull,
                     _ready(released, sha), (), reviewed=reviewed, ready=True)
