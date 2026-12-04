@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import builtins
+import collections
 import contextlib
+import contextvars
 import os
 import re
+import threading
 import tomllib
 
 REDACTED = "[redacted]"
@@ -337,32 +340,96 @@ PROSE_PAIR = re.compile(
 # Kept for the process lifetime, as a rotated source's old values can still be
 # echoed. Never persist this registry.
 _environment_values = frozenset()
+_environment_lock = threading.Lock()
+_project_values = {}
+_project_scope = contextvars.ContextVar("project_scope", default=None)
+_project_held_counts = {}
+_process_held_counts = collections.Counter()
+
+
+def _normalized_values(values):
+    held = set(values)
+    held.update(value[1:-1] for value in tuple(held)
+                if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0])
+    return frozenset(v for v in held if v)
+
+
+def _active_parts():
+    scope = _project_scope.get()
+    with _environment_lock:
+        shared = _environment_values | frozenset(_process_held_counts)
+        if scope is None:
+            return shared, frozenset()
+        held = frozenset(_project_held_counts.get(scope, ()))
+        scoped = frozenset(_project_values.get(scope, ()))
+    return shared | held, scoped
+
+
+def _active_values():
+    base, scoped = _active_parts()
+    return base | scoped if scoped else base
+
+
+@contextlib.contextmanager
+def project_scope(config_path):
+    token = _project_scope.set(
+        None if config_path is None else str(config_path))
+    try:
+        yield
+    finally:
+        _project_scope.reset(token)
 
 
 def register_values(values):
     global _environment_values
-    held = set(values)
-    held.update(value[1:-1] for value in tuple(held)
-                if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0])
-    _environment_values = _environment_values | frozenset(v for v in held if v)
+    normalized = _normalized_values(values)
+    if not normalized:
+        return
+    scope = _project_scope.get()
+    with _environment_lock:
+        if scope is not None:
+            new = normalized.difference(
+                _project_held_counts.get(scope, ()), _process_held_counts)
+            if new:
+                _project_values.setdefault(scope, set()).update(new)
+            return
+        new = normalized.difference(_process_held_counts)
+        if new:
+            _environment_values = _environment_values | new
 
 
 @contextlib.contextmanager
-def values_held(values):
-    global _environment_values
-    before = _environment_values
-    register_values(values)
-    added = _environment_values - before
+def values_held(values, *, process_wide=False):
+    normalized = _normalized_values(values)
+    if not normalized:
+        yield
+        return
+    scope = None if process_wide else _project_scope.get()
+    with _environment_lock:
+        counts = (_process_held_counts if scope is None
+                  else _project_held_counts.setdefault(
+                      scope, collections.Counter()))
+        counts.update(normalized)
     try:
         yield
     finally:
-        _environment_values = before | (_environment_values - added)
+        with _environment_lock:
+            counts = (_process_held_counts if scope is None
+                      else _project_held_counts.get(scope))
+            if counts is not None:
+                counts -= collections.Counter(normalized)
+                if scope is not None and not counts:
+                    _project_held_counts.pop(scope, None)
+
+
+def _replace_values(text, values):
+    for value in sorted(values, key=len, reverse=True):
+        text = text.replace(value, REDACTED)
+    return text
 
 
 def redact_values(text):
-    for value in sorted(_environment_values, key=len, reverse=True):
-        text = text.replace(value, REDACTED)
-    return text
+    return _replace_values(text, _active_values())
 
 
 def redact_document(value):
@@ -384,14 +451,32 @@ def known_secrets(document, environ=None):
     environ = os.environ if environ is None else environ
     values = [str(v) for v in secret_leaves(document or {}).values()]
     values += [environ.get(name, "") for name in ENV_SECRETS]
-    return frozenset(v for v in values if v.strip()) | _environment_values
+    return frozenset(v for v in values if v.strip()) | _active_values()
+
+
+_SECRETS_SEEN = {}
+
+
+def remember_secrets(config_path, secrets):
+    values = tuple(v for v in secrets if v)
+    if not values:
+        return
+    with _environment_lock:
+        _SECRETS_SEEN.setdefault(str(config_path), set()).update(values)
+
+
+def seen_secrets(config_path):
+    with _environment_lock:
+        return frozenset(_SECRETS_SEEN.get(str(config_path), ()))
 
 
 def redact_prose(text, secrets=(), *, assignments=True):
     """Outbound payloads disable assignment matching to preserve unrelated links."""
-    text = redact_values(text)
-    for value in sorted(secrets, key=len, reverse=True):
-        text = text.replace(value, REDACTED)
+    base, scoped = _active_parts()
+    explicit = frozenset(v for v in secrets if v)
+    extra = scoped - explicit
+    values = (base | extra if extra else base) | explicit
+    text = _replace_values(text, values)
     return (PROSE_PAIR.sub(lambda m: m.group(1) + REDACTED, text)
             if assignments else text)
 

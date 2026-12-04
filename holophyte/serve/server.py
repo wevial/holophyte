@@ -20,6 +20,7 @@ from holophyte.config.serve_settings import console_config, serve_config
 from holophyte.holo.report_page import DEFAULT_SINCE, FORMS, report, window_ms
 from holophyte.host.supervisor import factory_revision
 from holophyte.loop.reexec import reexec_self
+from holophyte.redact import project_scope
 from holophyte.scout.filing import SCOUT_ITEM_ACTIONS
 from holophyte.scout.launch import SCOUT_ACTION, launch
 from holophyte.scout.stop import SCOUT_STOP_ACTION, stop
@@ -344,7 +345,8 @@ class StatusHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parts = urlsplit(self.path)
-        self.get(self.server.scope, parts.path, parts.query)
+        with project_scope(self.server.scope.project.config_path):
+            self.get(self.server.scope, parts.path, parts.query)
 
     def get(self, scope, path, query):
         token = (scope.action_token if path in CONFIG_READS
@@ -401,7 +403,8 @@ class StatusHandler(BaseHTTPRequestHandler):
         self.answer(*found)
 
     def do_POST(self):
-        self.post(self.server.scope, urlsplit(self.path).path)
+        with project_scope(self.server.scope.project.config_path):
+            self.post(self.server.scope, urlsplit(self.path).path)
 
     def post(self, scope, path):
         if not path.startswith(ACTIONS_PREFIX):
@@ -470,7 +473,8 @@ class StatusHandler(BaseHTTPRequestHandler):
         return action_failure(scope.project, action, failure)
 
     def do_PUT(self):
-        self.put(self.server.scope, urlsplit(self.path).path)
+        with project_scope(self.server.scope.project.config_path):
+            self.put(self.server.scope, urlsplit(self.path).path)
 
     def put(self, scope, path):
         if path != CONFIG_PATH:
