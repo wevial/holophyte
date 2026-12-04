@@ -1,3 +1,4 @@
+import contextlib
 from time import monotonic
 from urllib.parse import quote
 
@@ -390,14 +391,21 @@ def land_through_queue(target, conn, run_id, pull, sha):
 def verified_merge(project, conn, run_id, provider, task_id, issue_id, branch,
                    wt, sha, beat_s, pull, reviewed, verified, verify_cmd,
                    contracts, ticket, budget_min, retry_conflicts):
-    from holophyte.loop.merge_gate import _gate_lock, _merge_gate
+    from holophyte.loop.merge_gate import (
+        _gate_lock,
+        _has_required_checks,
+        _merge_gate,
+    )
     from holophyte.pr.pullrequest import _merge_pr
     if sha != verified:
-        with _gate_lock(project, conn, run_id, provider, task_id, branch, sha,
-                        beat_s):
+        run_checks = (verified is None
+                      and _has_required_checks(project, conn, run_id))
+        lock = (_gate_lock(project, conn, run_id, provider, task_id, branch,
+                           sha, beat_s)
+                if run_checks else contextlib.nullcontext())
+        with lock:
             _merge_gate(project, conn, run_id, provider, task_id, issue_id,
                         branch, wt, beat_s, sha, verify_cmd, contracts, ticket,
-                        budget_min, sync_main=False,
-                        run_checks=verified is None)
+                        budget_min, sync_main=False, run_checks=run_checks)
     return _merge_pr(project, conn, run_id, provider, task_id, branch, wt, sha,
                      beat_s, pull, reviewed=reviewed, retry_conflicts=retry_conflicts)

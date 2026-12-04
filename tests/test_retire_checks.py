@@ -1421,6 +1421,30 @@ class PrGateCheckTests(MergeModeFixture):
         self.assertEqual(run2_attempts[0][:3], (approved, "pass", "next"))
         self.assertTrue(run2_attempts[0][3]["gate"])
 
+    def test_babysitter_post_open_fix_merges_without_merge_lock_when_no_checks(self):
+        lock = gates.merge_lock_path(self.project)
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "auto"\npr_quiet_sec = 0\n')
+        self.fake_route(states=[self.pr_state([self.DEFECT]), self.pr_state()])
+
+        with patch.object(gates, "MERGE_LOCK_WAIT_SEC", 0):
+            self.loop(
+                Commit("work", path="app.txt"), APPROVE, Idle(""),
+                Reply("THREAD 1: ADDRESS -- broken"),
+                Commit("fix broken", path="app.txt", body="fixed\n"),
+                LockDuringApprove(lock), Idle(""),
+                provider=self.provider())
+
+        self.assertEqual(self.read("SELECT outcome, mergeSha FROM runs"),
+                         [("merged", self.MERGE_SHA)])
+        self.assertEqual(len(self.pushed()), 2)
+        fixed = self.pushed()[-1][1]
+        self.assertNotEqual(fixed, self.pushed()[0][1])
+        self.assertEqual([v["sha"] for kind, v in self.api_calls()
+                          if kind == "merge"], [fixed])
+        self.assertEqual(gates.read_merge_lock(lock)[0], 7)
+
 
 if __name__ == "__main__":
     unittest.main()
