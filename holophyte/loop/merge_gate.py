@@ -343,7 +343,9 @@ def _gate(project, conn, run_id, provider, task_id, issue_id, branch, wt,
                                      budget_min)
         rerun_setup_after_merge(project, conn, run_id, beat_s, wt, reviewed, sha)
     synced = sha != reviewed
-    if sync_main and not shared:
+    clean = sync_main and run_checks and _has_required_checks(
+        project, conn, run_id)
+    if clean and not shared:
         sha = _clean_local_head(project, conn, run_id, beat_s, wt, branch)
     ok, out = _verify_at_gate(project, conn, run_id, provider, task_id,
                               branch, wt, beat_s, verify_cmd, contracts,
@@ -351,12 +353,14 @@ def _gate(project, conn, run_id, provider, task_id, issue_id, branch, wt,
     if shared:
         review_refresh(project, conn, run_id, provider, task_id, branch, wt,
                        reviewed, sha, beat_s, ticket, verify_cmd, out, shared)
-        cleaned = _clean_local_head(project, conn, run_id, beat_s, wt, branch)
-        if cleaned != sha:
-            sha = cleaned
-            ok, out = _verify_at_gate(project, conn, run_id, provider, task_id,
-                                      branch, wt, beat_s, verify_cmd,
-                                      contracts, synced, sha)
+        if clean:
+            cleaned = _clean_local_head(project, conn, run_id, beat_s, wt,
+                                        branch)
+            if cleaned != sha:
+                sha = cleaned
+                ok, out = _verify_at_gate(project, conn, run_id, provider,
+                                          task_id, branch, wt, beat_s,
+                                          verify_cmd, contracts, synced, sha)
     if run_checks:
         _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
                      beat_s, synced, sha)

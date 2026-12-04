@@ -35,6 +35,7 @@ from loop_fixture import (  # noqa: E402
     a_task,
 )
 from retire_fixture import (  # noqa: E402
+    RETIRE_VERIFY,
     SOUND_RETIRE,
     TRIMMED,
     RetireFixture,
@@ -42,10 +43,11 @@ from retire_fixture import (  # noqa: E402
 from test_pipeline_checks import PausingCommit, check_table  # noqa: E402
 
 import store  # noqa: E402
+from holophyte import environment_git, leak_guard  # noqa: E402
 from holophyte.loop import gates, merge_gate, pipeline, stop  # noqa: E402
 from holophyte.loop.retire import SUBJECT  # noqa: E402
 from holophyte.note_privacy import WITHHELD  # noqa: E402
-from holophyte.pr import pullrequest  # noqa: E402
+from holophyte.pr import github, pullrequest  # noqa: E402
 from holophyte.stages import checks, record  # noqa: E402
 from store import board as store_board  # noqa: E402
 from store import stories as store_stories  # noqa: E402
@@ -530,6 +532,61 @@ class RetireCheckTests(RetireFixture):
                          [("failed", "verify")])
         self.assertEqual(self.git("rev-parse", "main").strip(), self.base)
 
+    def test_a_retire_commit_amended_by_verify_reverts_and_lands_approved(self):
+        amender = (
+            f"{RETIRE_VERIFY} && "
+            f'if [ "$(git log -1 --format=%s)" = "{SUBJECT}" ]; then '
+            "echo extra > extra.txt && git add extra.txt && "
+            "git -c user.name=t -c user.email=t@example.test "
+            "commit -q --amend --no-edit; fi"
+        )
+        self.retired(
+            SOUND_RETIRE,
+            config=TRIMMED + check_table(
+                "lint", "implement",
+                ["grep -q test_dropped tests/test_copy.py || test -f extra.txt"],
+                "required"),
+            verify=amender)
+
+        self.assert_reverted("verify moved HEAD")
+        self.assertEqual(self.git("rev-parse", "main^2").strip(), self.approved)
+        self.assertFalse((self.target / "extra.txt").exists())
+        attempts = self.check_attempts("lint")
+        self.assertEqual([(sha == self.approved, outcome, edge)
+                          for sha, outcome, edge, _ in attempts],
+                         [(True, "pass", "next")])
+
+    def test_a_retire_commit_moved_by_a_required_check_reverts_and_lands_approved(self):
+        mutator = (
+            f'if [ "$(git log -1 --format=%s)" = "{SUBJECT}" ]; then '
+            "echo extra > extra.txt && git add extra.txt && "
+            "git -c user.name=t -c user.email=t@example.test "
+            "commit -qm sneak && "
+            f"git update-ref refs/heads/{BRANCH} HEAD; fi"
+        )
+        self.retired(
+            SOUND_RETIRE,
+            config=TRIMMED + check_table("mutator", "implement", [mutator],
+                                         "required"))
+
+        self.assert_reverted("required checks moved HEAD")
+        self.assertEqual(self.git("rev-parse", "main^2").strip(), self.approved)
+        self.assertFalse((self.target / "extra.txt").exists())
+
+    def test_local_merge_without_required_checks_preserves_verify_then_clean(self):
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nstrip_attribution = ["^Build credit:"]\n'
+            + '[verify]\nbefore_merge = ['
+              '"git log -1 --format=%B | grep -q \'^Build credit:\'"'
+              ']\n')
+        self.loop(Commit("work\n\nBuild credit: bot\n", path="app.txt"), APPROVE)
+
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+        landed = self.git("rev-parse", "main^2").strip()
+        self.assertNotIn("Build credit:",
+                         self.git("log", "-1", "--format=%B", landed))
+
     def run_native(self, provider, *script):
         from fake_agent import FakeAgent, no_agent_processes
 
@@ -982,6 +1039,61 @@ class PrGateCheckTests(MergeModeFixture):
 
         self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
                          [("failed", "verify")])
+        self.assertIsNone(self.pushed_branch_sha(bare))
+
+    def test_pinned_push_refuses_when_cleanup_rewrites_the_branch(self):
+        bare = Path(self.enterContext(tempfile.TemporaryDirectory())) / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        self.git("remote", "add", "origin", str(bare))
+        self.configure(UNTRIMMED + '[merge]\nstrip_attribution = ["^Build credit:"]\n')
+        wt = self.worktrees / "pinned-cleanup"
+        self.git("worktree", "add", "-q", "-b", BRANCH, str(wt), "main")
+        (wt / "app.txt").write_text("ok\n")
+        self.git("add", "app.txt", cwd=wt)
+        self.git("commit", "-qm", "work\n\nBuild credit: bot", cwd=wt)
+        original = self.git("rev-parse", "HEAD", cwd=wt).strip()
+
+        with self.assertRaises(gates.RunFailure) as raised:
+            github.push_branch(self.project, BRANCH, sha=original)
+
+        self.assertEqual(raised.exception.failure_kind, "verify")
+        self.assertIsNone(self.pushed_branch_sha(bare))
+        self.assertNotEqual(self.git("rev-parse", BRANCH).strip(), original)
+
+    def test_pinned_push_guards_inspect_the_exact_pushed_sha(self):
+        bare = Path(self.enterContext(tempfile.TemporaryDirectory())) / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        self.git("remote", "add", "origin", str(bare))
+        source = self.target.parent / "source.env"
+        source.write_text("PUBLIC=ok\n")
+        self.configure(
+            UNTRIMMED
+            + f'[worktree]\nenv_source = "{source}"\nenv_allow = ["PUBLIC"]\n'
+            + '[merge]\nprivate_patterns = ["SECRET-TOKEN"]\n')
+        wt = self.worktrees / "pinned-guard"
+        self.git("worktree", "add", "-q", "-b", BRANCH, str(wt), "main")
+        (wt / "app.txt").write_text("clean\n")
+        self.git("add", "app.txt", cwd=wt)
+        self.git("commit", "-qm", "clean commit", cwd=wt)
+        clean = self.git("rev-parse", "HEAD", cwd=wt).strip()
+        (wt / "app.txt").write_text("bad\n")
+        self.git("add", "app.txt", cwd=wt)
+        self.git("commit", "-qm", "leaks SECRET-TOKEN", cwd=wt)
+        bad = self.git("rev-parse", "HEAD", cwd=wt).strip()
+        real_env_check = environment_git.refuse_environment_history
+
+        def move_branch_during_env_check(target, branch, *, action, commit=None,
+                                         repo=None):
+            result = real_env_check(target, branch, action=action, commit=commit,
+                                    repo=repo)
+            self.git("update-ref", f"refs/heads/{branch}", clean)
+            return result
+
+        with patch.object(environment_git, "refuse_environment_history",
+                          move_branch_during_env_check):
+            with self.assertRaises(leak_guard.PrivateMatch):
+                github.push_branch(self.project, BRANCH, sha=bad)
+
         self.assertIsNone(self.pushed_branch_sha(bare))
 
 

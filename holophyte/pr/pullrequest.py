@@ -403,6 +403,46 @@ def _opens_draft(project, wt):
     return merge.pr_draft is True
 
 
+def _expect_branch_sha(target, branch, expected, when):
+    current = sh(["git", "rev-parse", "--verify",
+                  f"refs/heads/{branch}^{{commit}}"], target.path)
+    if current != expected:
+        raise RunFailure(
+            f"{branch} moved from {expected[:12]} to {current[:12]} {when};"
+            " branch preserved, nothing pushed", "verify")
+
+
+def _prepare_push(target, branch, notes, sha):
+    from holophyte.commit_hygiene import strip_attribution
+    from holophyte.environment_git import refuse_environment_history
+    from holophyte.pr.capture_files import untrack_capture_files
+
+    expected = None
+    if sha is not None:
+        expected = sh(["git", "rev-parse", "--verify", f"{sha}^{{commit}}"],
+                      target.path)
+        _expect_branch_sha(target, branch, expected, "before push")
+    strip_attribution(target, target.path, branch)
+    untrack_capture_files(target, branch)
+    note_privacy.withhold_history(target.path, branch, notes)
+    if expected is not None:
+        _expect_branch_sha(target, branch, expected, "during push cleanup")
+        refuse_environment_history(target, branch, action="push",
+                                   commit=expected)
+        if leaks := leak_guard.branch_leaks(target, target.path, expected):
+            raise leak_guard.PrivateMatch(
+                f"branch {branch}", leaks, "branch preserved, nothing pushed")
+        return expected
+    checked = refuse_environment_history(target, branch, action="push")
+    if checked != branch:
+        if leaks := leak_guard.branch_leaks(target, target.path, checked):
+            raise leak_guard.PrivateMatch(
+                f"branch {branch}", leaks, "branch preserved, nothing pushed")
+    else:
+        leak_guard.refuse_private_history(target, branch)
+    return checked
+
+
 def _push_notes(conn, run_id, notes, regate=None, sha=None):
     fresh = note_privacy.private_texts(conn, run_id)
     if notes is None:

@@ -103,10 +103,10 @@ class TrimFixture(LoopFixture):
 
 class RetireFixture(TrimFixture):
     def retired(self, *turns, config=TRIMMED, cited=(), work=None,
-                body=VALID_BODY):
+                body=VALID_BODY, verify=RETIRE_VERIFY):
         self.on_main("tests/test_old.py", OLD)
         self.base = self.git("rev-parse", "main").strip()
-        self.task = dict(a_task(), verify=RETIRE_VERIFY, criteria=[WITNESS],
+        self.task = dict(a_task(), verify=verify, criteria=[WITNESS],
                          body=body)
         self.gated, real = [], holophyte.loop.pipeline._merge_gate
 
