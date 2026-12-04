@@ -619,6 +619,10 @@ class ImportingTestsTests(unittest.TestCase):
             ("broken_fstring_expr_then_multiline_string",
              'DOC = f"{1_:#x}" """\nhello\n"""\nfrom pkg import (\n    a,\n)\n',
              "SyntaxError"),
+            ("unterminated_string_in_triple_fstring_expr",
+             'DOC = f"""{\n    "unterminated\n    """example"""\n}"""\n'
+             'from pkg import (\n    a,\n)\n',
+             "SyntaxError"),
         )
         for index, (label, source, error_kind) in enumerate(cases, 1):
             with self.subTest(case=label):
@@ -801,6 +805,33 @@ class ImportingTestsTests(unittest.TestCase):
         self.assertIn("test_a", self.ran())
         self.assertNotIn("cr_import", self.ran())
         self.assertNotIn("cr_from", self.ran())
+        self.assertIn("FAIL: test_value (test_a.T.test_value)", out)
+
+    def test_unterminated_string_in_fstring_expr_does_not_expose_nested_cr_import(
+            self):
+        for name, content in (
+            ("test_00_fstring_expr_cr_import",
+             b'DOC = f"""{\n'
+             b'    "unterminated\n'
+             b'    """example\rimport pkg.a\r"""\n'
+             b'}"""\n'),
+            ("test_00_nested_fstring_expr_cr_import",
+             b'DOC = f"""{\n'
+             b'    f"{\n'
+             b"        'unterminated\n"
+             b'        """example\rimport pkg.a\r"""\n'
+             b'    }"\n'
+             b'    """other\rimport pkg.a\r"""\n'
+             b'}"""\n'),
+        ):
+            (self.wt / f"tests/{name}.py").write_bytes(content)
+        self.add_passing_importers()
+        self.onto_main()
+        self.change_a(2)
+        ok, out = self.gate()
+        self.assertFalse(ok, out)
+        self.assertIn("test_a", self.ran())
+        self.assertNotIn("test_00_", out)
         self.assertIn("FAIL: test_value (test_a.T.test_value)", out)
 
     def test_unreachable_statements_after_lexer_errors_keep_frozen_base_importers(

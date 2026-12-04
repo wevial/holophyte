@@ -246,10 +246,9 @@ def _track_fstring(fstrings, token):
 
 
 def _unterminated_prefix(fstrings):
-    while fstrings and len(_fstring_quote(fstrings[-1][0])) != 3:
+    while (fstrings and len(_fstring_quote(fstrings[-1][0])) != 3
+           and not fstrings[-1][1]):
         fstrings.pop()
-    if fstrings:
-        fstrings[-1][1].clear()
     return _fstring_prefix(fstrings)
 
 
