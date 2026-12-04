@@ -115,7 +115,7 @@ def mark_checks_pending(conn, run_id, before, after):
 
 
 def checks_pending(conn, run_id):
-    return latest(conn, run_id, CHECKS_GATE_EVENT) == 'pending'
+    return latest(conn, run_id, CHECKS_GATE_EVENT) != 'clear'
 
 
 def record_pass(conn, run_id, status):
