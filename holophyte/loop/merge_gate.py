@@ -399,8 +399,7 @@ def _clean_local_head(project, conn, run_id, beat_s, wt, branch):
                 return after
 
 
-def _clean_pr_head(project, conn, run_id, beat_s, wt, branch):
-    notes = private_texts(conn, run_id)
+def _clean_pr_head(project, conn, run_id, beat_s, wt, branch, notes):
     with heartbeat_while(conn, run_id, beat_s):
         while True:
             before = sh(["git", "rev-parse", branch], wt)
@@ -409,22 +408,30 @@ def _clean_pr_head(project, conn, run_id, beat_s, wt, branch):
             withhold_history(project.path, branch, notes)
             after = sh(["git", "rev-parse", branch], wt)
             if after == before:
-                return after, notes
+                return after
 
 
 def _gate_pr_under_lock(project, conn, run_id, provider, task_id, issue_id,
                         branch, wt, beat_s, sha, verify_cmd, contracts,
                         ticket, budget_min):
-    cleaned, notes = _clean_pr_head(project, conn, run_id, beat_s, wt, branch)
-    if cleaned != sha:
-        _, sha = _merge_gate(project, conn, run_id, provider, task_id,
-                             issue_id, branch, wt, beat_s, cleaned,
-                             verify_cmd, contracts, ticket, budget_min,
-                             sync_main=False)
-    else:
-        _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
-                     beat_s, False, sha)
-    return sha, notes
+    gated, notes = None, private_texts(conn, run_id)
+    while True:
+        cleaned = _clean_pr_head(project, conn, run_id, beat_s, wt, branch,
+                                 notes)
+        if cleaned != sha:
+            _, sha = _merge_gate(project, conn, run_id, provider, task_id,
+                                 issue_id, branch, wt, beat_s, cleaned,
+                                 verify_cmd, contracts, ticket, budget_min,
+                                 sync_main=False)
+            gated = sha
+        elif gated != sha:
+            _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
+                         beat_s, False, sha)
+            gated = sha
+        fresh = private_texts(conn, run_id)
+        if fresh == notes:
+            return sha, notes
+        notes = fresh
 
 
 def _gate_checks(project, conn, run_id, provider, task_id, branch, wt,

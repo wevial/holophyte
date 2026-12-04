@@ -43,7 +43,8 @@ from test_pipeline_checks import PausingCommit, check_table  # noqa: E402
 
 from holophyte.loop import gates, merge_gate, stop  # noqa: E402
 from holophyte.loop.retire import SUBJECT  # noqa: E402
-from holophyte.stages import record  # noqa: E402
+from holophyte.note_privacy import WITHHELD  # noqa: E402
+from holophyte.stages import checks, record  # noqa: E402
 from store import board as store_board  # noqa: E402
 from store import stories as store_stories  # noqa: E402
 from store import tickets as store_tickets  # noqa: E402
@@ -124,6 +125,30 @@ class RetireCheckTests(RetireFixture):
                          [(self.approved, "pass", "next"),
                           (retire_sha, "pass", "next")])
         self.assertTrue(attempts[1][3]["retire"])
+
+    def test_a_retire_commit_reverts_when_required_checks_raise(self):
+        with patch.object(checks, "run_required",
+                          side_effect=RuntimeError("checks broken")):
+            self.retired(
+                SOUND_RETIRE,
+                config=TRIMMED + check_table("lint", "implement", ["true"],
+                                             "required"))
+
+        self.assert_reverted("did not complete")
+        self.assertEqual(self.git("rev-parse", "main^2").strip(), self.approved)
+        self.assertTrue(self.read(
+            "SELECT id FROM runEvents WHERE kind = 'stage_record_failed'"))
+
+    def test_a_retire_commit_reverts_when_check_configuration_raises(self):
+        with patch.object(checks, "configured",
+                          side_effect=RuntimeError("config unreadable")):
+            self.retired(
+                SOUND_RETIRE,
+                config=TRIMMED + check_table("lint", "implement", ["true"],
+                                             "required"))
+
+        self.assert_reverted("did not complete")
+        self.assertEqual(self.git("rev-parse", "main^2").strip(), self.approved)
 
     def test_a_trim_required_check_runs_at_the_merge_gate_after_main_sync(self):
         self.configure(UNTRIMMED + check_table(
@@ -560,6 +585,53 @@ class PrGateCheckTests(MergeModeFixture):
         pushed = self.pushed_branch_sha(bare)
         self.assertEqual(pushed, self.git("rev-parse", BRANCH).strip())
         attempts = self.stage_attempts("locked_gate")
+        self.assertEqual(attempts[-1][:3], (pushed, "pass", "next"))
+        self.assertTrue(attempts[-1][3]["gate"])
+
+    def test_a_note_added_during_gate_checks_is_withheld_from_pr_text_and_history(self):
+        bare, push_sh = self.bare_remote()
+        note = "keep the private deployment token out of the pull request"
+        writer = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import store; "
+            "c = store.open(sys.argv[2]); "
+            "r = c.execute('SELECT MAX(id) FROM runs').fetchone()[0]; "
+            "store.record_intervention(c, r, 'babysit', sys.argv[3], "
+            "source='human') if not c.execute("
+            "\"SELECT 1 FROM interventions WHERE runId = ? AND action = 'babysit'\", "
+            "(r,)).fetchone() else None; c.close()"
+        )
+        cmd = (f"{shlex.quote(sys.executable)} -c {shlex.quote(writer)} "
+               f"{shlex.quote(str(HERE.parent))} "
+               f"{shlex.quote(str(self.db))} {shlex.quote(note)}")
+        self.configure(
+            UNTRIMMED
+            + '[merge]\nmode = "pr"\napprove = "human"\n'
+            + check_table("gate_note", "trim", [cmd], "required",
+                          paths=["late.txt"]))
+        self.fake_route(push_sh=push_sh, states=[self.pr_state()])
+
+        self.loop(
+            Commit("work", path="app.txt"), REQUEST_CHANGES,
+            Commit(f"add late file\n\n{note}\n", path="late.txt"),
+            APPROVE,
+            Idle(f"TITLE: Update to {note}\n\nSummary mentioning {note}.\n"),
+            provider=self.provider())
+
+        self.assertEqual(self.read("SELECT phase, outcome, prUrl FROM runs"),
+                         [("awaiting_merge_approval", None, self.URL)])
+        body = self.pr_body.read_text()
+        self.assertIn(WITHHELD, body)
+        self.assertNotIn(note, body)
+        create = next(line for line in self.recorded() if "pr create" in line)
+        self.assertIn(WITHHELD, create)
+        self.assertNotIn(note, create)
+        pushed = self.pushed_branch_sha(bare)
+        pushed_msg = subprocess.check_output(
+            ["git", "--git-dir", str(bare), "log", "-1", "--format=%B", pushed],
+            text=True)
+        self.assertIn(WITHHELD, pushed_msg)
+        self.assertNotIn(note, pushed_msg)
+        attempts = self.stage_attempts("gate_note")
         self.assertEqual(attempts[-1][:3], (pushed, "pass", "next"))
         self.assertTrue(attempts[-1][3]["gate"])
 

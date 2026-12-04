@@ -403,6 +403,13 @@ def _opens_draft(project, wt):
     return merge.pr_draft is True
 
 
+def _push_notes(conn, run_id, notes):
+    fresh = note_privacy.private_texts(conn, run_id)
+    if notes is None:
+        return fresh, fresh
+    return notes, tuple(dict.fromkeys((*notes, *fresh)))
+
+
 def _push_and_open(project, conn, run_id, branch, title, text, beat_s,
                    draft=False, notes=None):
     """The caller holds the merge lock a claim's fetch of these refs takes."""
@@ -411,13 +418,13 @@ def _push_and_open(project, conn, run_id, branch, title, text, beat_s,
                            f"pushing {branch} to {github.REMOTE} and opening its"
                            " pull request")
     adopted = False
-    notes = note_privacy.private_texts(conn, run_id) if notes is None else notes
-    title = note_privacy.withhold(title, notes)
-    text = note_privacy.withhold(text, notes)
+    history_notes, text_notes = _push_notes(conn, run_id, notes)
+    title = note_privacy.withhold(title, text_notes)
+    text = note_privacy.withhold(text, text_notes)
     leak_guard.refuse_private_text(project, pull_request_title=title,
                                    pull_request_body=text)
     with heartbeat_while(conn, run_id, beat_s):
-        github.push_branch(project, branch, notes=notes)
+        github.push_branch(project, branch, notes=history_notes)
         print(f"[holo2] pushed {branch} to {github.REMOTE}")
         # `gh pr create` refuses a branch already open as a PR: adopt it.
         url = github.open_pull_request(project, branch)
@@ -438,7 +445,7 @@ def _push_and_open(project, conn, run_id, branch, title, text, beat_s,
             # The PR is the run's `prUrl` from now, even for a run that never parks.
             store.set_pull_request(conn, run_id, url)
     with heartbeat_while(conn, run_id, beat_s):
-        written = _adopt_evidence(project, url, text, notes) if adopted else text
+        written = _adopt_evidence(project, url, text, text_notes) if adopted else text
         pull = pr_status.parse_pr_url(url)
         notes = image_fetch.check(project, pull, written) if pull else []
     if conn is not None and run_id is not None:

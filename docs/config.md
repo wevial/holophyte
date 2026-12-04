@@ -2343,11 +2343,14 @@ to round 1. If a required check after `implement` still fails on the final
 candidate, the run stops at the cap and preserves the branch for the maintainer.
 
 Every required check, whatever its `after`, runs again at the merge gate on
-the head the gate lands, after its verify passes, unless that check already
-passed at that head in this run. A failure there preserves the branch, parks
-the ticket and stops the run with failure kind `verify`, the way a red verify
-at the gate does. A retire commit that fails a required check is reverted,
-like one with red verify.
+the head it merges into `main` (or, under `[merge] mode = "pr"`, on the head
+it pushes to open the pull request), after its verify passes, unless that
+check already passed at that head in this run. A failure at the gate preserves
+the branch, parks the ticket and stops the run with failure kind `verify`, the
+way a red verify at the gate does. Later babysitter fix commits pushed after a
+pull request is open do not run these gate checks before merging; GitHub's
+required checks gate those. A retire commit that fails a required check is
+reverted, like one with red verify.
 
 | Key | Default | Meaning |
 | --- | --- | --- |

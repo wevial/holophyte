@@ -50,9 +50,10 @@ def checks_guarded(conn, run_id, run_checks):
         except (store.RunEnded, RunSwept) as error:
             ended.append(error)
 
-    guarded(conn, run_id, "pipeline_checks", kept)
+    result = guarded(conn, run_id, "pipeline_checks", kept)
     if ended:
         raise ended[0]
+    return result
 
 
 def pin(run):

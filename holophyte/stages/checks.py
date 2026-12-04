@@ -56,20 +56,25 @@ def run(project, conn, run_id, beat_s, wt, base_sha, sha, after, *,
     return findings
 
 
-def run_required(project, conn, run_id, beat_s, wt, base_sha, sha, **detail):
+def run_required(project, conn, run_id, beat_s, wt, base_sha, sha, *,
+                 incomplete=None, **detail):
     findings, entries = [], []
+    missed = [] if incomplete is None else incomplete
     for after in CHECK_AFTER:
-        record.checks_guarded(conn, run_id, lambda after=after: entries.extend(
-            configured(project, conn, run_id, after)))
+        if record.checks_guarded(conn, run_id, lambda after=after: entries.extend(
+                configured(project, conn, run_id, after))) is record.REFUSED:
+            missed.append(after)
     for check in entries:
         if check["mode"] != "required":
             continue
         prior = _prior(conn, run_id, check["id"], sha, current_only=True)
         if prior and prior[0] == "pass":
             continue
-        record.checks_guarded(conn, run_id, lambda check=check: _run_one(
-            project, conn, run_id, beat_s, wt, base_sha, sha, check,
-            detail, findings, record_skip=False, current_only=True))
+        if record.checks_guarded(conn, run_id, lambda check=check: _run_one(
+                project, conn, run_id, beat_s, wt, base_sha, sha, check,
+                detail, findings, record_skip=False,
+                current_only=True)) is record.REFUSED:
+            missed.append(check["id"])
     return findings
 
 

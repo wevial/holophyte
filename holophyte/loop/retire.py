@@ -251,10 +251,12 @@ def _retire_green(project, conn, run_id, beat_s, wt, base_sha, verify_cmd,
                   contracts):
     if not _green(project, conn, run_id, beat_s, wt, verify_cmd, contracts):
         return "verify was red at the retire commit"
-    findings = []
-    record.checks_guarded(conn, run_id, lambda: findings.extend(
+    findings, incomplete = [], []
+    done = record.checks_guarded(conn, run_id, lambda: findings.extend(
         checks.run_required(project, conn, run_id, beat_s, wt, base_sha,
-                            _head(wt), retire=True)))
+                            _head(wt), incomplete=incomplete, retire=True)))
+    if done is record.REFUSED or incomplete:
+        return "required checks did not complete at the retire commit"
     if not findings:
         return None
     names = ", ".join(finding["path"] for finding in findings)
