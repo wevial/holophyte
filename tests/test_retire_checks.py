@@ -80,9 +80,8 @@ class RetireCheckTests(RetireFixture):
 
         self.assertEqual(self.read("SELECT outcome, failureKind FROM runs"),
                          [("failed", "verify")])
-        main_head = self.git("rev-parse", "main").strip()
         merged_head = self.git("rev-parse", BRANCH).strip()
-        self.assertNotEqual(merged_head, main_head)
+        self.assertNotEqual(merged_head, self.git("rev-parse", "main").strip())
         self.assertFalse((self.target / "app.txt").exists())
         attempts = self.check_attempts("post_trim")
         self.assertEqual(attempts[-1][:3], (merged_head, "fail", "on_fail"))

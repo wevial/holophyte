@@ -228,13 +228,11 @@ class DeliveryTests(LiveSteerFixture):
         self.assertEqual(self.git("rev-parse", "main").strip(), self.base)
         steered = self.git("rev-parse", BRANCH).strip()
         self.assertEqual(fake.turns[-1].candidate_sha, steered)
-        attempts = [(sha, outcome, edge, json.loads(detail))
-                    for sha, outcome, edge, detail in self.read(
-                        "SELECT inputSha, outcome, edge, detail"
-                        " FROM stageAttempts WHERE stageId = 'lint'"
-                        " ORDER BY id")]
-        self.assertEqual(attempts[-1][:3], (steered, "fail", "on_fail"))
-        self.assertTrue(attempts[-1][3]["gate"])
+        sha, outcome, edge, detail = self.read(
+            "SELECT inputSha, outcome, edge, detail FROM stageAttempts"
+            " WHERE stageId = 'lint' ORDER BY id")[-1]
+        self.assertEqual((sha, outcome, edge), (steered, "fail", "on_fail"))
+        self.assertTrue(json.loads(detail)["gate"])
         [(failure_text,)] = self.read(
             "SELECT text FROM ledger WHERE kind = 'failure'")
         self.assertIn("lint", failure_text)
