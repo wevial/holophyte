@@ -2,12 +2,12 @@ import { useContext, useLayoutEffect, useRef, useState, type CSSProperties, type
 import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useHeaderEffect } from "../appearance";
-import { projectColours } from "../dayLog";
+import { projectColours, useMergedRows } from "../dayLog";
 import { DayLog } from "../components/DayLog";
 import { FocusCard, useOpenEntry } from "../components/FocusCard";
 import { BAND_HEIGHT_PX } from "../components/Haze";
 import { Hint } from "../components/Hint";
-import { MERGED_PAGE_SIZE, MergedRows } from "../components/MergedRows";
+import { MergedRows } from "../components/MergedRows";
 import { FirstLoad, Notices } from "../components/Notices";
 import { PullRequestGlyph, waitingRows, WaitingRows } from "../components/PrLane";
 import { laneGroups, liveRuns, RunningRows, WorkerDots, witnessLines } from "../components/RunLane";
@@ -86,10 +86,12 @@ export function Overview() {
   const deps = useContext(PollDepsContext);
   const client = useQueryClient();
   const [range, setRange] = useState<MergedRange>("today");
-  const scopeKey = `${range}\0${view.project ?? ""}`;
-  const [mergedPage, setMergedPage] = useState({ key: scopeKey, limit: MERGED_PAGE_SIZE });
-  if (mergedPage.key !== scopeKey) setMergedPage({ key: scopeKey, limit: MERGED_PAGE_SIZE });
-  const mergedLimit = mergedPage.key === scopeKey ? mergedPage.limit : MERGED_PAGE_SIZE;
+  const { mergedRows } = useMergedRows();
+  const pageSize = mergedRows === "all" ? Number.POSITIVE_INFINITY : mergedRows;
+  const scopeKey = `${range}\0${view.project ?? ""}\0${mergedRows}`;
+  const [mergedPage, setMergedPage] = useState({ key: scopeKey, limit: pageSize });
+  if (mergedPage.key !== scopeKey) setMergedPage({ key: scopeKey, limit: pageSize });
+  const mergedLimit = mergedPage.key === scopeKey ? mergedPage.limit : pageSize;
   const picked = MERGED_RANGES.find((option) => option.value === range) ?? MERGED_RANGES[0];
   const since = rangeSince(picked.value, view.now);
   const log = useDayLedger(view.hosts, view.now, deps);
@@ -209,7 +211,7 @@ export function Overview() {
             >
               <MergedRows rows={visibleMerged} colours={colours} now={view.now} />
               {mergedReady && more > 0 && (
-                <button type="button" onClick={() => setMergedPage({ key: scopeKey, limit: mergedLimit + MERGED_PAGE_SIZE })} className="self-start cursor-pointer px-2.5 py-2.5 font-sans text-[13px] text-ink-2 hover:text-ink">
+                <button type="button" onClick={() => setMergedPage({ key: scopeKey, limit: mergedLimit + pageSize })} className="self-start cursor-pointer px-2.5 py-2.5 font-sans text-[13px] text-ink-2 hover:text-ink">
                   Show more
                 </button>
               )}
