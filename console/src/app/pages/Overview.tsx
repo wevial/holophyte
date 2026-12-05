@@ -78,7 +78,7 @@ const COLUMNS = [
   "min-[1600px]:grid-cols-[minmax(0,780px)_330px]",
   "min-[1680px]:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)_380px] min-[1680px]:grid-rows-none min-[1680px]:gap-x-12",
   "[--log-floor:calc(var(--week-bars-height,0px)+6rem)] min-[1680px]:[--log-floor:4rem]",
-  "[--column-top:min(0.875rem,calc((var(--panel-height)-2.625rem-var(--log-floor))*1000))]",
+  "[--column-top:min(0.875rem,calc((var(--panel-height)-2.625rem-var(--band-offset,0px)-var(--log-floor))*1000))]",
 ].join(" ");
 
 export function Overview() {
@@ -218,7 +218,7 @@ export function Overview() {
             </Section>
           </div>
         </div>
-        <div data-overview-column="log" className={`col-start-2 row-span-full hidden min-w-0 flex-col self-start pt-[calc(var(--week-bars-height,0px)+2rem)] min-[1200px]:sticky min-[1200px]:top-(--column-top) min-[1200px]:flex min-[1200px]:h-[max(calc(var(--panel-height)-2.625rem),var(--log-floor))] min-[1680px]:col-start-3 min-[1680px]:row-auto min-[1680px]:pt-0${bandOffset}`}>
+        <div data-overview-column="log" className={`col-start-2 row-span-full hidden min-w-0 flex-col self-start pt-[calc(var(--week-bars-height,0px)+2rem)] min-[1200px]:sticky min-[1200px]:top-(--column-top) min-[1200px]:flex min-[1200px]:h-[max(calc(var(--panel-height)-2.625rem-var(--band-offset,0px)),var(--log-floor))] min-[1680px]:col-start-3 min-[1680px]:row-auto min-[1680px]:pt-0${bandOffset}`}>
           <DayLog entries={log.entries} className="min-h-0 flex-1" />
         </div>
       </div>
