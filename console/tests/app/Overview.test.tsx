@@ -1116,3 +1116,32 @@ test("with the header effect set to none, the page sets no --section-top, neithe
   expect(classes(log)).toContain(LOG_HEIGHT_CLASS);
   expect(classes(grid)).toContain(COLUMN_TOP_CLASS);
 });
+
+test("the page's --now-head-height follows the measured height of the now column's header block as it resizes", async () => {
+  const observed: { target: Element; fire: (height: number) => void }[] = [];
+  const saved = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class {
+    #callback: ResizeObserverCallback;
+    constructor(callback: ResizeObserverCallback) { this.#callback = callback; }
+    observe(target: Element) {
+      observed.push({ target, fire: (height) => this.#callback([{ target, borderBoxSize: [{ blockSize: height, inlineSize: 0 }] } as unknown as ResizeObserverEntry], this as unknown as ResizeObserver) });
+    }
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver;
+  try {
+    localStorage.setItem("holophyte.next.effect", "lava");
+    await mount("#/", fleet({ items: [], runs: threeRuns }, { items: [] }));
+    const page = column("now").parentElement!.parentElement!;
+    const head = column("now").querySelector("[data-overview-head]")!.parentElement!;
+    const headObserver = observed.find((entry) => entry.target === head)!;
+
+    act(() => headObserver.fire(120));
+    expect(page.style.getPropertyValue("--now-head-height")).toBe("120px");
+    act(() => headObserver.fire(184));
+    expect(page.style.getPropertyValue("--now-head-height")).toBe("184px");
+    expect(page.style.getPropertyValue("--section-top")).toBe("calc(var(--now-head-height, 0px) + 2.5rem)");
+  } finally {
+    globalThis.ResizeObserver = saved;
+  }
+});
