@@ -59,7 +59,7 @@ export function WeekBars({ rows, now, colours }: { rows: ShippedRow[]; now: numb
   const week = days.reduce((sum, day) => sum + day.total, 0);
   return (
     <div data-week className="flex flex-col gap-3">
-      <div className="flex min-h-8 items-baseline gap-2">
+      <div className="flex min-h-[30px] items-baseline gap-2 py-1">
         <h2 className="font-sans text-[14px] font-semibold text-ink">This week</h2>
         <span data-week-total className="font-mono text-[12px] text-ink-3">{week} merged</span>
       </div>

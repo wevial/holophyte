@@ -1076,10 +1076,10 @@ test("in 7d with forty-one merges, merged_rows of 20 pages twenty at a time and 
 
 const weekContainer = () => within(column("landed")).getByRole("heading", { name: "This week" }).closest("[data-week]")!.parentElement!;
 
-const LOG_HEIGHT_CLASS = "min-[1200px]:h-[max(calc(var(--panel-height)-2.625rem-var(--band-offset,0px)),var(--log-floor))]";
-const COLUMN_TOP_CLASS = "[--column-top:min(0.875rem,calc((var(--panel-height)-2.625rem-var(--band-offset,0px)-var(--log-floor))*1000))]";
+const LOG_HEIGHT_CLASS = "min-[1200px]:h-[max(calc(var(--panel-height)-2.625rem-var(--section-top,0px)),var(--log-floor))]";
+const COLUMN_TOP_CLASS = "[--column-top:min(0.875rem,calc((var(--panel-height)-2.625rem-var(--section-top,0px)-var(--log-floor))*1000))]";
 
-test("with the header effect set to Lava, the week-chart container and log column carry the band offset and the log height and --column-top subtract it from --panel-height", async () => {
+test("with the header effect set to Lava, the week chart and log column start at the now column's first section, the log lifted by its taller header at 1680px, and the log height and --column-top subtract that offset from --panel-height", async () => {
   localStorage.setItem("holophyte.next.effect", "lava");
   await mount("#/", fleet({ items: [], runs: threeRuns }, { items: [] }));
 
@@ -1092,15 +1092,15 @@ test("with the header effect set to Lava, the week-chart container and log colum
 
   expect(band.style.height).toBe(`${BAND_HEIGHT_PX}px`);
   expect(classes(band)).not.toContain(`h-[${BAND_HEIGHT_PX}px]`);
-  expect(page.style.getPropertyValue("--band-offset")).toBe(`calc(${BAND_HEIGHT_PX}px - 0.875rem)`);
-  expect(classes(weekWrap)).toEqual(expect.arrayContaining(["min-[1200px]:mt-(--band-offset)", "min-[1200px]:sticky", "min-[1200px]:top-(--column-top)"]));
-  expect(classes(log)).toEqual(expect.arrayContaining(["min-[1200px]:mt-(--band-offset)", "min-[1200px]:sticky", "min-[1200px]:top-(--column-top)", LOG_HEIGHT_CLASS]));
+  expect(page.style.getPropertyValue("--section-top")).toBe("calc(var(--now-head-height, 0px) + 2.5rem)");
+  expect(classes(weekWrap)).toEqual(expect.arrayContaining(["min-[1200px]:mt-(--section-top)", "min-[1200px]:sticky", "min-[1200px]:top-(--column-top)"]));
+  expect(classes(log)).toEqual(expect.arrayContaining(["min-[1200px]:mt-(--section-top)", "min-[1680px]:mt-[calc(var(--section-top)-(2.75rem-30px)/2)]", "min-[1200px]:sticky", "min-[1200px]:top-(--column-top)", LOG_HEIGHT_CLASS]));
   expect(classes(grid)).toContain(COLUMN_TOP_CLASS);
-  expect(classes(column("now"))).not.toContain("min-[1200px]:mt-(--band-offset)");
-  expect(classes(mergedWrap)).not.toContain("min-[1200px]:mt-(--band-offset)");
+  expect(classes(column("now"))).not.toContain("min-[1200px]:mt-(--section-top)");
+  expect(classes(mergedWrap)).not.toContain("min-[1200px]:mt-(--section-top)");
 });
 
-test("with the header effect set to none, the page sets no --band-offset, neither column carries the top margin, and log height and --column-top fall back to 0px", async () => {
+test("with the header effect set to none, the page sets no --section-top, neither column carries the top margin, and log height and --column-top fall back to 0px", async () => {
   localStorage.setItem("holophyte.next.effect", "none");
   await mount("#/", fleet({ items: [], runs: threeRuns }, { items: [] }));
 
@@ -1110,9 +1110,9 @@ test("with the header effect set to none, the page sets no --band-offset, neithe
   const log = column("log");
 
   expect(screen.getByRole("main").querySelector("[data-haze]")).toBeNull();
-  expect(page.style.getPropertyValue("--band-offset")).toBe("");
-  expect(classes(weekWrap).some((name) => name.includes("--band-offset"))).toBe(false);
-  expect(classes(log)).not.toContain("min-[1200px]:mt-(--band-offset)");
+  expect(page.style.getPropertyValue("--section-top")).toBe("");
+  expect(classes(weekWrap).some((name) => name.includes("--section-top"))).toBe(false);
+  expect(classes(log)).not.toContain("min-[1200px]:mt-(--section-top)");
   expect(classes(log)).toContain(LOG_HEIGHT_CLASS);
   expect(classes(grid)).toContain(COLUMN_TOP_CLASS);
 });
