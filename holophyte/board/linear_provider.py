@@ -693,19 +693,35 @@ def fetch_description(identifier):
 PROJECT_QUERY = (
     "query($id: String!) { issue(id: $id) { identifier project { id } } }"
 )
+ISSUE_PROJECT_QUERY = (
+    "query($id: String!) { issue(id: $id) { id identifier project { id } } }"
+)
 PROJECT_STATE_QUERY = (
     "query($id: String!) { issue(id: $id) { id identifier project { id }"
     " archivedAt state { type } } }"
 )
 
 
-def _project_issue(query, project_id, identifier):
+def _lookup_issue(query, ref):
     try:
-        issue = _gql(query, {"id": identifier})["issue"]
+        return _gql(query, {"id": ref})["issue"]
     except GraphQLError as e:
         if _issue_not_found(e):
             return None
         raise
+
+
+def _issue_lifecycle(issue):
+    state_type = (issue.get("state") or {}).get("type")
+    if issue.get("archivedAt") or state_type == "canceled":
+        return "canceled"
+    if state_type == "completed":
+        return "completed"
+    return "open"
+
+
+def _project_issue(query, project_id, identifier):
+    issue = _lookup_issue(query, identifier)
     if (issue and issue.get("identifier") == identifier
             and (issue.get("project") or {}).get("id") == project_id):
         return issue
@@ -716,16 +732,23 @@ def issue_in_project(project_id, identifier):
     return _project_issue(PROJECT_QUERY, project_id, identifier) is not None
 
 
+def issue_belongs_to_project(project_id, issue_id, identifier=None):
+    issue = _lookup_issue(ISSUE_PROJECT_QUERY, issue_id)
+    if issue is None and identifier and identifier != issue_id:
+        issue = _lookup_issue(ISSUE_PROJECT_QUERY, identifier)
+        if issue and issue.get("id") not in (None, issue_id):
+            return False
+    return bool(issue and (issue.get("project") or {}).get("id") == project_id)
+
+
 def issue_project_state(project_id, identifier):
     issue = _project_issue(PROJECT_STATE_QUERY, project_id, identifier)
     if issue is None:
         return None
-    state_type = (issue.get("state") or {}).get("type")
-    if issue.get("archivedAt") or state_type == "canceled":
-        state = "canceled"
-    elif state_type == "completed":
-        state = "completed"
-    else:
-        state = "open"
-    return state, issue.get("id")
+    return _issue_lifecycle(issue), issue.get("id")
+
+
+def issue_state_by_id(issue_id):
+    issue = _lookup_issue(PROJECT_STATE_QUERY, issue_id)
+    return None if issue is None else _issue_lifecycle(issue)
 

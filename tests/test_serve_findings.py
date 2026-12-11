@@ -618,6 +618,8 @@ class FindingsLinkActionTests(_FindingsActionCase):
         self.start_with_actions('[board]\nproject_id = "proj-1"\nteam = "team-1"\n')
         before = list(self.conn.iterdump())
         issues = {
+            "issue-1": {"id": "issue-1", "identifier": "KO-1",
+                        "project": {"id": "proj-1"}},
             "KO-77": {"id": "lin-77", "identifier": "KO-77",
                       "project": {"id": "proj-1"}, "archivedAt": None,
                       "state": {"type": "started"}},
@@ -682,6 +684,10 @@ class FindingsLinkActionTests(_FindingsActionCase):
         self.start_with_actions('[board]\nproject_id = "proj-new"\nteam = "NEW"\n')
         before = list(self.conn.iterdump())
         issues = {
+            "issue-1": {"id": "issue-1", "identifier": "KO-1",
+                        "project": {"id": "proj-1"}},
+            "lin-new-1": {"id": "lin-new-1", "identifier": "NEW-1",
+                          "project": {"id": "proj-new"}},
             "NEW-77": {"id": "lin-new-77", "identifier": "NEW-77",
                        "project": {"id": "proj-new"}, "archivedAt": None,
                        "state": {"type": "started"}},
@@ -699,6 +705,92 @@ class FindingsLinkActionTests(_FindingsActionCase):
         self.assertEqual(code, 200)
         self.assertEqual((linked["state"], linked["being_fixed_by"]),
                          ("being_fixed", "NEW-77"))
+
+    def test_post_link_refuses_same_team_retargeted_linear_project(self):
+        old_rows = self.seed_follow_ups()
+        new_ticket = store.tickets.mirror_ticket(
+            self.conn, self.project_id, linear_issue_id="issue-2",
+            linear_identifier="KO-2", title="new project same team",
+            acceptance_criteria=["Given x, then y"],
+            verification_commands=["echo ok"], time_box_ms=25 * MIN)
+        store.tickets.transition(self.conn, new_ticket, "in_flight")
+        new_run = store.claim(self.conn, self.project_id, new_ticket,
+                              now=self.now - DAY)
+        new_ledger = store.follow_ups.record_follow_up(
+            self.conn, new_run, "f" * 40, "guardrail", True, "proj-2 ledger",
+            fingerprint="proj-2-ledger", now=self.now - DAY + MIN)
+        store.follow_ups.settle_ledger(self.conn, new_ledger,
+                                       now=self.now - DAY + 2 * MIN)
+        finish_run(self.conn, new_run, "merged", now=self.now - DAY + 3 * MIN)
+        self.start_with_actions(
+            '[board]\nproject_id = "proj-2"\nteam = "team-1"\n')
+        before = list(self.conn.iterdump())
+        issues = {
+            "issue-1": {"id": "issue-1", "identifier": "KO-1",
+                        "project": {"id": "proj-1"}},
+            "issue-2": {"id": "issue-2", "identifier": "KO-2",
+                        "project": {"id": "proj-2"}},
+            "KO-77": {"id": "lin-77", "identifier": "KO-77",
+                      "project": {"id": "proj-2"}, "archivedAt": None,
+                      "state": {"type": "started"}},
+        }
+
+        with patch.object(linear_provider, "_gql", self.linear_gql(issues)):
+            code, _, body = self.post_link(
+                {"id": old_rows["ledger"], "key": "KO-77"})
+            self.assertEqual(code, 400)
+            self.assertIn("KO-77", body["error"])
+            self.assertEqual(list(self.conn.iterdump()), before)
+
+            code, _, linked = self.post_link(
+                {"id": new_ledger, "key": "KO-77"})
+        self.assertEqual(code, 200)
+        self.assertEqual((linked["state"], linked["being_fixed_by"]),
+                         ("being_fixed", "KO-77"))
+
+    def test_post_link_keeps_live_verified_key_when_mirror_holds_stale_key(self):
+        rows = self.seed_follow_ups()
+        store.tickets.mirror_ticket(
+            self.conn, self.project_id, linear_issue_id="lin-77",
+            linear_identifier="KO-77", title="backlog ticket",
+            acceptance_criteria=["Given x, then y"],
+            verification_commands=["echo ok"], time_box_ms=25 * MIN,
+            board_column="backlog")
+        self.start_with_actions('[board]\nproject_id = "proj-1"\nteam = "team-1"\n')
+        issues = {
+            "issue-1": {"id": "issue-1", "identifier": "KO-1",
+                        "project": {"id": "proj-1"}},
+            "MOVED-77": {"id": "lin-77", "identifier": "MOVED-77",
+                         "project": {"id": "proj-1"}, "archivedAt": None,
+                         "state": {"type": "backlog"}},
+        }
+
+        with patch.object(linear_provider, "_gql", self.linear_gql(issues)):
+            code, _, body = self.post_link(
+                {"id": rows["ledger"], "key": "MOVED-77"})
+        self.assertEqual(code, 200)
+        self.assertEqual((body["state"], body["being_fixed_by"]),
+                         ("being_fixed", "MOVED-77"))
+
+        code, _, listed = self.request(
+            "GET", f"/findings?since={self.now - 7 * DAY}")
+        self.assertEqual(code, 200)
+        by_id = {row["id"]: row for row in listed["follow_ups"]}
+        self.assertEqual((by_id[rows["ledger"]]["state"],
+                          by_id[rows["ledger"]]["being_fixed_by"]),
+                         ("being_fixed", "MOVED-77"))
+
+        store.tickets.mirror_ticket(
+            self.conn, self.project_id, linear_issue_id="lin-77",
+            linear_identifier="FINAL-77", title="backlog ticket",
+            acceptance_criteria=["Given x, then y"],
+            verification_commands=["echo ok"], time_box_ms=25 * MIN,
+            board_column="backlog")
+        code, _, listed = self.request(
+            "GET", f"/findings?since={self.now - 7 * DAY}")
+        self.assertEqual(code, 200)
+        by_id = {row["id"]: row for row in listed["follow_ups"]}
+        self.assertEqual(by_id[rows["ledger"]]["being_fixed_by"], "FINAL-77")
 
 
 if __name__ == "__main__":

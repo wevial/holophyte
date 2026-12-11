@@ -3,7 +3,6 @@ import contextlib
 from datetime import datetime, timezone
 
 import store
-import store.follow_ups
 import store.read
 import store.tickets
 from holophyte import deadline
@@ -268,11 +267,6 @@ def _retire(conn, ticket, row, now, out):
     else:
         line += "; no run to record the intervention against"
     store.tickets.walk_ticket(conn, ticket.id, "abandoned")
-    project_id, issue_id = conn.execute(
-        "SELECT projectId, linearIssueId FROM tickets WHERE id = ?",
-        (ticket.id,)).fetchone()
-    store.follow_ups.unlink_ticket_follow_ups(
-        conn, project_id, identifier, issue_id=issue_id, now=now)
     print(line, file=out)
 
 

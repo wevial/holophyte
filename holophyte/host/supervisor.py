@@ -15,6 +15,7 @@ from time import time
 
 import holophyte
 import store
+import store.follow_ups
 import store.read
 from holophyte import deadline
 from holophyte.board.board_sync import observe_board
@@ -431,8 +432,9 @@ def reconcile_board_closes(conn, project, provider, target, now, out,
     asked_at = asked.get(project)
     if asked_at is not None and now - asked_at < board_ask_ms:
         return
-    if not any(t.activeRunId is None
-               for t in store.read.open_tickets(conn, project)):
+    if (not any(t.activeRunId is None
+                for t in store.read.open_tickets(conn, project))
+            and not store.follow_ups.linked_tickets(conn, project)):
         return
     if linear_budget_low(now, out):
         return
