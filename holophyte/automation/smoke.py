@@ -140,7 +140,7 @@ def file_failure(board, conn, project, fired, sha, failure, now):
     return firing
 
 
-def smoke_one(target, listed, now):
+def smoke_one(target, listed, now, stop):
     config = smoke_config(target)
     if config.mode not in (DRY_RUN, ACT):
         return None
@@ -167,6 +167,10 @@ def smoke_one(target, listed, now):
             return record(conn, project, config.mode, sha, now,
                           f"smoke could not run at {sha[:12]}:"
                           f" {redact_prose(reason)}")
+        if stop.is_set():
+            return record(conn, project, config.mode, sha, now,
+                          f"smoke interrupted at {sha[:12]}:"
+                          " the sweep is stopping")
         if status == 0:
             return record(conn, project, config.mode, sha, now,
                           f"smoke passed at {sha[:12]}")
@@ -190,6 +194,6 @@ def run_smoke_checks(entries, listed, now, stop, out, key):
         if stop.is_set():
             return
         try:
-            smoke_one(entry.target, listed, now)
+            smoke_one(entry.target, listed, now, stop)
         except (Exception, SystemExit) as bad:  # noqa: BLE001 - the boundary
             print(f"[holo2] {key(entry)}: smoke check failed: {bad}", file=out)
