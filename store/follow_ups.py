@@ -182,14 +182,10 @@ class AddressRefused(ValueError):
         self.state = state
 
 
-def _state_of(kind, settled_at, event_kind):
-    if settled_at is None:
-        return "pending"
-    return _SETTLED_STATES.get(event_kind, _EVENTLESS_SETTLE_STATES[kind])
-
-
 def _effective_state(kind, settled_at, event_kind, linked_key):
-    base = _state_of(kind, settled_at, event_kind)
+    if settled_at is None:
+        return "pending", None, "pending"
+    base = _SETTLED_STATES.get(event_kind, _EVENTLESS_SETTLE_STATES[kind])
     if base in _ADDRESSABLE_STATES and linked_key is not None:
         return "being_fixed", linked_key, base
     return base, None, base
@@ -269,16 +265,17 @@ def _check_linkable(conn, follow_up_id, key, *, ticket_verified=False):
     ticket = conn.execute(
         "SELECT status, boardColumn FROM tickets WHERE projectId = ?"
         " AND linearIdentifier = ?", (row[13], key)).fetchone()
-    if ticket is not None:
-        status, column = ticket
-        closed = (status if status == "merged"
-                  else "canceled" if column == "canceled"
-                  else "abandoned" if status == "abandoned" else None)
-        if closed is not None:
-            raise AddressRefused(
-                f"{key} is {closed}; link an open ticket instead", closed)
-    elif not ticket_verified:
-        raise ValueError(f"{key!r} is not a ticket of this project")
+    if ticket is None:
+        if not ticket_verified:
+            raise ValueError(f"{key!r} is not a ticket of this project")
+        return row
+    status, column = ticket
+    closed = (status if status == "merged"
+              else "canceled" if column == "canceled"
+              else "abandoned" if status == "abandoned" else None)
+    if closed is not None:
+        raise AddressRefused(
+            f"{key} is {closed}; link an open ticket instead", closed)
     return row
 
 

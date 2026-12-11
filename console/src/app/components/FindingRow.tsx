@@ -81,18 +81,16 @@ function useRowAction(action: RowAction | null, polled: string) {
   const [inputText, setInputText] = useState("");
   const activeTaken = taken != null && taken.over === polled ? taken : null;
   const activeAction = activeTaken != null ? activeTaken.next : action;
-  const setDone = (fate: RowFate, next: RowAction | null = null) => setTaken({ fate, next, over: polled });
   const busy = steer.isPending || filing;
 
   const send = async (post: Parameters<typeof steer.mutateAsync>[0], fate: RowFate | null, next: RowAction | null = null): Promise<boolean> => {
     const result = await steer.mutateAsync(post);
-    if (result.ok) {
-      if (fate == null) setTaken(null);
-      else setDone(fate, next);
-    } else {
+    if (!result.ok) {
       toast(result.detail);
+      return false;
     }
-    return result.ok;
+    setTaken(fate == null ? null : { fate, next, over: polled });
+    return true;
   };
 
   const openMode = (nextMode: FollowUpMode) => {
@@ -109,11 +107,10 @@ function useRowAction(action: RowAction | null, polled: string) {
     }
     if (activeAction.kind === "unlink") {
       const restore = action?.kind === "address";
-      const next: RowAction | null = restore ? null : { kind: "address", base: activeAction.base, id: activeAction.id, off: activeAction.off };
       await send(
         { label: "Unlink", base: activeAction.base, route: "/actions/finding-unlink", body: { id: activeAction.id }, said: `Unlinked ${activeAction.key} from finding.` },
         restore ? null : unlinkedFate,
-        next,
+        restore ? null : { kind: "address", base: activeAction.base, id: activeAction.id, off: activeAction.off },
       );
       return;
     }
@@ -122,7 +119,7 @@ function useRowAction(action: RowAction | null, polled: string) {
     setFiling(false);
     if (result.ok) {
       toast(`Filed ${result.ticket} in Backlog.`);
-      setDone(filedFate(result.ticket));
+      setTaken({ fate: filedFate(result.ticket), next: null, over: polled });
     } else {
       toast("problems" in result ? (result.problems[0] ?? "The daemon refused the ticket.") : result.error);
     }

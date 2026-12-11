@@ -226,12 +226,12 @@ def _verify_on_board(project, board, key, *, open_only=False):
                            known_secrets(project.config()))
         return 503, {"error": message}
     if not open_only:
-        if not state:
-            return 400, {
-                "error": f"{key!r} is not a ticket of this project"
-                         " (expected an existing ticket key or a 7-40 hex"
-                         " commit SHA)"}
-        return None
+        if state:
+            return None
+        return 400, {
+            "error": f"{key!r} is not a ticket of this project"
+                     " (expected an existing ticket key or a 7-40 hex"
+                     " commit SHA)"}
     if state is None:
         return 400, {"error": f"{key!r} is not a ticket of this project"}
     if state in ("completed", "canceled"):
@@ -263,19 +263,15 @@ def _run_finding_action(project, follow_up_id, preflight, apply, detail, *,
         return _finding_error(follow_up_id, failed)
     finally:
         conn.close()
-    if live_board:
-        failure = board_check(project, board)
-        if failure is not None:
-            return failure
-    target = project if prepare is None else prepare()
+    if live_board and (failure := board_check(project, board)) is not None:
+        return failure
+    conn = open_store(project if prepare is None else prepare())
     try:
-        conn = open_store(target)
-        try:
-            row = apply(conn, live_board)
-        finally:
-            conn.close()
+        row = apply(conn, live_board)
     except (FollowUpNotFound, AddressRefused, ValueError) as failed:
         return _finding_error(follow_up_id, failed)
+    finally:
+        conn.close()
     return 200, {"ok": True, "detail": detail(row), **follow_up_body(row)}
 
 
