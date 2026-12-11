@@ -300,17 +300,12 @@ test("a ledger follow-up offers Mark addressed, saves a reference through /actio
   await mount(fetch);
 
   const ledgerRow = unfold("Follow-ups", "Fail the export test");
-  const unfiledRow = unfold("Follow-ups", "Retry the board sync");
-  const filedRow = unfold("Follow-ups", "Cache the board read");
-  const pendingRow = unfold("Follow-ups", "Trim the log tail");
-  const addressedRow = unfold("Follow-ups", "Pin the schema version");
-
   expect(buttonOf(ledgerRow, /^Mark addressed$/)).toBeDefined();
-  expect(buttonOf(unfiledRow, /^Mark addressed$/)).toBeDefined();
-  expect(buttonOf(filedRow, /^Mark addressed$/)).toBeUndefined();
-  expect(buttonOf(pendingRow, /^Mark addressed$/)).toBeUndefined();
-  expect(buttonOf(addressedRow, /^Mark addressed$/)).toBeUndefined();
-  expect(fateOf(addressedRow)).toBe("addressed by DEMO-9");
+  expect(buttonOf(unfold("Follow-ups", "Retry the board sync"), /^Mark addressed$/)).toBeDefined();
+  for (const text of ["Cache the board read", "Trim the log tail", "Pin the schema version"]) {
+    expect(buttonOf(unfold("Follow-ups", text), /^Mark addressed$/)).toBeUndefined();
+  }
+  expect(fateOf(rowOf("Follow-ups", "Pin the schema version"))).toBe("addressed by DEMO-9");
 
   fireEvent.click(buttonOf(ledgerRow, /^Mark addressed$/)!);
   const input = ledgerRow.querySelector<HTMLInputElement>('input[aria-label="Addressed by"]')!;

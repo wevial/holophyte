@@ -646,36 +646,31 @@ class AddressFollowUpTests(NativeProject):
                 code = stop.code if isinstance(stop.code, int) else 1
         return code, out.getvalue(), err.getvalue()
 
-    def test_holo_finding_address_on_ledger_with_ticket_key_records_addressed(self):
-        row_id = self.add_follow_up("guardrail", "Lint verify commands",
-                                    settle_as="ledger")
+    def test_holo_finding_address_records_addressed_for_ledger_and_unfiled(self):
+        cases = (
+            ("guardrail", "ledger", "NAT-42", "covered by the new lint"),
+            ("feature", "unfiled", "a1b2c3d", None),
+        )
+        expected = []
+        for kind, state, ref, note in cases:
+            with self.subTest(state=state, ref=ref):
+                row_id = self.add_follow_up(kind, f"{state} row",
+                                            settle_as=state)
+                extra = ("-n", note) if note is not None else ()
+                code, out, err = self.run_holo(
+                    "finding", "address", str(row_id), "--by", ref, *extra)
+                self.assertEqual(code, 0, err)
+                self.assertIn(ref, out)
+                expected.append((row_id, ref, note))
 
-        code, out, err = self.run_holo(
-            "finding", "address", str(row_id), "--by", "NAT-42",
-            "-n", "covered by the new lint")
-
-        self.assertEqual(code, 0, err)
-        self.assertIn("NAT-42", out)
-        [event] = events(self.conn, self.run_id, "follow_up_addressed")
-        self.assertEqual(event["id"], row_id)
-        self.assertEqual(event["by"], "NAT-42")
-        self.assertEqual(event["note"], "covered by the new lint")
-        [listed] = store.follow_ups.follow_ups_since(self.conn, 0)
-        self.assertEqual((listed.id, listed.state, listed.addressed_by),
-                         (row_id, "addressed", "NAT-42"))
-
-    def test_holo_finding_address_on_unfiled_with_commit_sha_records_addressed(self):
-        row_id = self.add_follow_up("feature", "Retry the board read",
-                                    settle_as="unfiled")
-
-        code, out, err = self.run_holo(
-            "finding", "address", str(row_id), "--by", "a1b2c3d")
-
-        self.assertEqual(code, 0, err)
-        self.assertIn("a1b2c3d", out)
-        [listed] = store.follow_ups.follow_ups_since(self.conn, 0)
-        self.assertEqual((listed.id, listed.state, listed.addressed_by),
-                         (row_id, "addressed", "a1b2c3d"))
+        recorded = [(e["id"], e["by"], e["note"])
+                    for e in events(self.conn, self.run_id,
+                                    "follow_up_addressed")]
+        self.assertEqual(recorded, expected)
+        listed = {row.id: (row.state, row.addressed_by)
+                  for row in store.follow_ups.follow_ups_since(self.conn, 0)}
+        self.assertEqual(listed, {row_id: ("addressed", ref)
+                                  for row_id, ref, _ in expected})
 
     def test_malformed_references_and_unknown_id_are_refused_without_writes(self):
         row_id = self.add_follow_up("guardrail", "Lint verify commands",
