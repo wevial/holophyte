@@ -170,10 +170,6 @@ class FollowUpNotFound(ValueError):
     pass
 
 
-class _TicketUnverified(ValueError):
-    pass
-
-
 class AddressRefused(ValueError):
     def __init__(self, message, state):
         super().__init__(message)
@@ -226,7 +222,7 @@ def _check_addressable(conn, follow_up_id, by, note=None, *,
             "SELECT 1 FROM tickets WHERE projectId = ?"
             " AND linearIdentifier = ?", (row[13], by)).fetchone()
         if exists is None:
-            raise _TicketUnverified(
+            raise ValueError(
                 f"{by!r} is not a ticket of this project"
                 " (expected an existing ticket key or a 7-40 hex commit SHA)")
     return row, clean_note

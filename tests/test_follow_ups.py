@@ -734,12 +734,16 @@ class AddressFollowUpTests(NativeProject):
 
         self.assertEqual(list(self.conn.iterdump()), before)
 
-    def test_linear_project_validates_unmirrored_done_tickets_and_refuses_others(self):
+    def test_linear_project_validates_mirrored_and_unmirrored_tickets_live(self):
         self.configure('[board]\nproject_id = "proj-1"\nteam = "KO"\n')
+        store.tickets.mirror_ticket(
+            self.conn, self.project_id, linear_issue_id="issue-moved",
+            linear_identifier="KO-50", title="moved away")
         row_id = self.add_follow_up("guardrail", "Lint verify commands",
                                     settle_as="ledger")
         before = list(self.conn.iterdump())
         issues = {
+            "KO-50": {"identifier": "KO-50", "project": {"id": "proj-other"}},
             "KO-77": {"identifier": "KO-77", "project": {"id": "proj-1"}},
             "KO-88": {"identifier": "KO-88", "project": {"id": "proj-other"}},
         }
@@ -756,11 +760,12 @@ class AddressFollowUpTests(NativeProject):
             }])
 
         with patch.object(linear_provider, "_gql", fake_gql):
-            for bad_key in ("KO-88", "KO-99"):
+            for bad_key in ("KO-50", "KO-88", "KO-99"):
                 with self.subTest(ref=bad_key):
                     code, _, err = self.run_holo(
                         "finding", "address", str(row_id), "--by", bad_key)
                     self.assertEqual(code, 2, err)
+            self.assertIn("KO-50", [v["id"] for _, v in queries])
             self.assertEqual(list(self.conn.iterdump()), before)
 
         def unreachable(query, variables=None):
@@ -783,6 +788,30 @@ class AddressFollowUpTests(NativeProject):
         [listed] = store.follow_ups.follow_ups_since(self.conn, 0)
         self.assertEqual((listed.id, listed.state, listed.addressed_by),
                          (row_id, "addressed", "KO-77"))
+
+    def test_refusals_on_cleanly_closed_store_leave_no_wal_sidecars(self):
+        ledger_id = self.add_follow_up("guardrail", "Keep sidecars clean",
+                                       settle_as="ledger")
+        filed_id = self.add_follow_up("feature", "Already filed",
+                                      settle_as="filed")
+        self.conn.close()
+        store_dir = self.project.store_path.parent
+        before_files = sorted(p.name for p in store_dir.iterdir())
+        before_bytes = self.project.store_path.read_bytes()
+        self.assertNotIn("store.db-wal", before_files)
+        self.assertNotIn("store.db-shm", before_files)
+
+        for argv, expected in (
+                (("finding", "address", "9999", "--by", self.key), 1),
+                (("finding", "address", str(filed_id), "--by", self.key), 1),
+                (("finding", "address", str(ledger_id), "--by", "NAT-999999"), 2)):
+            with self.subTest(argv=argv):
+                code, _, _ = self.run_holo(*argv)
+                self.assertEqual(code, expected)
+                self.assertEqual(sorted(p.name for p in store_dir.iterdir()),
+                                 before_files)
+                self.assertEqual(self.project.store_path.read_bytes(),
+                                 before_bytes)
 
     def test_refusals_do_not_adopt_legacy_state_layout(self):
         legacy_target = self.target.parent / "legacy-repo"

@@ -2346,7 +2346,7 @@ follow-up in any state other than `ledger` or `unfiled` (`pending`, `filed`,
 `duplicate`, `superseded`, or already `addressed`) is 409 with `{"error": ...,
 "state": "..."}` naming its current state. Refused requests write nothing to
 the store. A project with no store, or a Linear project whose board cannot be
-reached to verify an unmirrored ticket key, is 503.
+reached to verify a ticket key, is 503.
 
 ## `GET /peers`
 

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from pathlib import Path
 
 import store.read
-from holophyte.board.provider import board_for
+import store.schema
+from holophyte.board.provider import LinearBoard, board_for
 from holophyte.config.config_tables import sweep_config
 from holophyte.host.supervisor import (
     CRITERION_STUCK,
@@ -26,7 +29,6 @@ from store.follow_ups import (
     AddressRefused,
     FollowUpNotFound,
     _check_addressable,
-    _TicketUnverified,
     _validate_inputs,
     address_follow_up,
     follow_ups_since,
@@ -162,6 +164,26 @@ def follow_up_body(row):
             "error": row.error, "addressed_by": row.addressed_by}
 
 
+def _open_preflight(path):
+    store_path = Path(path)
+    if (not Path(f"{store_path}-wal").exists()
+            and not Path(f"{store_path}-shm").exists()):
+        uri = store_path.resolve().as_uri() + "?mode=rw"
+        try:
+            conn = sqlite3.connect(
+                uri, uri=True, timeout=store.schema.BUSY_TIMEOUT_S)
+        except sqlite3.OperationalError:
+            pass
+        else:
+            try:
+                conn.execute("PRAGMA query_only = ON")
+                return conn
+            except sqlite3.Error:
+                conn.close()
+                raise
+    return store.read.open_readonly(store_path)
+
+
 def _parse_address_body(body):
     follow_up_id = body.get("id")
     if type(follow_up_id) is not int or not 0 < follow_up_id < 2**63:
@@ -175,16 +197,13 @@ def _parse_address_body(body):
         return None, (400, {"error": "note must be text"})
     by = by.strip()
     try:
-        _validate_inputs(follow_up_id, by, note)
+        is_ticket, _ = _validate_inputs(follow_up_id, by, note)
     except ValueError as bad:
         return None, (400, {"error": str(bad)})
-    return (follow_up_id, by, note), None
+    return (follow_up_id, by, note, is_ticket), None
 
 
-def _verify_on_board(project, by, unverified):
-    board = board_for(project)
-    if board is None or getattr(board, "native", False):
-        return 400, {"error": str(unverified)}
+def _verify_on_board(project, board, by):
     try:
         found = board.has_ticket(by)
     except (RuntimeError, OSError, json.JSONDecodeError) as failed:
@@ -192,20 +211,22 @@ def _verify_on_board(project, by, unverified):
                            known_secrets(project.config()))
         return 503, {"error": message}
     if not found:
-        return 400, {"error": str(unverified)}
+        return 400, {
+            "error": f"{by!r} is not a ticket of this project"
+                     " (expected an existing ticket key or a 7-40 hex"
+                     " commit SHA)"}
     return None
 
 
-def _preflight_address(project, follow_up_id, by, note):
+def _preflight_address(project, follow_up_id, by, note, is_ticket):
     if not project.store_path.exists():
         return False, (503, no_store(project))
-    conn = store.read.open_readonly(project.store_path)
+    board = board_for(project) if is_ticket else None
+    live_board = isinstance(board, LinearBoard)
+    conn = _open_preflight(project.store_path)
     try:
-        _check_addressable(conn, follow_up_id, by, note=note)
-    except _TicketUnverified as unverified:
-        conn.close()
-        failure = _verify_on_board(project, by, unverified)
-        return (False, failure) if failure is not None else (True, None)
+        _check_addressable(conn, follow_up_id, by, note=note,
+                           ticket_verified=live_board)
     except FollowUpNotFound as missing:
         return False, (404, {"error": "no such follow-up", "id": follow_up_id,
                              "detail": str(missing)})
@@ -213,18 +234,21 @@ def _preflight_address(project, follow_up_id, by, note):
         return False, (409, {"error": str(refused), "state": refused.state})
     except ValueError as bad:
         return False, (400, {"error": str(bad)})
-    else:
-        return False, None
     finally:
         conn.close()
+    if live_board:
+        failure = _verify_on_board(project, board, by)
+        return (False, failure) if failure is not None else (True, None)
+    return False, None
 
 
 def address_finding_action(project, body, *, prepare=None):
     parsed, error = _parse_address_body(body)
     if error is not None:
         return error
-    follow_up_id, by, note = parsed
-    verified, error = _preflight_address(project, follow_up_id, by, note)
+    follow_up_id, by, note, is_ticket = parsed
+    verified, error = _preflight_address(
+        project, follow_up_id, by, note, is_ticket)
     if error is not None:
         return error
     target = project if prepare is None else prepare()

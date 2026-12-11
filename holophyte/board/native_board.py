@@ -189,9 +189,6 @@ class NativeBoard:
             raise RuntimeError(f"no ticket {identifier!r} on native board {self.key}")
         return row[4]
 
-    def has_ticket(self, identifier):
-        return bool(self._rows("linearIdentifier = ?", (identifier,)))
-
 
 def _rewired(conn, project_id, identifier):
     names = dict(conn.execute("SELECT linearIssueId, linearIdentifier"

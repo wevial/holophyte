@@ -453,8 +453,9 @@ class FindingsAddressActionTests(FindingsCase):
                           by_id[rows["ledger"]]["addressed_by"]),
                          ("addressed", fix_key))
 
-    def test_post_validates_unmirrored_linear_tickets_against_configured_project(self):
+    def test_post_validates_mirrored_and_unmirrored_linear_tickets_live(self):
         rows = self.seed_follow_ups()
+        moved_key = self.seed_ticket(50)
         token = self.root / "serve.token"
         token.write_text(self.TOKEN + "\n")
         token.chmod(0o600)
@@ -463,12 +464,15 @@ class FindingsAddressActionTests(FindingsCase):
             '[board]\nproject_id = "proj-1"\nteam = "KO"\n'))
         before = list(self.conn.iterdump())
         issues = {
+            moved_key: {"identifier": moved_key, "project": {"id": "proj-other"}},
             "KO-77": {"identifier": "KO-77", "project": {"id": "proj-1"}},
             "KO-88": {"identifier": "KO-88", "project": {"id": "proj-other"}},
         }
+        queried = []
 
         def fake_gql(query, variables=None):
             ident = (variables or {}).get("id")
+            queried.append(ident)
             if ident in issues:
                 return {"issue": issues[ident]}
             raise linear_provider.GraphQLError([{
@@ -477,12 +481,13 @@ class FindingsAddressActionTests(FindingsCase):
             }])
 
         with patch.object(linear_provider, "_gql", fake_gql):
-            for bad_key in ("KO-88", "KO-99"):
+            for bad_key in (moved_key, "KO-88", "KO-99"):
                 with self.subTest(ref=bad_key):
                     code, _, body = self.post_address(
                         {"id": rows["ledger"], "by": bad_key})
                     self.assertEqual(code, 400)
                     self.assertIn(bad_key, body["error"])
+            self.assertIn(moved_key, queried)
             self.assertEqual(list(self.conn.iterdump()), before)
 
         def unreachable(query, variables=None):
@@ -509,6 +514,28 @@ class FindingsAddressActionTests(FindingsCase):
         self.assertEqual((by_id[rows["ledger"]]["state"],
                           by_id[rows["ledger"]]["addressed_by"]),
                          ("addressed", "KO-77"))
+
+    def test_post_refusals_on_cleanly_closed_store_leave_no_wal_sidecars(self):
+        rows = self.seed_follow_ups()
+        fix_key = self.seed_ticket(42)
+        self.start_with_actions()
+        self.conn.close()
+        store_dir = self.db.parent
+        before_files = sorted(p.name for p in store_dir.iterdir())
+        before_bytes = self.db.read_bytes()
+        self.assertNotIn("store.db-wal", before_files)
+        self.assertNotIn("store.db-shm", before_files)
+
+        for payload, expected_code in (
+                ({"id": 9999, "by": fix_key}, 404),
+                ({"id": rows["filed"], "by": fix_key}, 409),
+                ({"id": rows["ledger"], "by": "KO-999999"}, 400)):
+            with self.subTest(payload=payload):
+                code, _, _ = self.post_address(payload)
+                self.assertEqual(code, expected_code)
+                self.assertEqual(sorted(p.name for p in store_dir.iterdir()),
+                                 before_files)
+                self.assertEqual(self.db.read_bytes(), before_bytes)
 
 
 if __name__ == "__main__":
