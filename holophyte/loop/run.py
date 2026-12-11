@@ -7,6 +7,7 @@ from time import monotonic
 from typing import Any
 
 import store
+import store.follow_ups
 import store.read
 from holophyte.board.projection import block_ticket, ledger
 from holophyte.config.config_tables import merge_config
@@ -81,7 +82,9 @@ def _run_after(project, conn, run_id, provider, task_id, merge_sha, commands):
             if not block_ticket(conn, ticket_id, provider, why):
                 print(f"[holo2] {task_id} could not be moved to"
                       " blocked_on_operator; parking the run anyway")
-            store.park(conn, run_id, "blocked_on_operator", why)
+            with store.transaction(conn):
+                store.park(conn, run_id, "blocked_on_operator", why)
+                store.follow_ups.settle_linked_follow_ups(conn, run_id)
         print(f"[holo2] parked after merge {merge_sha[:12]}: {why}")
         ledger(conn, run_id, task_id, "note",
                f"MERGED to main at {merge_sha}, then {why}\nThe merge stands;"

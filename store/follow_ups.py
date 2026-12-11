@@ -267,25 +267,25 @@ def _validate_link_inputs(follow_up_id, key, note):
 def _fetch_follow_up(conn, follow_up_id):
     row = conn.execute(
         f"SELECT {_WINDOW_COLUMNS}, f.fingerprint, r.projectId,"
-        f" p.linearTeamId, ({_LATEST_EVENT}), ({_LATEST_EVENT_PROJECT}),"
-        f" ({_LATEST_LINK})"
+        f" p.linearTeamId, t.linearIssueId, ({_LATEST_EVENT}),"
+        f" ({_LATEST_EVENT_PROJECT}), ({_LATEST_LINK})"
         " FROM followUps f JOIN runs r ON r.id = f.runId"
         " JOIN tickets t ON t.id = f.ticketId"
         " JOIN projects p ON p.id = r.projectId WHERE f.id = ?",
         (*_SETTLED_STATES, *_SETTLED_STATES, follow_up_id)).fetchone()
     if row is None:
         raise FollowUpNotFound(f"no follow-up {follow_up_id}")
-    linked_key, linked_issue_id, stale_key = _link_target(row[17])
+    linked_key, linked_issue_id, stale_key = _link_target(row[18])
     resolved = _current_key(
         conn, row[13], linked_key, linked_issue_id, stale_key)
     state, being_fixed_by, base = _effective_state(
-        row[3], row[8], row[15], resolved)
-    return row, state, being_fixed_by, base, row[14], row[16]
+        row[3], row[8], row[16], resolved)
+    return row, state, being_fixed_by, base, row[14], row[15], row[17]
 
 
 def _check_addressable(conn, follow_up_id, by, is_ticket, *,
                        ticket_verified=False):
-    row, state, _, _, _, _ = _fetch_follow_up(conn, follow_up_id)
+    row, state, _, _, _, _, _ = _fetch_follow_up(conn, follow_up_id)
     if state not in _ADDRESSABLE_STATES:
         raise AddressRefused(
             f"follow-up {follow_up_id} is {state}; only ledger and"
@@ -313,8 +313,8 @@ def _closed_mirror_state(status, column, live_verified, merged_run=False):
 
 def _check_linkable(conn, follow_up_id, key, *, verified_team=None,
                     verified_project=None, ticket_issue_id=None):
-    row, state, _, _, team, finding_project = _fetch_follow_up(
-        conn, follow_up_id)
+    row, state, _, _, team, origin_issue_id, finding_project = (
+        _fetch_follow_up(conn, follow_up_id))
     if state not in _LINKABLE_STATES:
         raise AddressRefused(
             f"follow-up {follow_up_id} is {state}; only ledger, unfiled or"
@@ -324,31 +324,35 @@ def _check_linkable(conn, follow_up_id, key, *, verified_team=None,
     if (verified_project is not None and finding_project is not None
             and verified_project != finding_project):
         raise ValueError(f"{key!r} is not a ticket of this project")
+    origin = ((origin_issue_id, row[2]) if finding_project is None else None)
     ticket = conn.execute(
         "SELECT t.status, t.boardColumn, t.linearIssueId, t.linearIdentifier,"
         " EXISTS (SELECT 1 FROM runs r WHERE r.ticketId = t.id"
-        "         AND r.outcome = 'merged'"
-        "         AND NOT EXISTS (SELECT 1 FROM runEvents e"
-        "                         WHERE e.runId = r.id"
-        "                         AND e.kind = 'reverted'))"
+        "         AND ((r.outcome = 'merged'"
+        "               AND NOT EXISTS (SELECT 1 FROM runEvents e"
+        "                               WHERE e.runId = r.id"
+        "                               AND e.kind = 'reverted'))"
+        "              OR (r.id = t.lastRunId AND r.endedAt IS NULL"
+        "                  AND r.phase = 'blocked_on_operator'"
+        "                  AND r.parkKind IS NOT 'contradiction')))"
         " FROM tickets t WHERE t.projectId = ? AND (t.linearIdentifier = ?"
         " OR (? IS NOT NULL AND t.linearIssueId = ?))",
         (row[13], key, ticket_issue_id, ticket_issue_id)).fetchone()
     if ticket is None:
         if verified_team is None:
             raise ValueError(f"{key!r} is not a ticket of this project")
-        return row, ticket_issue_id, None
+        return row, ticket_issue_id, None, origin
     status, column, issue_id, mirror_key, merged_run = ticket
     closed = _closed_mirror_state(
         status, column, verified_team is not None, bool(merged_run))
     if closed is not None:
         raise AddressRefused(
             f"{key} is {closed}; link an open ticket instead", closed)
-    return row, ticket_issue_id or issue_id, mirror_key
+    return row, ticket_issue_id or issue_id, mirror_key, origin
 
 
 def _check_unlinkable(conn, follow_up_id):
-    row, state, linked_key, base, _, _ = _fetch_follow_up(conn, follow_up_id)
+    row, state, linked_key, base, _, _, _ = _fetch_follow_up(conn, follow_up_id)
     if state != "being_fixed":
         raise AddressRefused(
             f"follow-up {follow_up_id} is {state}; only a linked follow-up"
@@ -386,7 +390,7 @@ def link_follow_up(conn, follow_up_id, key, note=None, now=None, *,
     clean_note = _validate_link_inputs(follow_up_id, key, note)
     now = _now(now)
     with _transaction(conn):
-        row, issue_id, mirror_key = _check_linkable(
+        row, issue_id, mirror_key, _ = _check_linkable(
             conn, follow_up_id, key, verified_team=verified_team,
             verified_project=verified_project,
             ticket_issue_id=ticket_issue_id)

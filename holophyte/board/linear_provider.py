@@ -693,6 +693,9 @@ def fetch_description(identifier):
 PROJECT_QUERY = (
     "query($id: String!) { issue(id: $id) { identifier project { id } } }"
 )
+ISSUE_PROJECT_QUERY = (
+    "query($id: String!) { issue(id: $id) { id identifier project { id } } }"
+)
 PROJECT_STATE_QUERY = (
     "query($id: String!) { issue(id: $id) { id identifier project { id }"
     " archivedAt state { type } } }"
@@ -727,6 +730,15 @@ def _project_issue(query, project_id, identifier):
 
 def issue_in_project(project_id, identifier):
     return _project_issue(PROJECT_QUERY, project_id, identifier) is not None
+
+
+def issue_belongs_to_project(project_id, issue_id, identifier=None):
+    issue = _lookup_issue(ISSUE_PROJECT_QUERY, issue_id)
+    if issue is None and identifier and identifier != issue_id:
+        issue = _lookup_issue(ISSUE_PROJECT_QUERY, identifier)
+        if issue and issue.get("id") not in (None, issue_id):
+            return False
+    return bool(issue and (issue.get("project") or {}).get("id") == project_id)
 
 
 def issue_project_state(project_id, identifier):

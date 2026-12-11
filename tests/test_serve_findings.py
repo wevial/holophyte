@@ -781,6 +781,36 @@ class FindingsLinkActionTests(_FindingsActionCase):
         self.assertEqual((linked["state"], linked["being_fixed_by"]),
                          ("being_fixed", "KO-88"))
 
+    def test_post_link_refuses_pre_upgrade_finding_after_same_team_retarget(self):
+        rows = self.seed_follow_ups()
+        self.start_with_actions(
+            '[board]\nproject_id = "proj-2"\nteam = "team-1"\n')
+        before = list(self.conn.iterdump())
+        issues = {
+            "issue-1": {"id": "issue-1", "identifier": "KO-1",
+                        "project": {"id": "proj-1"}},
+            "KO-88": {"id": "lin-88", "identifier": "KO-88",
+                      "project": {"id": "proj-2"}, "archivedAt": None,
+                      "state": {"type": "started"}},
+            "KO-77": {"id": "lin-77", "identifier": "KO-77",
+                      "project": {"id": "proj-1"}, "archivedAt": None,
+                      "state": {"type": "started"}},
+        }
+        with patch.object(linear_provider, "_gql", self.linear_gql(issues)):
+            code, _, body = self.post_link(
+                {"id": rows["ledger"], "key": "KO-88"})
+            self.assertEqual(code, 400)
+            self.assertIn("KO-88", body["error"])
+            self.assertEqual(list(self.conn.iterdump()), before)
+
+            self.start_with_actions(
+                '[board]\nproject_id = "proj-1"\nteam = "team-1"\n')
+            code, _, linked = self.post_link(
+                {"id": rows["ledger"], "key": "KO-77"})
+        self.assertEqual(code, 200)
+        self.assertEqual((linked["state"], linked["being_fixed_by"]),
+                         ("being_fixed", "KO-77"))
+
     def test_post_link_keeps_live_verified_key_when_mirror_holds_stale_key(self):
         rows = self.seed_follow_ups()
         store.tickets.mirror_ticket(

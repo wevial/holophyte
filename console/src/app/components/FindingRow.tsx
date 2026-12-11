@@ -1,4 +1,4 @@
-import { useContext, useId, useState } from "react";
+import { useContext, useId, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { fileTicket } from "../../lib/boardWrites";
 import type { Severity } from "../../lib/findings";
@@ -71,26 +71,34 @@ type FollowUpMode = "address" | "link" | null;
  *  optional follow-on action) over the `polled` fate line it replaced,
  *  until a poll reads another; a refusal says its reason in the toast
  *  and leaves the button enabled. */
-function useRowAction(action: RowAction | null, polled: string) {
+function useRowAction(action: RowAction | null, polled: string, read: number) {
   const steer = useAction();
   const deps = useContext(PollDepsContext);
   const toast = useToast();
   const [filing, setFiling] = useState(false);
-  const [taken, setTaken] = useState<{ fate: RowFate; next: RowAction | null; over: string } | null>(null);
+  const [taken, setTaken] = useState<{ fate: RowFate; next: RowAction | null; over: string; overRead: number | null } | null>(null);
   const [mode, setMode] = useState<FollowUpMode>(null);
   const [inputText, setInputText] = useState("");
-  if (taken != null && taken.over !== polled) setTaken(null);
-  const activeTaken = taken != null && taken.over === polled ? taken : null;
+  const readRef = useRef(read);
+  readRef.current = read;
+  const stale = taken != null && (taken.over !== polled || (taken.overRead != null && taken.overRead !== read));
+  if (stale) setTaken(null);
+  const activeTaken = taken != null && !stale ? taken : null;
   const activeAction = activeTaken != null ? activeTaken.next : action;
   const busy = steer.isPending || filing;
 
-  const send = async (post: Parameters<typeof steer.mutateAsync>[0], fate: RowFate | null, next: RowAction | null = null): Promise<boolean> => {
+  const send = async (
+    post: Parameters<typeof steer.mutateAsync>[0],
+    fate: RowFate | null,
+    next: RowAction | null = null,
+    clearOnRead = false,
+  ): Promise<boolean> => {
     const result = await steer.mutateAsync(post);
     if (!result.ok) {
       toast(result.detail);
       return false;
     }
-    setTaken(fate == null ? null : { fate, next, over: polled });
+    setTaken(fate == null ? null : { fate, next, over: polled, overRead: clearOnRead ? readRef.current : null });
     return true;
   };
 
@@ -112,6 +120,7 @@ function useRowAction(action: RowAction | null, polled: string) {
         { label: "Unlink", base: activeAction.base, route: "/actions/finding-unlink", body: { id: activeAction.id }, said: `Unlinked ${activeAction.key} from finding.` },
         restore ? null : unlinkedFate,
         restore ? null : { kind: "address", base: activeAction.base, id: activeAction.id, off: activeAction.off },
+        true,
       );
       return;
     }
@@ -120,7 +129,7 @@ function useRowAction(action: RowAction | null, polled: string) {
     setFiling(false);
     if (result.ok) {
       toast(`Filed ${result.ticket} in Backlog.`);
-      setTaken({ fate: filedFate(result.ticket), next: null, over: polled });
+      setTaken({ fate: filedFate(result.ticket), next: null, over: polled, overRead: null });
     } else {
       toast("problems" in result ? (result.problems[0] ?? "The daemon refused the ticket.") : result.error);
     }
@@ -134,7 +143,7 @@ function useRowAction(action: RowAction | null, polled: string) {
       ? { label: "Link ticket", route: "/actions/finding-link", body: { id: activeAction.id, key: value }, said: `Linked finding to ${value}.` }
       : { label: "Mark addressed", route: "/actions/finding-address", body: { id: activeAction.id, by: value }, said: `Marked finding addressed by ${value}.` };
     const next: RowAction | null = linking ? { kind: "unlink", base: activeAction.base, id: activeAction.id, key: value, off: activeAction.off } : null;
-    if (await send({ ...post, base: activeAction.base }, linking ? beingFixedFate(value) : addressedFate(value), next)) openMode(null);
+    if (await send({ ...post, base: activeAction.base }, linking ? beingFixedFate(value) : addressedFate(value), next, linking)) openMode(null);
   };
 
   return { busy, done: activeTaken?.fate ?? null, activeAction, press, mode, openMode, inputText, setInputText, save };
@@ -213,7 +222,7 @@ function AddressAction({ off, state }: { off: string | null; state: ReturnType<t
  *  stands while the page is mounted. */
 export function FindingRow({ row, showProject }: { row: FindingRowView; showProject: boolean }) {
   const [open, setOpen] = useState(false);
-  const rowAction = useRowAction(row.action, row.fate.line);
+  const rowAction = useRowAction(row.action, row.fate.line, row.read);
   const body = useId();
   const fate = rowAction.done ?? row.fate;
   return (

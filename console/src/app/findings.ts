@@ -68,6 +68,8 @@ export interface FindingRowView {
   action: RowAction | null;
   /** On open findings and follow-ups only. */
   scout: ScoutTarget | null;
+  /** The host's successful `/findings` read count that produced this row. */
+  read: number;
 }
 
 interface TaggedFinding {
@@ -242,7 +244,7 @@ function titled(message: string): { title: string; text: string } {
 
 const placeOf = (path: string, line: number | null | undefined) => (line == null ? path : `${path}:${line}`);
 
-function findingRow(project: string, base: string, run: FindingsRun, found: Entry, fate: RowFate): FindingRowView {
+function findingRow(project: string, base: string, run: FindingsRun, found: Entry, fate: RowFate, read: number): FindingRowView {
   const { finding } = found.entry;
   const path = findingPath(finding);
   return {
@@ -258,6 +260,7 @@ function findingRow(project: string, base: string, run: FindingsRun, found: Entr
     run: run.run,
     action: null,
     scout: null,
+    read,
   };
 }
 
@@ -283,7 +286,7 @@ function sourceOf(row: FollowUpRow, run: FindingsRun | undefined): Finding | und
   return findings.find((finding) => findingPath(finding) === row.path && (row.line == null || finding.line === row.line));
 }
 
-function followUpRow(project: string, base: string, row: FollowUpRow, run: FindingsRun | undefined, actions: boolean): FindingRowView {
+function followUpRow(project: string, base: string, row: FollowUpRow, run: FindingsRun | undefined, actions: boolean, read: number): FindingRowView {
   const source = sourceOf(row, run);
   const { title, text } = titled(row.text);
   const addressable = row.state === "ledger" || row.state === "unfiled";
@@ -307,6 +310,7 @@ function followUpRow(project: string, base: string, row: FollowUpRow, run: Findi
     run: null,
     action,
     scout: findingScout(project, row.ticket, row.run, { title, path: row.path, line: row.line }, actions),
+    read,
   };
 }
 
@@ -320,7 +324,7 @@ function threadTicket(run: FindingsRun, message: string): string {
   return `# ${head}\n\n## Summary\n\n${message.trim()}\n\nRaised as an advisory thread${where} for ${run.ticket}.\n`;
 }
 
-function advisoryRow(project: string, base: string, run: FindingsRun, advisory: AdvisoryFinding, index: number, actions: boolean): FindingRowView {
+function advisoryRow(project: string, base: string, run: FindingsRun, advisory: AdvisoryFinding, index: number, actions: boolean, read: number): FindingRowView {
   const pr = run.pr_url ? `${prLabel(run.pr_url)} · ` : "";
   const off = !actions ? ACTIONS_OFF : underHost(base) ? null : HOST_ONLY;
   return {
@@ -336,12 +340,13 @@ function advisoryRow(project: string, base: string, run: FindingsRun, advisory: 
     run: null,
     action: { kind: "file", base, body: threadTicket(run, advisory.message), off },
     scout: null,
+    read,
   };
 }
 
 const newestRound = (run: FindingsRun) => Math.max(0, ...run.rounds.map((round) => round.ended_ms ?? round.started_ms));
 
-function addHost(page: FindingsPage, host: Host, answer: Findings, window: FindingsWindow): void {
+function addHost(page: FindingsPage, host: Host, answer: Findings, window: FindingsWindow, read: number): void {
   const project = host.project == null ? host.label : projectName(host.project);
   const status = host.contract_error ? undefined : (host.status ?? undefined);
   const actions = host.status?.actions === true;
@@ -364,21 +369,21 @@ function addHost(page: FindingsPage, host: Host, answer: Findings, window: Findi
       if (entry.fate === "open" && !merged) {
         const idle = idleOf(run, live);
         const fixing = live.find((each) => each.state === "running")?.run;
-        const row = findingRow(project, host.base, run, found, openFate(idle, fixing));
+        const row = findingRow(project, host.base, run, found, openFate(idle, fixing), read);
         if (idle != null) row.action = steerAction(host.base, run.ticket, found, actions);
         row.scout = findingScout(project, run.ticket, run.run, { title: row.title, path: row.path, line: entry.finding.line }, actions);
         page.open.push({ ...tagged, idle, row });
       } else {
-        page.settled.push({ ...tagged, row: findingRow(project, host.base, run, found, settledFate(found, merged)) });
+        page.settled.push({ ...tagged, row: findingRow(project, host.base, run, found, settledFate(found, merged), read) });
       }
     }
     run.advisories.forEach((advisory, index) => {
-      page.followUps.push({ pending: false, at: newestRound(run), row: advisoryRow(project, host.base, run, advisory, index, actions) });
+      page.followUps.push({ pending: false, at: newestRound(run), row: advisoryRow(project, host.base, run, advisory, index, actions, read) });
     });
   }
   for (const row of answer.follow_ups) {
     const run = answer.runs.find((each) => each.run === row.run);
-    page.followUps.push({ pending: row.state === "pending", at: row.created_ms, row: followUpRow(project, host.base, row, run, actions) });
+    page.followUps.push({ pending: row.state === "pending", at: row.created_ms, row: followUpRow(project, host.base, row, run, actions, read) });
     if (row.kind === "feature" && row.state === "pending") page.drafts += 1;
   }
   for (const defect of answer.ticket_defects) page.defects.push({ ...defect, project, base: host.base, actions });
@@ -387,7 +392,7 @@ function addHost(page: FindingsPage, host: Host, answer: Findings, window: Findi
 function useSortedPage(hosts: Host[], window: FindingsWindow, project: string | undefined): FindingsPage {
   const { answered, answers } = useFindings(hosts, window, useContext(PollDepsContext));
   const page: FindingsPage = { project, answered, reviews: 0, findings: 0, drafts: 0, open: [], followUps: [], settled: [], clean: [], defects: [] };
-  for (const { host, findings } of answers) addHost(page, host, findings, window);
+  for (const { host, findings, read } of answers) addHost(page, host, findings, window, read);
   page.open.sort(worstFirst);
   page.settled.sort(worstFirst);
   page.followUps.sort(pendingFirst);

@@ -3,6 +3,7 @@ import subprocess
 from dataclasses import replace
 
 import store
+import store.follow_ups
 import store.read
 from holophyte.babysit.babysitter import _babysit
 from holophyte.board.projection import block_ticket, ledger, merge_drift, mirror_task
@@ -354,11 +355,28 @@ def _verify_at_gate(project, conn, run_id, provider, task_id, branch, wt,
     return ok, out
 
 
+def _has_linked_findings(conn, run_id, task_id, issue_id):
+    if conn is None or run_id is None:
+        return False
+    row = conn.execute("SELECT projectId FROM runs WHERE id = ?",
+                       (run_id,)).fetchone()
+    if row is None:
+        return False
+    return any(
+        (linked_issue is not None and issue_id is not None
+         and linked_issue == issue_id)
+        or linked_key == task_id
+        for linked_key, linked_issue
+        in store.follow_ups.linked_tickets(conn, row[0]))
+
+
 def _check_contract_at_gate(conn, run_id, provider, task_id, issue_id, branch,
                             sha):
     # A body edited since the claim is a contract this candidate never answered.
     store_mode = getattr(provider, "store_mode", False) is True
-    if store_mode or isinstance(provider, LinearBoard):
+    if store_mode or (isinstance(provider, LinearBoard)
+                      and _has_linked_findings(conn, run_id, task_id,
+                                               issue_id)):
         _end_if_canceled(conn, run_id, provider, task_id, issue_id)
     drift, live = merge_drift(conn, run_id, provider, issue_id)
     if drift and store_mode:

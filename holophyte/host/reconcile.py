@@ -196,18 +196,43 @@ def _mark_canceled_mirrors(conn, project, open_tickets, canceled_links, closed):
             closed[ticket.linearIdentifier] = "canceled"
 
 
-def _abort_canceled_link(target, conn, project, provider, key, run_id):
+def _project_target(target, conn, project):
+    if target is not None:
+        return target
     from holophyte.config.project import Project
+    repo = conn.execute("SELECT repoPath FROM projects WHERE id = ?",
+                        (project,)).fetchone()
+    return None if repo is None else Project.locate(repo[0])
+
+
+def _active_pr_allows_cancel(target, conn, project, key, run_id):
+    row = conn.execute("SELECT prUrl FROM runs WHERE id = ?",
+                       (run_id,)).fetchone()
+    pull = None if row is None or not row[0] else pr_status.parse_pr_url(row[0])
+    if pull is None:
+        return True
+    target = _project_target(target, conn, project)
+    if target is None or _budget_low():
+        return False
+    deadline.check(f"{key}'s active pull request cancel check")
+    try:
+        status = pr_status.pull_status(target, pull)
+    except Exception as e:
+        print(f"[holo2] {key}: {pull.url} could not be read before its cancel"
+              f" ({e}); active run {run_id} stays running")
+        return False
+    GITHUB_BUDGET.remember(status)
+    return not status.merged
+
+
+def _abort_canceled_link(target, conn, project, provider, key, run_id):
     from holophyte.loop.stop import abort_requested, abort_run
     row = conn.execute("SELECT phase FROM runs WHERE id = ?",
                        (run_id,)).fetchone()
     if (row is None or row[0] in store.PARKED_PHASES
             or abort_requested(conn, run_id)):
         return
-    if target is None:
-        repo = conn.execute("SELECT repoPath FROM projects WHERE id = ?",
-                            (project,)).fetchone()
-        target = None if repo is None else Project.locate(repo[0])
+    target = _project_target(target, conn, project)
     note = f"{key} was canceled on the board"
     try:
         abort_run(target, conn, run_id, note, provider=provider,
@@ -232,6 +257,9 @@ def _apply_canceled_links(target, conn, project, provider, canceled_links, *,
         ticket_id, status, active_run_id, mirror_issue_id = row
         resolved_issue = issue_id or mirror_issue_id
         if active_run_id is not None:
+            if not _active_pr_allows_cancel(
+                    target, conn, project, key, active_run_id):
+                continue
             _abort_canceled_link(
                 target, conn, project, provider, key, active_run_id)
             store.follow_ups.unlink_ticket_follow_ups(

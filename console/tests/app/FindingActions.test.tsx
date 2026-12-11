@@ -378,12 +378,13 @@ test("a ledger follow-up offers Link ticket, saves a key through /actions/findin
 
   let release: (response: Response) => void = () => {};
   let held = new Promise<Response>((resolve) => (release = resolve));
-  const { fetch, posts } = daemon({
+  const opts: Parameters<typeof daemon>[0] = {
     runs: [],
     followUps: [ledgerFollowUp, unfiled, filed, linked],
     actions: true,
     answer: () => held,
-  });
+  };
+  const { fetch, posts } = daemon(opts);
   await mount(fetch);
 
   const ledgerRow = unfold("Follow-ups", "Fail the export test");
@@ -417,6 +418,7 @@ test("a ledger follow-up offers Link ticket, saves a key through /actions/findin
   expect(buttonOf(ledgerRow, /^Saving…$/)).toBeDefined();
 
   await act(async () => {
+    opts.followUps = [{ ...ledgerFollowUp, state: "being_fixed", being_fixed_by: "DEMO-2" }, unfiled, filed, linked];
     release(Response.json({ action: "finding-link", ok: true, detail: "follow-up 11 linked to DEMO-2", ...ledgerFollowUp, state: "being_fixed", being_fixed_by: "DEMO-2" }));
     await settle();
   });
@@ -425,7 +427,6 @@ test("a ledger follow-up offers Link ticket, saves a key through /actions/findin
   expect(ledgerRow.querySelector("[data-fate-word]")!.textContent).toBe("being fixed");
   expect(ledgerRow.querySelector("[data-state]")!.getAttribute("data-state")).toBe("running");
   expect(fateOf(ledgerRow)).toBe("being fixed by DEMO-2");
-  expect(ledgerRow.querySelector("[data-fate] .stamp")).not.toBeNull();
   expect(buttonOf(ledgerRow, /^Unlink$/)).toBeDefined();
   expect(buttonOf(ledgerRow, /Link ticket|Mark addressed|Save/)).toBeUndefined();
   expect(toast()).toBe("Linked finding to DEMO-2.");
@@ -441,6 +442,7 @@ test("a ledger follow-up offers Link ticket, saves a key through /actions/findin
   expect(buttonOf(ledgerRow, /^Unlinking…$/)).toBeDefined();
 
   await act(async () => {
+    opts.followUps = [ledgerFollowUp, unfiled, filed, linked];
     release(Response.json({ action: "finding-unlink", ok: true, detail: "follow-up 11 unlinked", ...ledgerFollowUp, state: "ledger", being_fixed_by: null }));
     await settle();
   });
@@ -509,6 +511,46 @@ test("after a poll confirms a console link, returning to the original ledger sta
   expect(buttonOf(row, /^Unlink$/)).toBeDefined();
 
   opts.followUps = [ledgerFollowUp];
+  await act(async () => {
+    await client.invalidateQueries();
+    await settle();
+  });
+  for (let step = 0; step < 6; step += 1) await act(settle);
+
+  expect(fateOf(row)).toBe("added to the findings ledger when DEMO-5 merged");
+  expect(buttonOf(row, /^Link ticket$/)).toBeDefined();
+  expect(buttonOf(row, /^Mark addressed$/)).toBeDefined();
+  expect(buttonOf(row, /^Unlink$/)).toBeUndefined();
+});
+
+test("after a findings outage during which an external unlink restores the ledger, recovery clears the optimistic link", async () => {
+  let findingsDown = false;
+  const opts: Parameters<typeof daemon>[0] = { runs: [], followUps: [ledgerFollowUp], actions: true };
+  opts.answer = async () => {
+    findingsDown = true;
+    return Response.json({ action: "finding-link", ok: true, detail: "follow-up 11 linked to DEMO-2", ...ledgerFollowUp, state: "being_fixed", being_fixed_by: "DEMO-2" });
+  };
+  const base = daemon(opts);
+  const fetch: Fetch = async (url, init) => {
+    if (findingsDown && url.includes("/findings?")) return new Response("unavailable", { status: 503 });
+    return base.fetch(url, init);
+  };
+  const { client } = await mount(fetch);
+
+  const row = unfold("Follow-ups", "Fail the export test");
+  fireEvent.click(buttonOf(row, /^Link ticket$/)!);
+  fireEvent.change(row.querySelector<HTMLInputElement>('input[aria-label="Ticket key"]')!, { target: { value: "DEMO-2" } });
+  await act(async () => {
+    fireEvent.click(buttonOf(row, /^Save$/)!);
+    await settle();
+  });
+  for (let step = 0; step < 6; step += 1) await act(settle);
+  expect(fateOf(row)).toBe("being fixed by DEMO-2");
+  expect(row.querySelector("[data-fate] .stamp")).not.toBeNull();
+  expect(buttonOf(row, /^Unlink$/)).toBeDefined();
+
+  // Findings reads recover with the original ledger state (external unlink during outage).
+  findingsDown = false;
   await act(async () => {
     await client.invalidateQueries();
     await settle();
