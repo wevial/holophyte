@@ -2332,19 +2332,20 @@ Findings page's "Mark addressed" action call this route.
 {"id": 7, "by": "KO-245", "note": "covered by the new lint"}
 ```
 
-`id` (required) is the positive integer follow-up id; `by` (required) is a
-ticket key of the project or a 7-40 hex commit SHA; `note` (optional) is free
-text. On success it answers 200 with `ok: true`, `detail`, `action`, `recorded`
-(null) and every field of the updated follow-up body (`id`, `run`, `ticket`,
-`kind`, `text`, `path`, `line`, `created_ms`, `settled_ms`, `state`:
+`id` (required) is the positive integer follow-up id; `by` (required) is an
+existing ticket key of the project or a 7-40 hex commit SHA; `note` (optional)
+is free text. On success it answers 200 with `ok: true`, `detail`, `action`,
+`recorded` (null) and every field of the updated follow-up body (`id`, `run`,
+`ticket`, `kind`, `text`, `path`, `line`, `created_ms`, `settled_ms`, `state`:
 `"addressed"`, `filed_as`, `duplicate_of`, `error`, `addressed_by`).
 
-A missing or non-positive `id`, a missing or malformed `by`, or a non-string
-`note` is 400 with `{"error": ...}`. An unknown follow-up `id` is 404. A
+A missing or non-positive `id`, a missing, malformed or unknown-ticket `by`, or
+a non-string `note` is 400 with `{"error": ...}`. An unknown follow-up `id` is
+404 with `{"error": "no such follow-up", "id": ..., "detail": ...}`. A
 follow-up in any state other than `ledger` or `unfiled` (`pending`, `filed`,
 `duplicate`, `superseded`, or already `addressed`) is 409 with `{"error": ...,
-"state": "..."}` naming its current state, and nothing is written. A project
-with no store is 503.
+"state": "..."}` naming its current state. Refused requests write nothing to
+the store. A project with no store is 503.
 
 ## `GET /peers`
 

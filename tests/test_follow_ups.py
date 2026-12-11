@@ -646,52 +646,68 @@ class AddressFollowUpTests(NativeProject):
                 code = stop.code if isinstance(stop.code, int) else 1
         return code, out.getvalue(), err.getvalue()
 
-    def test_holo_finding_address_records_addressed_for_ledger_and_unfiled(self):
-        cases = (
-            ("guardrail", "ledger", "NAT-42", "covered by the new lint"),
-            ("feature", "unfiled", "a1b2c3d", None),
-        )
-        expected = []
-        for kind, state, ref, note in cases:
-            with self.subTest(state=state, ref=ref):
-                row_id = self.add_follow_up(kind, f"{state} row",
-                                            settle_as=state)
-                extra = ("-n", note) if note is not None else ()
-                code, out, err = self.run_holo(
-                    "finding", "address", str(row_id), "--by", ref, *extra)
-                self.assertEqual(code, 0, err)
-                self.assertIn(ref, out)
-                expected.append((row_id, ref, note))
+    def test_holo_finding_address_on_ledger_with_ticket_key_records_addressed(self):
+        fix_key = store.board.file_ticket(self.conn, self.project_id, "NAT",
+                                          VALID_BODY)
+        row_id = self.add_follow_up("guardrail", "Lint verify commands",
+                                    settle_as="ledger")
 
-        recorded = [(e["id"], e["by"], e["note"])
-                    for e in events(self.conn, self.run_id,
-                                    "follow_up_addressed")]
-        self.assertEqual(recorded, expected)
-        listed = {row.id: (row.state, row.addressed_by)
-                  for row in store.follow_ups.follow_ups_since(self.conn, 0)}
-        self.assertEqual(listed, {row_id: ("addressed", ref)
-                                  for row_id, ref, _ in expected})
+        code, out, err = self.run_holo(
+            "finding", "address", str(row_id), "--by", fix_key,
+            "-n", "covered by the new lint")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn(fix_key, out)
+        [event] = events(self.conn, self.run_id, "follow_up_addressed")
+        self.assertEqual(event["id"], row_id)
+        self.assertEqual(event["by"], fix_key)
+        self.assertEqual(event["note"], "covered by the new lint")
+        [listed] = store.follow_ups.follow_ups_since(self.conn, 0)
+        self.assertEqual((listed.id, listed.state, listed.addressed_by),
+                         (row_id, "addressed", fix_key))
+
+    def test_holo_finding_address_on_unfiled_with_commit_sha_records_addressed(self):
+        row_id = self.add_follow_up("feature", "Retry the board read",
+                                    settle_as="unfiled")
+
+        code, out, err = self.run_holo(
+            "finding", "address", str(row_id), "--by", "a1b2c3d")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("a1b2c3d", out)
+        [event] = events(self.conn, self.run_id, "follow_up_addressed")
+        self.assertEqual((event["id"], event["by"], event["note"]),
+                         (row_id, "a1b2c3d", None))
+        [listed] = store.follow_ups.follow_ups_since(self.conn, 0)
+        self.assertEqual((listed.id, listed.state, listed.addressed_by),
+                         (row_id, "addressed", "a1b2c3d"))
 
     def test_malformed_references_and_unknown_id_are_refused_without_writes(self):
+        other_project = store.tickets.ensure_project(
+            self.conn, "native:OTHER", self.target.parent / "other")
+        other_key = store.board.file_ticket(self.conn, other_project, "OTHER",
+                                            VALID_BODY)
         row_id = self.add_follow_up("guardrail", "Lint verify commands",
                                     settle_as="ledger")
         before = list(self.conn.iterdump())
 
-        for bad_ref in ("not-a-ref", "abc123", "a" * 41, "123456g", "OTHER-7",
-                        "NAT-0"):
+        for bad_ref in ("not-a-ref", "abc123", "a" * 41, "123456g", other_key,
+                        "NAT-0", "NAT-999999"):
             with self.subTest(ref=bad_ref):
                 code, _, err = self.run_holo(
                     "finding", "address", str(row_id), "--by", bad_ref)
-                self.assertNotEqual(code, 0)
+                self.assertEqual(code, 2)
                 self.assertTrue(err.strip())
 
         code, _, err = self.run_holo(
-            "finding", "address", "9999", "--by", "NAT-42")
-        self.assertNotEqual(code, 0)
+            "finding", "address", "9999", "--by", self.key)
+        self.assertEqual(code, 1)
         self.assertIn("9999", err)
         self.assertEqual(list(self.conn.iterdump()), before)
 
     def test_non_addressable_states_are_refused_naming_their_state(self):
+        fix_key = store.board.file_ticket(self.conn, self.project_id, "NAT",
+                                          VALID_BODY)
         pending = self.add_follow_up("guardrail", "pending row", settle_as=None)
         filed = self.add_follow_up("feature", "filed row", settle_as="filed")
         duplicate = self.add_follow_up("feature", "dup row",
@@ -700,7 +716,7 @@ class AddressFollowUpTests(NativeProject):
                                         settle_as="superseded")
         addressed = self.add_follow_up("guardrail", "done row",
                                        settle_as="ledger")
-        store.follow_ups.address_follow_up(self.conn, addressed, "NAT-10")
+        store.follow_ups.address_follow_up(self.conn, addressed, fix_key)
         before = list(self.conn.iterdump())
 
         for row_id, expected_state in ((pending, "pending"),
@@ -710,7 +726,7 @@ class AddressFollowUpTests(NativeProject):
                                        (addressed, "addressed")):
             with self.subTest(state=expected_state):
                 code, _, err = self.run_holo(
-                    "finding", "address", str(row_id), "--by", "NAT-99")
+                    "finding", "address", str(row_id), "--by", fix_key)
                 self.assertEqual(code, 1)
                 self.assertIn(expected_state, err)
 

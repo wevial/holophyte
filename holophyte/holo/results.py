@@ -310,6 +310,8 @@ def finding_address(args, target):
     if not target:
         args.leaf.error("holo finding address needs its project: -p NAME|PATH")
     code, reply = address_finding_action(located(target), body)
+    if code == 400:
+        args.leaf.error(reply["error"])
     if code != 200 or not reply.get("ok"):
         return PREFIX + (reply.get("detail") or reply.get("error", ""))
     print(PREFIX + reply["detail"])

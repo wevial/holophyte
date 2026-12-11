@@ -23,6 +23,7 @@ from holophyte.serve.serve_runs import (
 from store.follow_ups import (
     AddressRefused,
     FollowUpNotFound,
+    _check_addressable,
     address_follow_up,
     follow_ups_since,
 )
@@ -168,19 +169,27 @@ def address_finding_action(project, body):
     note = body.get("note")
     if note is not None and not isinstance(note, str):
         return 400, {"error": "note must be text"}
+    by = by.strip()
     if not project.store_path.exists():
         return 503, no_store(project)
-    conn = open_store(project)
     try:
-        row = address_follow_up(conn, follow_up_id, by.strip(), note=note)
+        conn = store.read.open_readonly(project.store_path)
+        try:
+            _check_addressable(conn, follow_up_id, by, note=note)
+        finally:
+            conn.close()
+        conn = open_store(project)
+        try:
+            row = address_follow_up(conn, follow_up_id, by, note=note)
+        finally:
+            conn.close()
     except FollowUpNotFound as missing:
-        return 404, {"error": str(missing)}
+        return 404, {"error": "no such follow-up", "id": follow_up_id,
+                     "detail": str(missing)}
     except AddressRefused as refused:
         return 409, {"error": str(refused), "state": refused.state}
     except ValueError as bad:
         return 400, {"error": str(bad)}
-    finally:
-        conn.close()
     return 200, {"ok": True,
                  "detail": f"follow-up {row.id} addressed by"
                            f" {row.addressed_by}",

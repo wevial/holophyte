@@ -183,7 +183,7 @@ def _state_of(kind, settled_at, event_kind):
 
 
 def _validate_inputs(follow_up_id, by, note):
-    if type(follow_up_id) is not int or follow_up_id <= 0:
+    if type(follow_up_id) is not int or not 0 < follow_up_id < 2**63:
         raise ValueError(
             f"follow-up id must be a positive integer, got {follow_up_id!r}")
     if not isinstance(by, str) or not by:
@@ -193,54 +193,45 @@ def _validate_inputs(follow_up_id, by, note):
         raise ValueError("note must be text")
     clean_note = note.strip() or None if note is not None else None
     if _SHA_RE.fullmatch(by):
-        return None, clean_note
-    match = _TICKET_RE.fullmatch(by)
-    if not match:
-        raise ValueError(
-            f"{by!r} is not a ticket key of the project or a 7-40 hex"
-            " commit SHA")
-    return match.group(1), clean_note
+        return False, clean_note
+    if _TICKET_RE.fullmatch(by):
+        return True, clean_note
+    raise ValueError(
+        f"{by!r} is not a ticket key of the project or a 7-40 hex"
+        " commit SHA")
 
 
-def _project_prefixes(conn, project_id):
-    prefixes = set()
-    row = conn.execute("SELECT linearTeamId FROM projects WHERE id = ?",
-                       (project_id,)).fetchone()
-    if row and row[0].startswith("native:"):
-        prefixes.add(row[0].removeprefix("native:"))
-    for (identifier,) in conn.execute(
-            "SELECT DISTINCT linearIdentifier FROM tickets WHERE projectId = ?",
-            (project_id,)):
-        prefix, sep, _ = identifier.partition("-")
-        if sep and prefix:
-            prefixes.add(prefix)
-    return prefixes
+def _check_addressable(conn, follow_up_id, by, note=None):
+    is_ticket, clean_note = _validate_inputs(follow_up_id, by, note)
+    row = conn.execute(
+        f"SELECT {_WINDOW_COLUMNS}, f.fingerprint, r.projectId,"
+        f" ({_LATEST_EVENT})"
+        " FROM followUps f JOIN runs r ON r.id = f.runId"
+        " JOIN tickets t ON t.id = f.ticketId WHERE f.id = ?",
+        (*_SETTLED_STATES, follow_up_id)).fetchone()
+    if row is None:
+        raise FollowUpNotFound(f"no follow-up {follow_up_id}")
+    if is_ticket:
+        exists = conn.execute(
+            "SELECT 1 FROM tickets WHERE projectId = ?"
+            " AND linearIdentifier = ?", (row[13], by)).fetchone()
+        if exists is None:
+            raise ValueError(
+                f"{by!r} is not a ticket of this project"
+                " (expected an existing ticket key or a 7-40 hex commit SHA)")
+    state = _state_of(row[3], row[8], row[14])
+    if state not in _ADDRESSABLE_STATES:
+        raise AddressRefused(
+            f"follow-up {follow_up_id} is {state}; only ledger and"
+            " unfiled follow-ups can be addressed", state)
+    return row, clean_note
 
 
 def address_follow_up(conn, follow_up_id, by, note=None, now=None):
-    prefix, clean_note = _validate_inputs(follow_up_id, by, note)
+    _validate_inputs(follow_up_id, by, note)
     now = _now(now)
     with _transaction(conn):
-        row = conn.execute(
-            f"SELECT {_WINDOW_COLUMNS}, f.fingerprint, r.projectId,"
-            f" ({_LATEST_EVENT})"
-            " FROM followUps f JOIN runs r ON r.id = f.runId"
-            " JOIN tickets t ON t.id = f.ticketId WHERE f.id = ?",
-            (*_SETTLED_STATES, follow_up_id)).fetchone()
-        if row is None:
-            raise FollowUpNotFound(f"no follow-up {follow_up_id}")
-        if prefix is not None:
-            prefixes = _project_prefixes(conn, row[13])
-            if prefix not in prefixes:
-                expected = ", ".join(f"{p}-N" for p in sorted(prefixes))
-                raise ValueError(
-                    f"{by!r} is not a ticket key ({expected}) or a 7-40 hex"
-                    " commit SHA")
-        state = _state_of(row[3], row[8], row[14])
-        if state not in _ADDRESSABLE_STATES:
-            raise AddressRefused(
-                f"follow-up {follow_up_id} is {state}; only ledger and"
-                " unfiled follow-ups can be addressed", state)
+        row, clean_note = _check_addressable(conn, follow_up_id, by, note)
         summary = f"follow-up {follow_up_id}: addressed by {by}"
         if clean_note is not None:
             summary += f" ({clean_note})"
