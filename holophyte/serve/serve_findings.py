@@ -32,7 +32,6 @@ FINDINGS_CAP = 500
 ADJUDICATION_KINDS = ("round", "adjudication")
 CONTRADICTION = "contradiction"
 SWEEP_ACTED = "; failing the run and releasing its leases"
-FINDING_ADDRESS_ACTION = "finding-address"
 
 
 def findings(project, query):
@@ -188,4 +187,4 @@ def address_finding_action(project, body):
                  **follow_up_body(row)}
 
 
-FINDING_ACTIONS = {FINDING_ADDRESS_ACTION: address_finding_action}
+FINDING_ACTIONS = {"finding-address": address_finding_action}

@@ -177,11 +177,15 @@ def _validate_inputs(follow_up_id, by, note):
             "reference must be a ticket key or a 7-40 hex commit SHA")
     if note is not None and not isinstance(note, str):
         raise ValueError("note must be text")
-    if not (_SHA_RE.fullmatch(by) or _TICKET_RE.fullmatch(by)):
-        raise ValueError(
-            f"{by!r} is not a ticket key of the project or a 7-40 hex"
-            " commit SHA")
-    return note.strip() or None if note is not None else None
+    prefix = None
+    if not _SHA_RE.fullmatch(by):
+        match = _TICKET_RE.fullmatch(by)
+        if not match:
+            raise ValueError(
+                f"{by!r} is not a ticket key of the project or a 7-40 hex"
+                " commit SHA")
+        prefix = match.group(1)
+    return prefix, note.strip() or None if note is not None else None
 
 
 def _project_prefixes(conn, project_id):
@@ -199,17 +203,6 @@ def _project_prefixes(conn, project_id):
     return prefixes
 
 
-def _validate_ref(ref, prefixes):
-    if _SHA_RE.fullmatch(ref):
-        return
-    match = _TICKET_RE.fullmatch(ref)
-    if match and match.group(1) in prefixes:
-        return
-    expected = ", ".join(f"{prefix}-N" for prefix in sorted(prefixes))
-    raise ValueError(
-        f"{ref!r} is not a ticket key ({expected}) or a 7-40 hex commit SHA")
-
-
 def _latest_state(conn, run_id, follow_up_id, kind, settled_at):
     if settled_at is None:
         return "pending"
@@ -225,7 +218,7 @@ def _latest_state(conn, run_id, follow_up_id, kind, settled_at):
 
 
 def address_follow_up(conn, follow_up_id, by, note=None, now=None):
-    clean_note = _validate_inputs(follow_up_id, by, note)
+    prefix, clean_note = _validate_inputs(follow_up_id, by, note)
     now = _now(now)
     with _transaction(conn):
         row = conn.execute(
@@ -237,7 +230,13 @@ def address_follow_up(conn, follow_up_id, by, note=None, now=None):
             (follow_up_id,)).fetchone()
         if row is None:
             raise FollowUpNotFound(f"no follow-up {follow_up_id}")
-        _validate_ref(by, _project_prefixes(conn, row[13]))
+        if prefix is not None:
+            prefixes = _project_prefixes(conn, row[13])
+            if prefix not in prefixes:
+                expected = ", ".join(f"{p}-N" for p in sorted(prefixes))
+                raise ValueError(
+                    f"{by!r} is not a ticket key ({expected}) or a 7-40 hex"
+                    " commit SHA")
         state = _latest_state(conn, row[1], follow_up_id, row[3], row[8])
         if state not in _ADDRESSABLE_STATES:
             raise AddressRefused(
