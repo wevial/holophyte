@@ -163,10 +163,6 @@ class LinearBoard:
     def has_ticket(self, identifier):
         return self._linear().issue_in_project(self.project_id, identifier)
 
-    def has_issue(self, issue_id, identifier=None):
-        return self._linear().issue_belongs_to_project(
-            self.project_id, issue_id, identifier)
-
     def ticket_state(self, identifier):
         return self._linear().issue_project_state(self.project_id, identifier)
 

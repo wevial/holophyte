@@ -15,6 +15,7 @@ import store.follow_ups
 import store.stories
 import store.story_proposals
 from holophyte.board import provider
+from holophyte.config.config_tables import board_config
 from holophyte.redact import safe_print as print
 from holophyte.story import story_scope
 
@@ -211,9 +212,15 @@ def _notes(*notes):
     return "\n\n".join(note for note in notes if note) or None
 
 
+def _linear_project_id(target):
+    settings = board_config(target)
+    return None if settings is None else settings.project_id
+
+
 def settle_row(target, conn, row, origin, board_of, note):
     if row.kind == "guardrail":
-        store.follow_ups.settle_ledger(conn, row.id)
+        store.follow_ups.settle_ledger(
+            conn, row.id, linear_project_id=_linear_project_id(target))
         return
     found = store.stories.story(conn, row.ticketId)
     if (found is not None and found.ticketId != row.ticketId
@@ -280,17 +287,6 @@ def settle(target, conn, run_id):
                                f"follow-ups not settled: {e}", level="detail")
 
 
-def settle_links(conn, run_id):
-    try:
-        store.follow_ups.settle_linked_follow_ups(conn, run_id)
-    except Exception as e:
-        print(f"[holo2] linked follow-ups of run {run_id} not settled: {e}")
-        with contextlib.suppress(Exception):
-            store.record_event(conn, run_id, "follow_up_settle_failed",
-                               f"linked follow-ups not settled: {e}",
-                               level="detail")
-
-
 def _same_line_groups(rows):
     groups = {}
     for row in rows:
@@ -313,8 +309,9 @@ def _settle_one(target, conn, row, origin, board_of, note=None):
         settle_row(target, conn, row, origin, board_of, note)
     except Exception as e:
         print(f"[holo2] follow-up {row.id} not filed: {e}")
-        store.follow_ups.settle_unfiled(conn, row.id,
-                                        f"{type(e).__name__}: {e}")
+        store.follow_ups.settle_unfiled(
+            conn, row.id, f"{type(e).__name__}: {e}",
+            linear_project_id=_linear_project_id(target))
 
 
 def _settle_rows(target, conn, run_id):

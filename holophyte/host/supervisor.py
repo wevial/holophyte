@@ -455,6 +455,33 @@ def reconcile_board_closes(conn, project, provider, target, now, out,
             asked[project] = previous
 
 
+def reconcile_linked_cancellations(conn, project, provider, target, now, out,
+                                   board_ask_ms, asked):
+    from holophyte.host.reconcile import _reconcile_linked_cancellations
+
+    if provider is None or not store.follow_ups.linked_tickets(conn, project):
+        return
+    asked_at = asked.get(project)
+    if asked_at is not None and now - asked_at < board_ask_ms:
+        return
+    if linear_budget_low(now, out):
+        return
+    deadline.check("the board's linked ticket cancellations")
+    previous = asked.get(project)
+    asked[project] = now
+    try:
+        with contextlib.redirect_stdout(out):
+            _reconcile_linked_cancellations(conn, project, provider, target)
+    except Exception as e:
+        print(f"[holo2] linked ticket cancellations could not be reconciled"
+              f" ({e}); a later pass asks again", file=out)
+    finally:
+        if deadline.spent() and previous is None:
+            del asked[project]
+        elif deadline.spent():
+            asked[project] = previous
+
+
 def reconcile_parked_pull_requests(target, conn, now, provider=None, out=None,
                                    knobs=None, memory=None):
     # Imported here: `holophyte.loop.loop` imports this module.
@@ -475,6 +502,9 @@ def reconcile_parked_pull_requests(target, conn, now, provider=None, out=None,
                           memory.states_asked, knobs.board_ask_ms)
         if loop_is_live(conn, project, now, knobs.heartbeat_stale_ms):
             live = live or admission != "held"
+            reconcile_linked_cancellations(
+                conn, project, provider, target, now, out,
+                knobs.board_ask_ms, memory.mirror_asked)
             continue
         try:
             with contextlib.redirect_stdout(out):
@@ -486,6 +516,9 @@ def reconcile_parked_pull_requests(target, conn, now, provider=None, out=None,
         else:
             asked.append(project)
         if admission == "held":
+            reconcile_linked_cancellations(
+                conn, project, provider, target, now, out,
+                knobs.board_ask_ms, memory.mirror_asked)
             continue
         reconcile_board_closes(conn, project, provider, target, now, out,
                                knobs.board_ask_ms, memory.mirror_asked)

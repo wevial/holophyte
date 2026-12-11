@@ -707,7 +707,39 @@ class FindingsLinkActionTests(_FindingsActionCase):
                          ("being_fixed", "NEW-77"))
 
     def test_post_link_refuses_same_team_retargeted_linear_project(self):
-        old_rows = self.seed_follow_ups()
+        from holophyte.loop.follow_ups import settle as settle_follow_ups
+
+        old_ticket = store.tickets.mirror_ticket(
+            self.conn, self.project_id, linear_issue_id="issue-1",
+            linear_identifier="KO-1", title="old project ticket",
+            acceptance_criteria=["Given x, then y"],
+            verification_commands=["echo ok"], time_box_ms=25 * MIN)
+        store.tickets.transition(self.conn, old_ticket, "in_flight")
+        old_run = store.claim(self.conn, self.project_id, old_ticket,
+                              now=self.now - 2 * DAY)
+        old_ledger = store.follow_ups.record_follow_up(
+            self.conn, old_run, "f" * 40, "guardrail", True, "proj-1 ledger",
+            fingerprint="proj-1-ledger", now=self.now - 2 * DAY + MIN)
+        self.start_with_actions(
+            '[board]\nproject_id = "proj-1"\nteam = "team-1"\n')
+        settle_follow_ups(self.project, self.conn, old_run)
+        finish_run(self.conn, old_run, "merged",
+                   now=self.now - 2 * DAY + 3 * MIN)
+
+        detached = {
+            "issue-1": {"id": "issue-1", "identifier": "KO-1", "project": None},
+            "KO-77": {"id": "lin-77", "identifier": "KO-77",
+                      "project": {"id": "proj-1"}, "archivedAt": None,
+                      "state": {"type": "started"}},
+        }
+        with patch.object(linear_provider, "_gql", self.linear_gql(detached)):
+            code, _, linked_detached = self.post_link(
+                {"id": old_ledger, "key": "KO-77"})
+        self.assertEqual(code, 200)
+        self.assertEqual(linked_detached["being_fixed_by"], "KO-77")
+        code, _, _ = self.post_unlink({"id": old_ledger})
+        self.assertEqual(code, 200)
+
         new_ticket = store.tickets.mirror_ticket(
             self.conn, self.project_id, linear_issue_id="issue-2",
             linear_identifier="KO-2", title="new project same team",
@@ -719,34 +751,35 @@ class FindingsLinkActionTests(_FindingsActionCase):
         new_ledger = store.follow_ups.record_follow_up(
             self.conn, new_run, "f" * 40, "guardrail", True, "proj-2 ledger",
             fingerprint="proj-2-ledger", now=self.now - DAY + MIN)
-        store.follow_ups.settle_ledger(self.conn, new_ledger,
-                                       now=self.now - DAY + 2 * MIN)
-        finish_run(self.conn, new_run, "merged", now=self.now - DAY + 3 * MIN)
         self.start_with_actions(
             '[board]\nproject_id = "proj-2"\nteam = "team-1"\n')
+        settle_follow_ups(self.project, self.conn, new_run)
+        finish_run(self.conn, new_run, "merged", now=self.now - DAY + 3 * MIN)
+
         before = list(self.conn.iterdump())
-        issues = {
+        moved_issues = {
             "issue-1": {"id": "issue-1", "identifier": "KO-1",
-                        "project": {"id": "proj-1"}},
+                        "project": {"id": "proj-2"}},
             "issue-2": {"id": "issue-2", "identifier": "KO-2",
                         "project": {"id": "proj-2"}},
-            "KO-77": {"id": "lin-77", "identifier": "KO-77",
+            "KO-88": {"id": "lin-88", "identifier": "KO-88",
                       "project": {"id": "proj-2"}, "archivedAt": None,
                       "state": {"type": "started"}},
         }
 
-        with patch.object(linear_provider, "_gql", self.linear_gql(issues)):
+        with patch.object(linear_provider, "_gql",
+                          self.linear_gql(moved_issues)):
             code, _, body = self.post_link(
-                {"id": old_rows["ledger"], "key": "KO-77"})
+                {"id": old_ledger, "key": "KO-88"})
             self.assertEqual(code, 400)
-            self.assertIn("KO-77", body["error"])
+            self.assertIn("KO-88", body["error"])
             self.assertEqual(list(self.conn.iterdump()), before)
 
             code, _, linked = self.post_link(
-                {"id": new_ledger, "key": "KO-77"})
+                {"id": new_ledger, "key": "KO-88"})
         self.assertEqual(code, 200)
         self.assertEqual((linked["state"], linked["being_fixed_by"]),
-                         ("being_fixed", "KO-77"))
+                         ("being_fixed", "KO-88"))
 
     def test_post_link_keeps_live_verified_key_when_mirror_holds_stale_key(self):
         rows = self.seed_follow_ups()
