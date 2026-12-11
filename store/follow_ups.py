@@ -271,15 +271,12 @@ def _check_linkable(conn, follow_up_id, key, *, ticket_verified=False):
         " AND linearIdentifier = ?", (row[13], key)).fetchone()
     if ticket is not None:
         status, column = ticket
-        if status == "merged":
+        closed = (status if status == "merged"
+                  else "canceled" if column == "canceled"
+                  else "abandoned" if status == "abandoned" else None)
+        if closed is not None:
             raise AddressRefused(
-                f"{key} is merged; link an open ticket instead", "merged")
-        if column == "canceled":
-            raise AddressRefused(
-                f"{key} is canceled; link an open ticket instead", "canceled")
-        if status == "abandoned":
-            raise AddressRefused(
-                f"{key} is abandoned; link an open ticket instead", "abandoned")
+                f"{key} is {closed}; link an open ticket instead", closed)
     elif not ticket_verified:
         raise ValueError(f"{key!r} is not a ticket of this project")
     return row
@@ -294,6 +291,14 @@ def _check_unlinkable(conn, follow_up_id):
     return row, linked_key, base
 
 
+def _record_follow_up_event(conn, run_id, follow_up_id, kind, fingerprint,
+                            event, detail, now, **extra):
+    payload = json.dumps({"id": follow_up_id, "kind": kind,
+                          "fingerprint": fingerprint, **extra})
+    record_event(conn, run_id, event, f"follow-up {follow_up_id}: {detail}",
+                 level="detail", now=now, payload=payload)
+
+
 def address_follow_up(conn, follow_up_id, by, note=None, now=None, *,
                       ticket_verified=False):
     is_ticket, clean_note = _validate_inputs(follow_up_id, by, note)
@@ -302,14 +307,11 @@ def address_follow_up(conn, follow_up_id, by, note=None, now=None, *,
         row = _check_addressable(
             conn, follow_up_id, by, is_ticket,
             ticket_verified=ticket_verified)
-        summary = f"follow-up {follow_up_id}: addressed by {by}"
-        if clean_note is not None:
-            summary += f" ({clean_note})"
-        payload = json.dumps({"id": follow_up_id, "kind": row[3],
-                              "fingerprint": row[12], "by": by,
-                              "note": clean_note})
-        record_event(conn, row[1], "follow_up_addressed", summary,
-                     level="detail", now=now, payload=payload)
+        detail = f"addressed by {by}" + (
+            f" ({clean_note})" if clean_note is not None else "")
+        _record_follow_up_event(
+            conn, row[1], follow_up_id, row[3], row[12],
+            "follow_up_addressed", detail, now, by=by, note=clean_note)
     return WindowFollowUp(*row[:12], state="addressed", addressed_by=by)
 
 
@@ -320,14 +322,11 @@ def link_follow_up(conn, follow_up_id, key, note=None, now=None, *,
     with _transaction(conn):
         row = _check_linkable(
             conn, follow_up_id, key, ticket_verified=ticket_verified)
-        summary = f"follow-up {follow_up_id}: linked to {key}"
-        if clean_note is not None:
-            summary += f" ({clean_note})"
-        payload = json.dumps({"id": follow_up_id, "kind": row[3],
-                              "fingerprint": row[12], "key": key,
-                              "note": clean_note})
-        record_event(conn, row[1], "follow_up_linked", summary,
-                     level="detail", now=now, payload=payload)
+        detail = f"linked to {key}" + (
+            f" ({clean_note})" if clean_note is not None else "")
+        _record_follow_up_event(
+            conn, row[1], follow_up_id, row[3], row[12],
+            "follow_up_linked", detail, now, key=key, note=clean_note)
     return WindowFollowUp(*row[:12], state="being_fixed", being_fixed_by=key)
 
 
@@ -336,11 +335,10 @@ def unlink_follow_up(conn, follow_up_id, now=None):
     now = _now(now)
     with _transaction(conn):
         row, linked_key, base = _check_unlinkable(conn, follow_up_id)
-        summary = f"follow-up {follow_up_id}: unlinked from {linked_key}"
-        payload = json.dumps({"id": follow_up_id, "kind": row[3],
-                              "fingerprint": row[12], "key": linked_key})
-        record_event(conn, row[1], "follow_up_unlinked", summary,
-                     level="detail", now=now, payload=payload)
+        _record_follow_up_event(
+            conn, row[1], follow_up_id, row[3], row[12],
+            "follow_up_unlinked", f"unlinked from {linked_key}", now,
+            key=linked_key)
     return WindowFollowUp(*row[:12], state=base)
 
 
@@ -369,32 +367,24 @@ def settle_linked_follow_ups(conn, run_id, now=None):
             return []
         project_id, key = origin
         linked = _linked_to_ticket(conn, project_id, key)
-        settled = []
         for follow_up_id, source_run_id, kind, fingerprint in linked:
-            summary = f"follow-up {follow_up_id}: addressed by {key}"
-            payload = json.dumps({"id": follow_up_id, "kind": kind,
-                                  "fingerprint": fingerprint, "by": key,
-                                  "note": None})
-            record_event(conn, source_run_id, "follow_up_addressed", summary,
-                         level="detail", now=now, payload=payload)
-            settled.append(follow_up_id)
-    return settled
+            _record_follow_up_event(
+                conn, source_run_id, follow_up_id, kind, fingerprint,
+                "follow_up_addressed", f"addressed by {key}", now,
+                by=key, note=None)
+    return [row[0] for row in linked]
 
 
 def unlink_ticket_follow_ups(conn, project_id, key, now=None):
     now = _now(now)
     with _transaction(conn):
         linked = _linked_to_ticket(conn, project_id, key)
-        unlinked = []
         for follow_up_id, source_run_id, kind, fingerprint in linked:
-            summary = (f"follow-up {follow_up_id}: unlinked from {key}"
-                       " (ticket canceled)")
-            payload = json.dumps({"id": follow_up_id, "kind": kind,
-                                  "fingerprint": fingerprint, "key": key})
-            record_event(conn, source_run_id, "follow_up_unlinked", summary,
-                         level="detail", now=now, payload=payload)
-            unlinked.append(follow_up_id)
-    return unlinked
+            _record_follow_up_event(
+                conn, source_run_id, follow_up_id, kind, fingerprint,
+                "follow_up_unlinked",
+                f"unlinked from {key} (ticket canceled)", now, key=key)
+    return [row[0] for row in linked]
 
 
 @dataclass(frozen=True)

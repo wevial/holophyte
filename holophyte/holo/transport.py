@@ -56,9 +56,7 @@ from holophyte.holo.results import (
     PREFIX,
     STDIN,
     build_result,
-    finding_address_body,
-    finding_link_body,
-    finding_unlink_body,
+    finding_body,
     human_line,
     human_text,
     parse_run,
@@ -517,9 +515,8 @@ def fields(args, route):
         SCOUT_STEER: scout_message_body,
         QUEUE_JUMP: queue_body,
         QUEUE_REMOVE: queue_body,
-        FINDING_ADDRESS: finding_address_body,
-        FINDING_LINK: finding_link_body,
-        FINDING_UNLINK: finding_unlink_body,
+        **dict.fromkeys((FINDING_ADDRESS, FINDING_LINK, FINDING_UNLINK),
+                        finding_body),
     }
     if command.words in builders:
         return builders[command.words](args)

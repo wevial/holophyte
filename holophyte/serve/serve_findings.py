@@ -191,114 +191,7 @@ def _open_preflight(path):
     return store.read.open_readonly(store_path)
 
 
-def _parse_address_body(body):
-    follow_up_id = body.get("id")
-    if type(follow_up_id) is not int or not 0 < follow_up_id < 2**63:
-        return None, (400, {"error": "id must be a positive integer"})
-    by = body.get("by")
-    if not isinstance(by, str) or not by.strip():
-        return None, (400, {"error": "by must name a ticket key or a 7-40 hex"
-                                     " commit SHA"})
-    note = body.get("note")
-    if note is not None and not isinstance(note, str):
-        return None, (400, {"error": "note must be text"})
-    by = by.strip()
-    try:
-        is_ticket, _ = _validate_inputs(follow_up_id, by, note)
-    except ValueError as bad:
-        return None, (400, {"error": str(bad)})
-    return (follow_up_id, by, note, is_ticket), None
-
-
-def _verify_on_board(project, board, by):
-    try:
-        found = board.has_ticket(by)
-    except (RuntimeError, OSError, json.JSONDecodeError) as failed:
-        message = outbound(f"could not verify {by} on the board: {failed}",
-                           known_secrets(project.config()))
-        return 503, {"error": message}
-    if not found:
-        return 400, {
-            "error": f"{by!r} is not a ticket of this project"
-                     " (expected an existing ticket key or a 7-40 hex"
-                     " commit SHA)"}
-    return None
-
-
-def _preflight_address(project, follow_up_id, by, is_ticket):
-    if not project.store_path.exists():
-        return False, (503, no_store(project))
-    board = board_for(project) if is_ticket else None
-    live_board = isinstance(board, LinearBoard)
-    conn = _open_preflight(project.store_path)
-    try:
-        _check_addressable(conn, follow_up_id, by, is_ticket,
-                           ticket_verified=live_board)
-    except FollowUpNotFound as missing:
-        return False, (404, {"error": "no such follow-up", "id": follow_up_id,
-                             "detail": str(missing)})
-    except AddressRefused as refused:
-        return False, (409, {"error": str(refused), "state": refused.state})
-    except ValueError as bad:
-        return False, (400, {"error": str(bad)})
-    finally:
-        conn.close()
-    if live_board:
-        failure = _verify_on_board(project, board, by)
-        return (False, failure) if failure is not None else (True, None)
-    return False, None
-
-
-def address_finding_action(project, body, *, prepare=None):
-    parsed, error = _parse_address_body(body)
-    if error is not None:
-        return error
-    follow_up_id, by, note, is_ticket = parsed
-    verified, error = _preflight_address(
-        project, follow_up_id, by, is_ticket)
-    if error is not None:
-        return error
-    target = project if prepare is None else prepare()
-    try:
-        conn = open_store(target)
-        try:
-            row = address_follow_up(conn, follow_up_id, by, note=note,
-                                    ticket_verified=verified)
-        finally:
-            conn.close()
-    except FollowUpNotFound as missing:
-        return 404, {"error": "no such follow-up", "id": follow_up_id,
-                     "detail": str(missing)}
-    except AddressRefused as refused:
-        return 409, {"error": str(refused), "state": refused.state}
-    except ValueError as bad:
-        return 400, {"error": str(bad)}
-    return 200, {"ok": True,
-                 "detail": f"follow-up {row.id} addressed by"
-                           f" {row.addressed_by}",
-                 **follow_up_body(row)}
-
-
-def _parse_link_body(body):
-    follow_up_id = body.get("id")
-    if type(follow_up_id) is not int or not 0 < follow_up_id < 2**63:
-        return None, (400, {"error": "id must be a positive integer"})
-    key = body.get("key")
-    if not isinstance(key, str) or not key.strip():
-        return None, (400, {"error": "key must name an open ticket of this"
-                                     " project"})
-    note = body.get("note")
-    if note is not None and not isinstance(note, str):
-        return None, (400, {"error": "note must be text"})
-    key = key.strip()
-    try:
-        _validate_link_inputs(follow_up_id, key, note)
-    except ValueError as bad:
-        return None, (400, {"error": str(bad)})
-    return (follow_up_id, key, note), None
-
-
-def _parse_unlink_body(body):
+def _parse_id(body):
     follow_up_id = body.get("id")
     try:
         _validate_id(follow_up_id)
@@ -307,117 +200,134 @@ def _parse_unlink_body(body):
     return follow_up_id, None
 
 
-def _verify_open_on_board(project, board, key):
+def _parse_ref_body(body, field, missing_error, validate):
+    follow_up_id, error = _parse_id(body)
+    if error is not None:
+        return None, error
+    ref = body.get(field)
+    if not isinstance(ref, str) or not ref.strip():
+        return None, (400, {"error": missing_error})
+    note = body.get("note")
+    if note is not None and not isinstance(note, str):
+        return None, (400, {"error": "note must be text"})
+    ref = ref.strip()
     try:
-        state = board.ticket_state(key)
+        parsed = validate(follow_up_id, ref, note)
+    except ValueError as bad:
+        return None, (400, {"error": str(bad)})
+    return (follow_up_id, ref, note, parsed), None
+
+
+def _verify_on_board(project, board, key, *, open_only=False):
+    try:
+        state = board.ticket_state(key) if open_only else board.has_ticket(key)
     except (RuntimeError, OSError, json.JSONDecodeError) as failed:
         message = outbound(f"could not verify {key} on the board: {failed}",
                            known_secrets(project.config()))
         return 503, {"error": message}
+    if not open_only:
+        if not state:
+            return 400, {
+                "error": f"{key!r} is not a ticket of this project"
+                         " (expected an existing ticket key or a 7-40 hex"
+                         " commit SHA)"}
+        return None
     if state is None:
         return 400, {"error": f"{key!r} is not a ticket of this project"}
-    if state == "completed":
-        return 409, {"error": f"{key} is merged; link an open ticket instead",
-                     "state": "merged"}
-    if state == "canceled":
-        return 409, {"error": f"{key} is canceled; link an open ticket instead",
-                     "state": "canceled"}
+    if state in ("completed", "canceled"):
+        word = "merged" if state == "completed" else "canceled"
+        return 409, {"error": f"{key} is {word}; link an open ticket instead",
+                     "state": word}
     return None
 
 
-def _preflight_link(project, follow_up_id, key):
+def _finding_error(follow_up_id, error):
+    if isinstance(error, FollowUpNotFound):
+        return 404, {"error": "no such follow-up", "id": follow_up_id,
+                     "detail": str(error)}
+    if isinstance(error, AddressRefused):
+        return 409, {"error": str(error), "state": error.state}
+    return 400, {"error": str(error)}
+
+
+def _run_finding_action(project, follow_up_id, preflight, apply, detail, *,
+                        board_check=None, prepare=None):
     if not project.store_path.exists():
-        return False, (503, no_store(project))
-    board = board_for(project)
+        return 503, no_store(project)
+    board = board_for(project) if board_check is not None else None
     live_board = isinstance(board, LinearBoard)
     conn = _open_preflight(project.store_path)
     try:
-        _check_linkable(conn, follow_up_id, key, ticket_verified=live_board)
-    except FollowUpNotFound as missing:
-        return False, (404, {"error": "no such follow-up", "id": follow_up_id,
-                             "detail": str(missing)})
-    except AddressRefused as refused:
-        return False, (409, {"error": str(refused), "state": refused.state})
-    except ValueError as bad:
-        return False, (400, {"error": str(bad)})
+        preflight(conn, live_board)
+    except (FollowUpNotFound, AddressRefused, ValueError) as failed:
+        return _finding_error(follow_up_id, failed)
     finally:
         conn.close()
     if live_board:
-        failure = _verify_open_on_board(project, board, key)
-        return (False, failure) if failure is not None else (True, None)
-    return False, None
-
-
-def _preflight_unlink(project, follow_up_id):
-    if not project.store_path.exists():
-        return 503, no_store(project)
-    conn = _open_preflight(project.store_path)
+        failure = board_check(project, board)
+        if failure is not None:
+            return failure
+    target = project if prepare is None else prepare()
     try:
-        _check_unlinkable(conn, follow_up_id)
-    except FollowUpNotFound as missing:
-        return 404, {"error": "no such follow-up", "id": follow_up_id,
-                     "detail": str(missing)}
-    except AddressRefused as refused:
-        return 409, {"error": str(refused), "state": refused.state}
-    except ValueError as bad:
-        return 400, {"error": str(bad)}
-    finally:
-        conn.close()
-    return None
+        conn = open_store(target)
+        try:
+            row = apply(conn, live_board)
+        finally:
+            conn.close()
+    except (FollowUpNotFound, AddressRefused, ValueError) as failed:
+        return _finding_error(follow_up_id, failed)
+    return 200, {"ok": True, "detail": detail(row), **follow_up_body(row)}
+
+
+def address_finding_action(project, body, *, prepare=None):
+    parsed, error = _parse_ref_body(
+        body, "by",
+        "by must name a ticket key or a 7-40 hex commit SHA",
+        _validate_inputs)
+    if error is not None:
+        return error
+    follow_up_id, by, note, (is_ticket, _) = parsed
+    return _run_finding_action(
+        project, follow_up_id,
+        lambda conn, verified: _check_addressable(
+            conn, follow_up_id, by, is_ticket, ticket_verified=verified),
+        lambda conn, verified: address_follow_up(
+            conn, follow_up_id, by, note=note, ticket_verified=verified),
+        lambda row: f"follow-up {row.id} addressed by {row.addressed_by}",
+        board_check=((lambda p, b: _verify_on_board(p, b, by))
+                     if is_ticket else None),
+        prepare=prepare)
 
 
 def link_finding_action(project, body, *, prepare=None):
-    parsed, error = _parse_link_body(body)
+    parsed, error = _parse_ref_body(
+        body, "key",
+        "key must name an open ticket of this project",
+        _validate_link_inputs)
     if error is not None:
         return error
-    follow_up_id, key, note = parsed
-    verified, error = _preflight_link(project, follow_up_id, key)
-    if error is not None:
-        return error
-    target = project if prepare is None else prepare()
-    try:
-        conn = open_store(target)
-        try:
-            row = link_follow_up(conn, follow_up_id, key, note=note,
-                                 ticket_verified=verified)
-        finally:
-            conn.close()
-    except FollowUpNotFound as missing:
-        return 404, {"error": "no such follow-up", "id": follow_up_id,
-                     "detail": str(missing)}
-    except AddressRefused as refused:
-        return 409, {"error": str(refused), "state": refused.state}
-    except ValueError as bad:
-        return 400, {"error": str(bad)}
-    return 200, {"ok": True,
-                 "detail": f"follow-up {row.id} linked to"
-                           f" {row.being_fixed_by}",
-                 **follow_up_body(row)}
+    follow_up_id, key, note, _ = parsed
+    return _run_finding_action(
+        project, follow_up_id,
+        lambda conn, verified: _check_linkable(
+            conn, follow_up_id, key, ticket_verified=verified),
+        lambda conn, verified: link_follow_up(
+            conn, follow_up_id, key, note=note, ticket_verified=verified),
+        lambda row: f"follow-up {row.id} linked to {row.being_fixed_by}",
+        board_check=lambda p, b: _verify_on_board(p, b, key, open_only=True),
+        prepare=prepare)
 
 
 def unlink_finding_action(project, body, *, prepare=None):
-    follow_up_id, error = _parse_unlink_body(body)
+    follow_up_id, error = _parse_id(body)
     if error is not None:
         return error
-    error = _preflight_unlink(project, follow_up_id)
-    if error is not None:
-        return error
-    target = project if prepare is None else prepare()
-    try:
-        conn = open_store(target)
-        try:
-            row = unlink_follow_up(conn, follow_up_id)
-        finally:
-            conn.close()
-    except FollowUpNotFound as missing:
-        return 404, {"error": "no such follow-up", "id": follow_up_id,
-                     "detail": str(missing)}
-    except AddressRefused as refused:
-        return 409, {"error": str(refused), "state": refused.state}
-    except ValueError as bad:
-        return 400, {"error": str(bad)}
-    return 200, {"ok": True, "detail": f"follow-up {row.id} unlinked",
-                 **follow_up_body(row)}
+    return _run_finding_action(
+        project, follow_up_id,
+        lambda conn, _: _check_unlinkable(conn, follow_up_id),
+        lambda conn, _: unlink_follow_up(conn, follow_up_id),
+        lambda row: f"follow-up {row.id} unlinked",
+        prepare=prepare)
 
 
 FINDING_ACTIONS = {

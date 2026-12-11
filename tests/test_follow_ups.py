@@ -636,6 +636,20 @@ class _FollowUpCliCase(NativeProject):
             fn(self.conn, row_id, *extra, now=2000 + self.seq)
         return row_id
 
+    def file_ticket(self, column="ready"):
+        return store.board.file_ticket(
+            self.conn, self.project_id, "NAT", VALID_BODY, column=column)
+
+    def cancel_ticket(self, key, note="not needed"):
+        (rev,) = self.read(
+            "SELECT revision FROM tickets"
+            f" WHERE linearIdentifier = '{key}'")[0]
+        store.board.cancel_ticket(self.conn, self.project_id, key, rev, note)
+
+    def follow_ups_by_id(self):
+        return {row.id: row
+                for row in store.follow_ups.follow_ups_since(self.conn, 0)}
+
     def run_holo(self, *argv):
         out, err = io.StringIO(), io.StringIO()
         with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
@@ -830,12 +844,9 @@ class LinkFollowUpTests(_FollowUpCliCase):
     """`holo finding link` / `unlink`, merge settlement and cancel cleanup."""
 
     def test_link_shows_being_fixed_relink_replaces_and_merge_marks_addressed(self):
-        first_fix = store.board.file_ticket(self.conn, self.project_id, "NAT",
-                                            VALID_BODY, column="backlog")
-        second_fix = store.board.file_ticket(self.conn, self.project_id, "NAT",
-                                             VALID_BODY)
-        other_fix = store.board.file_ticket(self.conn, self.project_id, "NAT",
-                                            VALID_BODY, column="backlog")
+        first_fix = self.file_ticket("backlog")
+        second_fix = self.file_ticket()
+        other_fix = self.file_ticket("backlog")
         ledger_id = self.add_follow_up("guardrail", "Lint verify commands",
                                        settle_as="ledger")
         unfiled_id = self.add_follow_up("feature", "Retry board sync",
@@ -847,8 +858,7 @@ class LinkFollowUpTests(_FollowUpCliCase):
             "finding", "link", str(ledger_id), first_fix, "-n", "first try")
         self.assertEqual(code, 0, err)
         self.assertIn(first_fix, out)
-        by_id = {row.id: row
-                 for row in store.follow_ups.follow_ups_since(self.conn, 0)}
+        by_id = self.follow_ups_by_id()
         self.assertEqual((by_id[ledger_id].state,
                           by_id[ledger_id].being_fixed_by,
                           by_id[ledger_id].addressed_by),
@@ -863,8 +873,7 @@ class LinkFollowUpTests(_FollowUpCliCase):
         code, _, err = self.run_holo(
             "finding", "link", str(unrelated_id), other_fix)
         self.assertEqual(code, 0, err)
-        by_id = {row.id: row
-                 for row in store.follow_ups.follow_ups_since(self.conn, 0)}
+        by_id = self.follow_ups_by_id()
         self.assertEqual((by_id[ledger_id].state,
                           by_id[ledger_id].being_fixed_by),
                          ("being_fixed", second_fix))
@@ -876,8 +885,7 @@ class LinkFollowUpTests(_FollowUpCliCase):
             f" WHERE t.linearIdentifier = '{second_fix}'")
         self.assertEqual(outcome, "merged", out)
 
-        by_id = {row.id: row
-                 for row in store.follow_ups.follow_ups_since(self.conn, 0)}
+        by_id = self.follow_ups_by_id()
         self.assertEqual((by_id[ledger_id].state,
                           by_id[ledger_id].addressed_by,
                           by_id[ledger_id].being_fixed_by),
@@ -892,21 +900,14 @@ class LinkFollowUpTests(_FollowUpCliCase):
                          ("being_fixed", other_fix, None))
 
     def test_refuses_closed_unknown_tickets_and_non_addressable_follow_ups(self):
-        open_key = store.board.file_ticket(self.conn, self.project_id, "NAT",
-                                           VALID_BODY)
-        merged_key = store.board.file_ticket(self.conn, self.project_id, "NAT",
-                                             VALID_BODY)
+        open_key = self.file_ticket()
+        merged_key = self.file_ticket()
         merged_ticket = store.read.ticket_by_identifier(self.conn, merged_key)
         store.tickets.transition(self.conn, merged_ticket.id, "in_flight")
         store.tickets.transition(self.conn, merged_ticket.id, "merged")
 
-        canceled_key = store.board.file_ticket(self.conn, self.project_id,
-                                               "NAT", VALID_BODY)
-        (rev,) = self.read(
-            "SELECT revision FROM tickets"
-            f" WHERE linearIdentifier = '{canceled_key}'")[0]
-        store.board.cancel_ticket(self.conn, self.project_id, canceled_key,
-                                  rev, "not needed")
+        canceled_key = self.file_ticket()
+        self.cancel_ticket(canceled_key)
 
         other_project = store.tickets.ensure_project(
             self.conn, "native:OTHER", self.target.parent / "other")
@@ -953,10 +954,8 @@ class LinkFollowUpTests(_FollowUpCliCase):
         self.assertEqual(list(self.conn.iterdump()), before)
 
     def test_cancel_and_holo_finding_unlink_restore_prior_follow_up_states(self):
-        cancel_key = store.board.file_ticket(self.conn, self.project_id, "NAT",
-                                             VALID_BODY)
-        unlink_key = store.board.file_ticket(self.conn, self.project_id, "NAT",
-                                             VALID_BODY)
+        cancel_key = self.file_ticket()
+        unlink_key = self.file_ticket()
         ledger_cancel = self.add_follow_up("guardrail", "Cancel ledger",
                                            settle_as="ledger")
         unfiled_cancel = self.add_follow_up("feature", "Cancel unfiled",
@@ -970,14 +969,9 @@ class LinkFollowUpTests(_FollowUpCliCase):
             code, _, err = self.run_holo("finding", "link", str(row_id), key)
             self.assertEqual(code, 0, err)
 
-        (rev,) = self.read(
-            "SELECT revision FROM tickets"
-            f" WHERE linearIdentifier = '{cancel_key}'")[0]
-        store.board.cancel_ticket(self.conn, self.project_id, cancel_key, rev,
-                                  "superseded")
+        self.cancel_ticket(cancel_key, "superseded")
 
-        by_id = {row.id: row
-                 for row in store.follow_ups.follow_ups_since(self.conn, 0)}
+        by_id = self.follow_ups_by_id()
         self.assertEqual((by_id[ledger_cancel].state,
                           by_id[ledger_cancel].being_fixed_by),
                          ("ledger", None))
@@ -991,8 +985,7 @@ class LinkFollowUpTests(_FollowUpCliCase):
         code, out, err = self.run_holo("finding", "unlink", str(ledger_unlink))
         self.assertEqual(code, 0, err)
         self.assertIn(str(ledger_unlink), out)
-        by_id = {row.id: row
-                 for row in store.follow_ups.follow_ups_since(self.conn, 0)}
+        by_id = self.follow_ups_by_id()
         self.assertEqual((by_id[ledger_unlink].state,
                           by_id[ledger_unlink].being_fixed_by),
                          ("ledger", None))

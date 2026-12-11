@@ -294,47 +294,29 @@ def queue(args, target):
                         f"holo {' '.join(args.command.words)}")
 
 
-def finding_address_body(args):
+def finding_body(args):
     values, note = arguments(args, args.command)
     follow_up_id = parse_run(values[0])
     if follow_up_id is None:
         args.leaf.error(
             f"ID must be a positive follow-up id, not {values[0]!r}")
-    by = last(args, "by")
-    if by is None or not by.strip():
-        args.leaf.error("holo finding address needs --by REF")
-    body = {"id": follow_up_id, "by": by.strip(), "note": note}
-    return {key: value for key, value in body.items() if value is not None}
-
-
-def finding_link_body(args):
-    values, note = arguments(args, args.command)
-    follow_up_id = parse_run(values[0])
-    if follow_up_id is None:
-        args.leaf.error(
-            f"ID must be a positive follow-up id, not {values[0]!r}")
-    key = values[1].strip()
-    if not key:
-        args.leaf.error("KEY must name an open ticket of this project")
-    body = {"id": follow_up_id, "key": key, "note": note}
+    body = {"id": follow_up_id, "note": note}
+    if args.command.words == FINDING_ADDRESS:
+        by = last(args, "by")
+        if by is None or not by.strip():
+            args.leaf.error("holo finding address needs --by REF")
+        body["by"] = by.strip()
+    elif args.command.words == FINDING_LINK:
+        key = values[1].strip()
+        if not key:
+            args.leaf.error("KEY must name an open ticket of this project")
+        body["key"] = key
     return {k: value for k, value in body.items() if value is not None}
-
-
-def finding_unlink_body(args):
-    values, _ = arguments(args, args.command)
-    follow_up_id = parse_run(values[0])
-    if follow_up_id is None:
-        args.leaf.error(
-            f"ID must be a positive follow-up id, not {values[0]!r}")
-    return {"id": follow_up_id}
 
 
 def finding(args, target):
     from holophyte.serve.serve_findings import FINDING_ACTIONS
-    builders = {FINDING_ADDRESS: finding_address_body,
-                FINDING_LINK: finding_link_body,
-                FINDING_UNLINK: finding_unlink_body}
-    body = builders[args.command.words](args)
+    body = finding_body(args)
     if not target:
         args.leaf.error(
             f"holo {' '.join(args.command.words)} needs its project:"

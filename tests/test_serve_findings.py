@@ -279,11 +279,24 @@ class _FindingsActionCase(FindingsCase):
     TOKEN = "findings-action-token"
     BEARER = {"Authorization": f"Bearer {TOKEN}"}
 
-    def start_with_actions(self):
+    def start_with_actions(self, extra=""):
         token = self.root / "serve.token"
         token.write_text(self.TOKEN + "\n")
         token.chmod(0o600)
-        self.start(config=f'[serve]\ntoken_file = "{token}"\nactions = true\n')
+        self.start(config=f'[serve]\ntoken_file = "{token}"\nactions = true\n{extra}')
+
+    def linear_gql(self, issues, queried=None):
+        def fake_gql(query, variables=None):
+            ident = (variables or {}).get("id")
+            if queried is not None:
+                queried.append(ident)
+            if ident in issues:
+                return {"issue": issues[ident]}
+            raise linear_provider.GraphQLError([{
+                "message": "Entity not found: Issue",
+                "extensions": {"code": "INPUT_ERROR"},
+            }])
+        return fake_gql
 
     def seed_ticket(self, n):
         key = f"KO-{n}"
@@ -458,12 +471,7 @@ class FindingsAddressActionTests(_FindingsActionCase):
     def test_post_validates_mirrored_and_unmirrored_linear_tickets_live(self):
         rows = self.seed_follow_ups()
         moved_key = self.seed_ticket(50)
-        token = self.root / "serve.token"
-        token.write_text(self.TOKEN + "\n")
-        token.chmod(0o600)
-        self.start(config=(
-            f'[serve]\ntoken_file = "{token}"\nactions = true\n'
-            '[board]\nproject_id = "proj-1"\nteam = "KO"\n'))
+        self.start_with_actions('[board]\nproject_id = "proj-1"\nteam = "KO"\n')
         before = list(self.conn.iterdump())
         issues = {
             moved_key: {"identifier": moved_key, "project": {"id": "proj-other"}},
@@ -471,16 +479,7 @@ class FindingsAddressActionTests(_FindingsActionCase):
             "KO-88": {"identifier": "KO-88", "project": {"id": "proj-other"}},
         }
         queried = []
-
-        def fake_gql(query, variables=None):
-            ident = (variables or {}).get("id")
-            queried.append(ident)
-            if ident in issues:
-                return {"issue": issues[ident]}
-            raise linear_provider.GraphQLError([{
-                "message": "Entity not found: Issue",
-                "extensions": {"code": "INPUT_ERROR"},
-            }])
+        fake_gql = self.linear_gql(issues, queried)
 
         with patch.object(linear_provider, "_gql", fake_gql):
             for bad_key in (moved_key, "KO-88", "KO-99"):
@@ -616,12 +615,7 @@ class FindingsLinkActionTests(_FindingsActionCase):
 
     def test_post_link_validates_open_linear_tickets_live(self):
         rows = self.seed_follow_ups()
-        token = self.root / "serve.token"
-        token.write_text(self.TOKEN + "\n")
-        token.chmod(0o600)
-        self.start(config=(
-            f'[serve]\ntoken_file = "{token}"\nactions = true\n'
-            '[board]\nproject_id = "proj-1"\nteam = "KO"\n'))
+        self.start_with_actions('[board]\nproject_id = "proj-1"\nteam = "KO"\n')
         before = list(self.conn.iterdump())
         issues = {
             "KO-77": {"identifier": "KO-77", "project": {"id": "proj-1"},
@@ -634,16 +628,7 @@ class FindingsLinkActionTests(_FindingsActionCase):
                       "archivedAt": None, "state": {"type": "started"}},
         }
 
-        def fake_gql(query, variables=None):
-            ident = (variables or {}).get("id")
-            if ident in issues:
-                return {"issue": issues[ident]}
-            raise linear_provider.GraphQLError([{
-                "message": "Entity not found: Issue",
-                "extensions": {"code": "INPUT_ERROR"},
-            }])
-
-        with patch.object(linear_provider, "_gql", fake_gql):
+        with patch.object(linear_provider, "_gql", self.linear_gql(issues)):
             for key, expected in (("KO-78", 409), ("KO-79", 409),
                                   ("KO-88", 400), ("KO-99", 400)):
                 with self.subTest(key=key):

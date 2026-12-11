@@ -699,26 +699,26 @@ PROJECT_STATE_QUERY = (
 )
 
 
-def issue_in_project(project_id, identifier):
+def _project_issue(query, project_id, identifier):
     try:
-        issue = _gql(PROJECT_QUERY, {"id": identifier})["issue"]
-    except GraphQLError as e:
-        if _issue_not_found(e):
-            return False
-        raise
-    return bool(issue and issue.get("identifier") == identifier
-                and (issue.get("project") or {}).get("id") == project_id)
-
-
-def issue_project_state(project_id, identifier):
-    try:
-        issue = _gql(PROJECT_STATE_QUERY, {"id": identifier})["issue"]
+        issue = _gql(query, {"id": identifier})["issue"]
     except GraphQLError as e:
         if _issue_not_found(e):
             return None
         raise
-    if not (issue and issue.get("identifier") == identifier
+    if (issue and issue.get("identifier") == identifier
             and (issue.get("project") or {}).get("id") == project_id):
+        return issue
+    return None
+
+
+def issue_in_project(project_id, identifier):
+    return _project_issue(PROJECT_QUERY, project_id, identifier) is not None
+
+
+def issue_project_state(project_id, identifier):
+    issue = _project_issue(PROJECT_STATE_QUERY, project_id, identifier)
+    if issue is None:
         return None
     state_type = (issue.get("state") or {}).get("type")
     if issue.get("archivedAt") or state_type == "canceled":

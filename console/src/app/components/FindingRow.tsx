@@ -131,16 +131,12 @@ function useRowAction(action: RowAction | null, polled: string) {
   const save = async () => {
     const value = inputText.trim();
     if (activeAction?.kind !== "address" || busy || value === "" || mode == null) return;
-    if (mode === "address") {
-      if (await send({ label: "Mark addressed", base: activeAction.base, route: "/actions/finding-address", body: { id: activeAction.id, by: value }, said: `Marked finding addressed by ${value}.` }, addressedFate(value))) {
-        openMode(null);
-      }
-      return;
-    }
-    const unlink: RowAction = { kind: "unlink", base: activeAction.base, id: activeAction.id, key: value, off: activeAction.off };
-    if (await send({ label: "Link ticket", base: activeAction.base, route: "/actions/finding-link", body: { id: activeAction.id, key: value }, said: `Linked finding to ${value}.` }, beingFixedFate(value), unlink)) {
-      openMode(null);
-    }
+    const linking = mode === "link";
+    const post = linking
+      ? { label: "Link ticket", route: "/actions/finding-link", body: { id: activeAction.id, key: value }, said: `Linked finding to ${value}.` }
+      : { label: "Mark addressed", route: "/actions/finding-address", body: { id: activeAction.id, by: value }, said: `Marked finding addressed by ${value}.` };
+    const next: RowAction | null = linking ? { kind: "unlink", base: activeAction.base, id: activeAction.id, key: value, off: activeAction.off } : null;
+    if (await send({ ...post, base: activeAction.base }, linking ? beingFixedFate(value) : addressedFate(value), next)) openMode(null);
   };
 
   return { busy, done: activeTaken?.fate ?? null, activeAction, press, mode, openMode, inputText, setInputText, save };
