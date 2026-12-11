@@ -14,6 +14,8 @@ from holophyte.holo.grammar import (
     ALIASES,
     COMMANDS,
     FINDING_ADDRESS,
+    FINDING_LINK,
+    FINDING_UNLINK,
     KIND,
     LAUNCH,
     QUEUE_JUMP,
@@ -125,8 +127,10 @@ def call(args, target):
         return scout_message(args, target)
     if args.command.words in (QUEUE_JUMP, QUEUE_REMOVE):
         return queue(args, target)
-    if args.command.words == FINDING_ADDRESS:
-        return finding_address(args, target)
+    finding = {FINDING_ADDRESS: finding_address, FINDING_LINK: finding_link,
+               FINDING_UNLINK: finding_unlink}.get(args.command.words)
+    if finding is not None:
+        return finding(args, target)
     from holophyte.holo.units import VERBS
     return VERBS[args.command.words](args, target)
 
@@ -305,12 +309,10 @@ def finding_address_body(args):
     return {key: value for key, value in body.items() if value is not None}
 
 
-def finding_address(args, target):
-    from holophyte.serve.serve_findings import address_finding_action
-    body = finding_address_body(args)
+def _finding_action(args, target, body, action, name):
     if not target:
-        args.leaf.error("holo finding address needs its project: -p NAME|PATH")
-    code, reply = address_finding_action(
+        args.leaf.error(f"{name} needs its project: -p NAME|PATH")
+    code, reply = action(
         unadopted(target), body, prepare=lambda: located(target))
     if code == 400:
         args.leaf.error(reply["error"])
@@ -318,6 +320,46 @@ def finding_address(args, target):
         return PREFIX + (reply.get("detail") or reply.get("error", ""))
     print(PREFIX + reply["detail"])
     return 0
+
+
+def finding_address(args, target):
+    from holophyte.serve.serve_findings import address_finding_action
+    return _finding_action(args, target, finding_address_body(args),
+                           address_finding_action, "holo finding address")
+
+
+def finding_link_body(args):
+    values, note = arguments(args, args.command)
+    follow_up_id = parse_run(values[0])
+    if follow_up_id is None:
+        args.leaf.error(
+            f"ID must be a positive follow-up id, not {values[0]!r}")
+    key = values[1].strip()
+    if not key:
+        args.leaf.error("KEY must name an open ticket of this project")
+    body = {"id": follow_up_id, "key": key, "note": note}
+    return {k: value for k, value in body.items() if value is not None}
+
+
+def finding_link(args, target):
+    from holophyte.serve.serve_findings import link_finding_action
+    return _finding_action(args, target, finding_link_body(args),
+                           link_finding_action, "holo finding link")
+
+
+def finding_unlink_body(args):
+    values, _ = arguments(args, args.command)
+    follow_up_id = parse_run(values[0])
+    if follow_up_id is None:
+        args.leaf.error(
+            f"ID must be a positive follow-up id, not {values[0]!r}")
+    return {"id": follow_up_id}
+
+
+def finding_unlink(args, target):
+    from holophyte.serve.serve_findings import unlink_finding_action
+    return _finding_action(args, target, finding_unlink_body(args),
+                           unlink_finding_action, "holo finding unlink")
 
 
 def unadopted(target):

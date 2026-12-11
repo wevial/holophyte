@@ -693,6 +693,10 @@ def fetch_description(identifier):
 PROJECT_QUERY = (
     "query($id: String!) { issue(id: $id) { identifier project { id } } }"
 )
+PROJECT_STATE_QUERY = (
+    "query($id: String!) { issue(id: $id) { identifier project { id }"
+    " archivedAt state { type } } }"
+)
 
 
 def issue_in_project(project_id, identifier):
@@ -704,4 +708,22 @@ def issue_in_project(project_id, identifier):
         raise
     return bool(issue and issue.get("identifier") == identifier
                 and (issue.get("project") or {}).get("id") == project_id)
+
+
+def issue_project_state(project_id, identifier):
+    try:
+        issue = _gql(PROJECT_STATE_QUERY, {"id": identifier})["issue"]
+    except GraphQLError as e:
+        if _issue_not_found(e):
+            return None
+        raise
+    if not (issue and issue.get("identifier") == identifier
+            and (issue.get("project") or {}).get("id") == project_id):
+        return None
+    state_type = (issue.get("state") or {}).get("type")
+    if issue.get("archivedAt") or state_type == "canceled":
+        return "canceled"
+    if state_type == "completed":
+        return "completed"
+    return "open"
 

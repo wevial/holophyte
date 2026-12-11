@@ -35,17 +35,21 @@ export const filedFate = (ticket: string): RowFate => ({ state: "ready_to_merge"
 
 export const addressedFate = (by: string): RowFate => ({ state: "ready_to_merge", word: "addressed", line: `addressed by ${by}`, tone: "live" });
 
+export const beingFixedFate = (ticket: string): RowFate => ({ state: "running", word: "being fixed", line: `being fixed by ${ticket}`, tone: "live" });
+
 /** The title of "File ticket" on a project daemon, which has no `POST /tickets`. */
 export const HOST_ONLY = "Only a host daemon files tickets";
 
-/** The row's one button: steer an open finding nobody is fixing into its
- *  ticket's next run, file an advisory thread as a Backlog ticket, or mark
- *  a ledger or unfiled follow-up addressed, at the row's daemon `base`.
+/** The row's action: steer an open finding nobody is fixing into its
+ *  ticket's next run, file an advisory thread as a Backlog ticket, mark
+ *  a ledger or unfiled follow-up addressed or link it to an open ticket,
+ *  or unlink a linked follow-up, at the row's daemon `base`.
  *  `off` is the title of a button drawn disabled. */
 export type RowAction =
   | { kind: "steer"; base: string; ticket: string; note: string; off: string | null }
   | { kind: "file"; base: string; body: string; off: string | null }
-  | { kind: "address"; base: string; id: number; off: string | null };
+  | { kind: "address"; base: string; id: number; off: string | null }
+  | { kind: "unlink"; base: string; id: number; key: string; off: string | null };
 
 /** One folding row of the page, built from a finding, a follow-up or an advisory thread. */
 export interface FindingRowView {
@@ -223,6 +227,8 @@ function followUpFate(row: FollowUpRow, run: FindingsRun | undefined): RowFate {
       return { state: "failed", word: "not filed", line: row.error ? `not filed: ${row.error}` : "not filed", tone: "bad" };
     case "addressed":
       return addressedFate(row.addressed_by ?? "a change");
+    case "being_fixed":
+      return beingFixedFate(row.being_fixed_by ?? "a ticket");
   }
 }
 
@@ -281,6 +287,12 @@ function followUpRow(project: string, base: string, row: FollowUpRow, run: Findi
   const source = sourceOf(row, run);
   const { title, text } = titled(row.text);
   const addressable = row.state === "ledger" || row.state === "unfiled";
+  const off = actions ? null : ACTIONS_OFF;
+  const action: RowAction | null = addressable
+    ? { kind: "address", base, id: row.id, off }
+    : row.state === "being_fixed"
+      ? { kind: "unlink", base, id: row.id, key: row.being_fixed_by ?? "the ticket", off }
+      : null;
   return {
     key: `${base} follow-up ${row.id}`,
     severity: source == null ? null : severityOf(source),
@@ -293,7 +305,7 @@ function followUpRow(project: string, base: string, row: FollowUpRow, run: Findi
     place: row.path == null ? row.ticket : `${placeOf(row.path, row.line)} · ${row.ticket}`,
     fate: followUpFate(row, run),
     run: null,
-    action: addressable ? { kind: "address", base, id: row.id, off: actions ? null : ACTIONS_OFF } : null,
+    action,
     scout: findingScout(project, row.ticket, row.run, { title, path: row.path, line: row.line }, actions),
   };
 }

@@ -10,6 +10,7 @@ from holophyte.tickets import ticket_criteria, ticket_template
 from holophyte.tickets.ticket_depends import rewrite_depends
 
 from . import RevisionMoved, record_event
+from .follow_ups import unlink_ticket_follow_ups
 from .notes import record_note
 from .operate import abort, record_intervention, release
 from .revisions import record_board_fields
@@ -342,6 +343,7 @@ def cancel_ticket(conn, project_id, identifier, expected_revision, note,
         revision = _record_column(conn, ticket_id, "canceled", "cancel", note,
                                   author, now)
         _rewire_dependents(conn, project_id, ticket_id, identifier, author, now)
+        unlink_ticket_follow_ups(conn, project_id, identifier, now=now)
         if run_id is not None:
             abort(conn, run_id, note, source="human", now=now,
                   trigger="board_cancelled")

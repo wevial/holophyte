@@ -20,6 +20,9 @@ from holophyte.leak_guard import record_refusal
 from holophyte.loop.escalation import escalate
 from holophyte.loop.failure_triage import triage_failure
 from holophyte.loop.follow_ups import settle as settle_follow_ups
+from holophyte.loop.follow_ups import (
+    settle_links as settle_linked_follow_ups,
+)
 from holophyte.loop.gates import MergeParked, RunFailure, outcome_class_of
 from holophyte.loop.steer_cap import park_steered_cap
 from holophyte.redact import safe_print as print
@@ -191,6 +194,7 @@ def _dispatch(target, conn, run_id, provider, task, ticket_id, refresh=True):
             release_run(conn, run_id, True,
                         merge_sha=merged if isinstance(merged, str) else None)
             settle_follow_ups(target, conn, run_id)
+            settle_linked_follow_ups(conn, run_id)
             mirror_status(conn, ticket_id, "merged", provider)
             close_reverted(conn, run_id, provider)
             release_lease_label(target, conn, ticket_id, provider, run_id)

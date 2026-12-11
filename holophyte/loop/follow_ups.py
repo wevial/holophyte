@@ -280,6 +280,17 @@ def settle(target, conn, run_id):
                                f"follow-ups not settled: {e}", level="detail")
 
 
+def settle_links(conn, run_id):
+    try:
+        store.follow_ups.settle_linked_follow_ups(conn, run_id)
+    except Exception as e:
+        print(f"[holo2] linked follow-ups of run {run_id} not settled: {e}")
+        with contextlib.suppress(Exception):
+            store.record_event(conn, run_id, "follow_up_settle_failed",
+                               f"linked follow-ups not settled: {e}",
+                               level="detail")
+
+
 def _same_line_groups(rows):
     groups = {}
     for row in rows:

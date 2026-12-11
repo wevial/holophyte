@@ -17,6 +17,8 @@ from urllib.parse import quote, urlencode
 from holophyte.holo.grammar import (
     AUTOMATION_READS,
     FINDING_ADDRESS,
+    FINDING_LINK,
+    FINDING_UNLINK,
     FOLLOW,
     JSON,
     LAUNCH,
@@ -55,6 +57,8 @@ from holophyte.holo.results import (
     STDIN,
     build_result,
     finding_address_body,
+    finding_link_body,
+    finding_unlink_body,
     human_line,
     human_text,
     parse_run,
@@ -396,6 +400,9 @@ HTTP_ROUTES = {
                         ("pr", "note", "author")),
     FINDING_ADDRESS: Route("POST", "/actions/finding-address",
                            ("id", "by", "note")),
+    FINDING_LINK: Route("POST", "/actions/finding-link",
+                        ("id", "key", "note")),
+    FINDING_UNLINK: Route("POST", "/actions/finding-unlink", ("id",)),
 }
 
 
@@ -511,6 +518,8 @@ def fields(args, route):
         QUEUE_JUMP: queue_body,
         QUEUE_REMOVE: queue_body,
         FINDING_ADDRESS: finding_address_body,
+        FINDING_LINK: finding_link_body,
+        FINDING_UNLINK: finding_unlink_body,
     }
     if command.words in builders:
         return builders[command.words](args)
