@@ -1513,6 +1513,11 @@ body {
   scrollbar-color: var(--rule) transparent;
 }
 
+.day-log-fade {
+  padding-bottom: 2rem;
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 2rem), transparent);
+}
+
 :root[data-density="compact"] [data-row] {
   min-height: 44px;
   padding-block: 6px;
