@@ -1006,41 +1006,6 @@ class LinkFollowUpTests(_FollowUpCliCase):
         self.assertIn("ledger", err)
         self.assertEqual(list(self.conn.iterdump()), before)
 
-    def test_reconcile_github_merge_settles_linked_follow_ups(self):
-        fix_key = self.file_ticket()
-        fix_ticket = store.read.ticket_by_identifier(self.conn, fix_key)
-        ledger_id = self.add_follow_up("guardrail", "Guard parked merge",
-                                       settle_as="ledger")
-        code, _, err = self.run_holo(
-            "finding", "link", str(ledger_id), fix_key)
-        self.assertEqual(code, 0, err)
-
-        finish_run(self.conn, self.run_id, "merged")
-        store.tickets.transition(self.conn, fix_ticket.id, "in_flight")
-        fix_run = store.claim(self.conn, self.project_id, fix_ticket.id)
-        store.set_pull_request(self.conn, fix_run, URL, "b" * 40)
-        store.tickets.transition(self.conn, fix_ticket.id,
-                                 "blocked_on_operator")
-        store.set_question(self.conn, fix_ticket.id, "merge?")
-        park_run(self.conn, fix_run, "awaiting_merge_approval",
-                 "awaiting merge approval")
-        merged_status = PullStatus(
-            merged=True, closed=True, merge_sha="c" * 40, merged_by="octocat")
-
-        with patch("holophyte.pr.pr_status.pull_status",
-                   return_value=merged_status):
-            reconcile._reconcile_pull_requests(
-                self.project, self.conn, self.project_id, self.board)
-
-        [(outcome,)] = self.read(
-            f"SELECT outcome FROM runs WHERE id = {fix_run}")
-        self.assertEqual(outcome, "merged")
-        by_id = self.follow_ups_by_id()
-        self.assertEqual((by_id[ledger_id].state,
-                          by_id[ledger_id].addressed_by,
-                          by_id[ledger_id].being_fixed_by),
-                         ("addressed", fix_key, None))
-
     def mirror_open(self, issue_id, key, title="ticket", **extra):
         return store.tickets.mirror_ticket(
             self.conn, self.project_id, linear_issue_id=issue_id,

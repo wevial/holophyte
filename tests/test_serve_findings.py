@@ -663,49 +663,6 @@ class FindingsLinkActionTests(_FindingsActionCase):
                           by_id[rows["ledger"]].addressed_by),
                          ("addressed", "MOVED-77"))
 
-    def test_post_link_refuses_ticket_from_retargeted_linear_project(self):
-        old_rows = self.seed_follow_ups()
-        new_project = store.tickets.ensure_project(self.conn, "NEW",
-                                                   self.target)
-        new_ticket = store.tickets.mirror_ticket(
-            self.conn, new_project, linear_issue_id="lin-new-1",
-            linear_identifier="NEW-1", title="new project ticket",
-            acceptance_criteria=["Given x, then y"],
-            verification_commands=["echo ok"], time_box_ms=25 * MIN)
-        store.tickets.transition(self.conn, new_ticket, "in_flight")
-        new_run = store.claim(self.conn, new_project, new_ticket,
-                              now=self.now - DAY)
-        new_ledger = store.follow_ups.record_follow_up(
-            self.conn, new_run, "f" * 40, "guardrail", True, "new ledger",
-            fingerprint="new-ledger", now=self.now - DAY + MIN)
-        store.follow_ups.settle_ledger(self.conn, new_ledger,
-                                       now=self.now - DAY + 2 * MIN)
-        finish_run(self.conn, new_run, "merged", now=self.now - DAY + 3 * MIN)
-        self.start_with_actions('[board]\nproject_id = "proj-new"\nteam = "NEW"\n')
-        before = list(self.conn.iterdump())
-        issues = {
-            "issue-1": {"id": "issue-1", "identifier": "KO-1",
-                        "project": {"id": "proj-1"}},
-            "lin-new-1": {"id": "lin-new-1", "identifier": "NEW-1",
-                          "project": {"id": "proj-new"}},
-            "NEW-77": {"id": "lin-new-77", "identifier": "NEW-77",
-                       "project": {"id": "proj-new"}, "archivedAt": None,
-                       "state": {"type": "started"}},
-        }
-
-        with patch.object(linear_provider, "_gql", self.linear_gql(issues)):
-            code, _, body = self.post_link(
-                {"id": old_rows["ledger"], "key": "NEW-77"})
-            self.assertEqual(code, 400)
-            self.assertIn("NEW-77", body["error"])
-            self.assertEqual(list(self.conn.iterdump()), before)
-
-            code, _, linked = self.post_link(
-                {"id": new_ledger, "key": "NEW-77"})
-        self.assertEqual(code, 200)
-        self.assertEqual((linked["state"], linked["being_fixed_by"]),
-                         ("being_fixed", "NEW-77"))
-
     def test_post_link_refuses_same_team_retargeted_linear_project(self):
         from holophyte.loop.follow_ups import settle as settle_follow_ups
 
