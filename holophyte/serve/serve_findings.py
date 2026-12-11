@@ -225,14 +225,14 @@ def _verify_on_board(project, board, by):
     return None
 
 
-def _preflight_address(project, follow_up_id, by, note, is_ticket):
+def _preflight_address(project, follow_up_id, by, is_ticket):
     if not project.store_path.exists():
         return False, (503, no_store(project))
     board = board_for(project) if is_ticket else None
     live_board = isinstance(board, LinearBoard)
     conn = _open_preflight(project.store_path)
     try:
-        _check_addressable(conn, follow_up_id, by, note=note,
+        _check_addressable(conn, follow_up_id, by, is_ticket,
                            ticket_verified=live_board)
     except FollowUpNotFound as missing:
         return False, (404, {"error": "no such follow-up", "id": follow_up_id,
@@ -255,7 +255,7 @@ def address_finding_action(project, body, *, prepare=None):
         return error
     follow_up_id, by, note, is_ticket = parsed
     verified, error = _preflight_address(
-        project, follow_up_id, by, note, is_ticket)
+        project, follow_up_id, by, is_ticket)
     if error is not None:
         return error
     target = project if prepare is None else prepare()
@@ -325,15 +325,14 @@ def _verify_open_on_board(project, board, key):
     return None
 
 
-def _preflight_link(project, follow_up_id, key, note):
+def _preflight_link(project, follow_up_id, key):
     if not project.store_path.exists():
         return False, (503, no_store(project))
     board = board_for(project)
     live_board = isinstance(board, LinearBoard)
     conn = _open_preflight(project.store_path)
     try:
-        _check_linkable(conn, follow_up_id, key, note=note,
-                        ticket_verified=live_board)
+        _check_linkable(conn, follow_up_id, key, ticket_verified=live_board)
     except FollowUpNotFound as missing:
         return False, (404, {"error": "no such follow-up", "id": follow_up_id,
                              "detail": str(missing)})
@@ -372,7 +371,7 @@ def link_finding_action(project, body, *, prepare=None):
     if error is not None:
         return error
     follow_up_id, key, note = parsed
-    verified, error = _preflight_link(project, follow_up_id, key, note)
+    verified, error = _preflight_link(project, follow_up_id, key)
     if error is not None:
         return error
     target = project if prepare is None else prepare()

@@ -242,9 +242,8 @@ def _fetch_follow_up(conn, follow_up_id):
     return row, state, linked_key, base
 
 
-def _check_addressable(conn, follow_up_id, by, note=None, *,
+def _check_addressable(conn, follow_up_id, by, is_ticket, *,
                        ticket_verified=False):
-    is_ticket, clean_note = _validate_inputs(follow_up_id, by, note)
     row, state, _, _ = _fetch_follow_up(conn, follow_up_id)
     if state not in _ADDRESSABLE_STATES:
         raise AddressRefused(
@@ -258,12 +257,10 @@ def _check_addressable(conn, follow_up_id, by, note=None, *,
             raise ValueError(
                 f"{by!r} is not a ticket of this project"
                 " (expected an existing ticket key or a 7-40 hex commit SHA)")
-    return row, clean_note
+    return row
 
 
-def _check_linkable(conn, follow_up_id, key, note=None, *,
-                    ticket_verified=False):
-    clean_note = _validate_link_inputs(follow_up_id, key, note)
+def _check_linkable(conn, follow_up_id, key, *, ticket_verified=False):
     row, state, _, _ = _fetch_follow_up(conn, follow_up_id)
     if state not in _LINKABLE_STATES:
         raise AddressRefused(
@@ -285,11 +282,10 @@ def _check_linkable(conn, follow_up_id, key, note=None, *,
                 f"{key} is abandoned; link an open ticket instead", "abandoned")
     elif not ticket_verified:
         raise ValueError(f"{key!r} is not a ticket of this project")
-    return row, clean_note
+    return row
 
 
 def _check_unlinkable(conn, follow_up_id):
-    _validate_id(follow_up_id)
     row, state, linked_key, base = _fetch_follow_up(conn, follow_up_id)
     if state != "being_fixed":
         raise AddressRefused(
@@ -300,11 +296,12 @@ def _check_unlinkable(conn, follow_up_id):
 
 def address_follow_up(conn, follow_up_id, by, note=None, now=None, *,
                       ticket_verified=False):
-    _validate_inputs(follow_up_id, by, note)
+    is_ticket, clean_note = _validate_inputs(follow_up_id, by, note)
     now = _now(now)
     with _transaction(conn):
-        row, clean_note = _check_addressable(
-            conn, follow_up_id, by, note, ticket_verified=ticket_verified)
+        row = _check_addressable(
+            conn, follow_up_id, by, is_ticket,
+            ticket_verified=ticket_verified)
         summary = f"follow-up {follow_up_id}: addressed by {by}"
         if clean_note is not None:
             summary += f" ({clean_note})"
@@ -318,11 +315,11 @@ def address_follow_up(conn, follow_up_id, by, note=None, now=None, *,
 
 def link_follow_up(conn, follow_up_id, key, note=None, now=None, *,
                    ticket_verified=False):
-    _validate_link_inputs(follow_up_id, key, note)
+    clean_note = _validate_link_inputs(follow_up_id, key, note)
     now = _now(now)
     with _transaction(conn):
-        row, clean_note = _check_linkable(
-            conn, follow_up_id, key, note, ticket_verified=ticket_verified)
+        row = _check_linkable(
+            conn, follow_up_id, key, ticket_verified=ticket_verified)
         summary = f"follow-up {follow_up_id}: linked to {key}"
         if clean_note is not None:
             summary += f" ({clean_note})"
@@ -349,7 +346,7 @@ def unlink_follow_up(conn, follow_up_id, now=None):
 
 def _linked_to_ticket(conn, project_id, key):
     rows = conn.execute(
-        f"SELECT f.id, f.runId, f.kind, f.fingerprint, f.settledAt,"
+        "SELECT f.id, f.runId, f.kind, f.fingerprint, f.settledAt,"
         f" ({_LATEST_EVENT}), ({_LATEST_LINK})"
         " FROM followUps f JOIN runs r ON r.id = f.runId"
         " WHERE r.projectId = ? AND f.settledAt IS NOT NULL"

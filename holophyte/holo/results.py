@@ -127,9 +127,7 @@ def call(args, target):
         return scout_message(args, target)
     if args.command.words in (QUEUE_JUMP, QUEUE_REMOVE):
         return queue(args, target)
-    finding = {FINDING_ADDRESS: finding_address, FINDING_LINK: finding_link,
-               FINDING_UNLINK: finding_unlink}.get(args.command.words)
-    if finding is not None:
+    if args.command.words in (FINDING_ADDRESS, FINDING_LINK, FINDING_UNLINK):
         return finding(args, target)
     from holophyte.holo.units import VERBS
     return VERBS[args.command.words](args, target)
@@ -309,25 +307,6 @@ def finding_address_body(args):
     return {key: value for key, value in body.items() if value is not None}
 
 
-def _finding_action(args, target, body, action, name):
-    if not target:
-        args.leaf.error(f"{name} needs its project: -p NAME|PATH")
-    code, reply = action(
-        unadopted(target), body, prepare=lambda: located(target))
-    if code == 400:
-        args.leaf.error(reply["error"])
-    if code != 200 or not reply.get("ok"):
-        return PREFIX + (reply.get("detail") or reply.get("error", ""))
-    print(PREFIX + reply["detail"])
-    return 0
-
-
-def finding_address(args, target):
-    from holophyte.serve.serve_findings import address_finding_action
-    return _finding_action(args, target, finding_address_body(args),
-                           address_finding_action, "holo finding address")
-
-
 def finding_link_body(args):
     values, note = arguments(args, args.command)
     follow_up_id = parse_run(values[0])
@@ -341,12 +320,6 @@ def finding_link_body(args):
     return {k: value for k, value in body.items() if value is not None}
 
 
-def finding_link(args, target):
-    from holophyte.serve.serve_findings import link_finding_action
-    return _finding_action(args, target, finding_link_body(args),
-                           link_finding_action, "holo finding link")
-
-
 def finding_unlink_body(args):
     values, _ = arguments(args, args.command)
     follow_up_id = parse_run(values[0])
@@ -356,10 +329,25 @@ def finding_unlink_body(args):
     return {"id": follow_up_id}
 
 
-def finding_unlink(args, target):
-    from holophyte.serve.serve_findings import unlink_finding_action
-    return _finding_action(args, target, finding_unlink_body(args),
-                           unlink_finding_action, "holo finding unlink")
+def finding(args, target):
+    from holophyte.serve.serve_findings import FINDING_ACTIONS
+    builders = {FINDING_ADDRESS: finding_address_body,
+                FINDING_LINK: finding_link_body,
+                FINDING_UNLINK: finding_unlink_body}
+    body = builders[args.command.words](args)
+    if not target:
+        args.leaf.error(
+            f"holo {' '.join(args.command.words)} needs its project:"
+            " -p NAME|PATH")
+    action = FINDING_ACTIONS["-".join(args.command.words)]
+    code, reply = action(
+        unadopted(target), body, prepare=lambda: located(target))
+    if code == 400:
+        args.leaf.error(reply["error"])
+    if code != 200 or not reply.get("ok"):
+        return PREFIX + (reply.get("detail") or reply.get("error", ""))
+    print(PREFIX + reply["detail"])
+    return 0
 
 
 def unadopted(target):

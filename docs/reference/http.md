@@ -2339,9 +2339,9 @@ Findings page's "Mark addressed" action call this route.
 existing ticket key of the project or a 7-40 hex commit SHA; `note` (optional)
 is free text. On success it answers 200 with `ok: true`, `detail`, `action`,
 `recorded` (null) and every field of the updated follow-up body (`id`, `run`,
-`id`, `run`, `ticket`, `kind`, `text`, `path`, `line`, `created_ms`,
-`settled_ms`, `state`: `"addressed"`, `filed_as`, `duplicate_of`, `error`,
-`addressed_by`, `being_fixed_by`).
+`ticket`, `kind`, `text`, `path`, `line`, `created_ms`, `settled_ms`, `state`:
+`"addressed"`, `filed_as`, `duplicate_of`, `error`, `addressed_by`,
+`being_fixed_by`).
 
 A missing or non-positive `id`, a missing, malformed or unknown-ticket `by`, or
 a non-string `note` is 400 with `{"error": ...}`. An unknown follow-up `id` is
