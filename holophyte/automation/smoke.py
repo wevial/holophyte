@@ -167,7 +167,7 @@ def smoke_one(target, listed, now, stop):
             return record(conn, project, config.mode, sha, now,
                           f"smoke could not run at {sha[:12]}:"
                           f" {redact_prose(reason)}")
-        if stop.is_set():
+        if isinstance(status, int) and stop.is_set():
             return record(conn, project, config.mode, sha, now,
                           f"smoke interrupted at {sha[:12]}:"
                           " the sweep is stopping")
