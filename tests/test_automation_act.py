@@ -1404,6 +1404,59 @@ class SmokeTests(ActFixture):
 
         self.assertEqual(self.smoke_firings("alpha"), [])
 
+    def test_a_smoke_check_interrupted_by_sweep_stop_files_no_ticket(self):
+        sha = self.smoke("alpha", "act",
+                         f"kill -TERM {os.getpid()}; kill -TERM $$")
+        beta_sha = self.smoke("beta", "act", f"kill -TERM {os.getpid()}; true")
+
+        sweep_pass(T0)
+
+        self.assertEqual(self.filed("alpha"), [])
+        [firing] = self.smoke_firings("alpha")
+        self.assertEqual((firing.mode, firing.state, firing.detail),
+                         ("act", "confirmed", {"sha": sha}))
+        self.assertEqual(
+            firing.reason,
+            f"smoke interrupted at {sha[:12]}: the sweep is stopping")
+        self.assertEqual(self.smoke_firings("beta"), [])
+
+        sweep_pass(T0)
+
+        [beta] = self.smoke_firings("beta")
+        self.assertEqual(
+            beta.reason,
+            f"smoke interrupted at {beta_sha[:12]}: the sweep is stopping")
+
+    def test_a_signal_killed_smoke_check_without_sweep_stop_still_files(self):
+        sha = self.smoke("alpha", "act", "kill -TERM $$")
+
+        sweep_pass(T0)
+
+        [(key, title, column, body)] = self.filed("alpha")
+        self.assertEqual((title, column),
+                         (f"Smoke check fails on main at {sha[:12]}", "ready"))
+        self.assertIn(f"exited with status {-int(signal.SIGTERM)}", body)
+        [firing] = self.smoke_firings("alpha")
+        self.assertEqual((firing.mode, firing.state, firing.detail["ticket"]),
+                         ("act", "confirmed", key))
+
+    def test_a_verify_timeout_during_sweep_stop_still_files_a_ticket(self):
+        sha = self.smoke("alpha", "act", f"kill -TERM {os.getpid()}; sleep 5")
+        self.smoke("beta", "act", "true")
+        with self.target("alpha").config_path.open("a") as handle:
+            handle.write("\n[verify]\ntimeout_sec = 1\n")
+
+        sweep_pass(T0)
+
+        [(key, title, column, body)] = self.filed("alpha")
+        self.assertEqual((title, column),
+                         (f"Smoke check fails on main at {sha[:12]}", "ready"))
+        self.assertIn("timed out after 1s", body)
+        [firing] = self.smoke_firings("alpha")
+        self.assertEqual((firing.mode, firing.state, firing.detail["ticket"]),
+                         ("act", "confirmed", key))
+        self.assertEqual(self.smoke_firings("beta"), [])
+
     def test_an_implementer_launch_after_a_smoke_check_needs_its_credential(
             self):
         self.smoke("alpha", "dry_run", "true")
