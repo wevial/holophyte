@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 import store.read
+from holophyte.board.provider import board_for
 from holophyte.config.config_tables import sweep_config
 from holophyte.host.supervisor import (
     CRITERION_STUCK,
@@ -11,6 +12,7 @@ from holophyte.host.supervisor import (
     criteria_stuck,
 )
 from holophyte.loop.runs import open_store
+from holophyte.redact import known_secrets, outbound
 from holophyte.serve.serve_runs import (
     advisories,
     ledger_entry,
@@ -24,6 +26,8 @@ from store.follow_ups import (
     AddressRefused,
     FollowUpNotFound,
     _check_addressable,
+    _TicketUnverified,
+    _validate_inputs,
     address_follow_up,
     follow_ups_since,
 )
@@ -158,29 +162,77 @@ def follow_up_body(row):
             "error": row.error, "addressed_by": row.addressed_by}
 
 
-def address_finding_action(project, body):
+def _parse_address_body(body):
     follow_up_id = body.get("id")
     if type(follow_up_id) is not int or not 0 < follow_up_id < 2**63:
-        return 400, {"error": "id must be a positive integer"}
+        return None, (400, {"error": "id must be a positive integer"})
     by = body.get("by")
     if not isinstance(by, str) or not by.strip():
-        return 400, {"error": "by must name a ticket key or a 7-40 hex"
-                              " commit SHA"}
+        return None, (400, {"error": "by must name a ticket key or a 7-40 hex"
+                                     " commit SHA"})
     note = body.get("note")
     if note is not None and not isinstance(note, str):
-        return 400, {"error": "note must be text"}
+        return None, (400, {"error": "note must be text"})
     by = by.strip()
-    if not project.store_path.exists():
-        return 503, no_store(project)
     try:
-        conn = store.read.open_readonly(project.store_path)
+        _validate_inputs(follow_up_id, by, note)
+    except ValueError as bad:
+        return None, (400, {"error": str(bad)})
+    return (follow_up_id, by, note), None
+
+
+def _verify_on_board(project, by, unverified):
+    board = board_for(project)
+    if board is None or getattr(board, "native", False):
+        return 400, {"error": str(unverified)}
+    try:
+        found = board.has_ticket(by)
+    except (RuntimeError, OSError, json.JSONDecodeError) as failed:
+        message = outbound(f"could not verify {by} on the board: {failed}",
+                           known_secrets(project.config()))
+        return 503, {"error": message}
+    if not found:
+        return 400, {"error": str(unverified)}
+    return None
+
+
+def _preflight_address(project, follow_up_id, by, note):
+    if not project.store_path.exists():
+        return False, (503, no_store(project))
+    conn = store.read.open_readonly(project.store_path)
+    try:
+        _check_addressable(conn, follow_up_id, by, note=note)
+    except _TicketUnverified as unverified:
+        conn.close()
+        failure = _verify_on_board(project, by, unverified)
+        return (False, failure) if failure is not None else (True, None)
+    except FollowUpNotFound as missing:
+        return False, (404, {"error": "no such follow-up", "id": follow_up_id,
+                             "detail": str(missing)})
+    except AddressRefused as refused:
+        return False, (409, {"error": str(refused), "state": refused.state})
+    except ValueError as bad:
+        return False, (400, {"error": str(bad)})
+    else:
+        return False, None
+    finally:
+        conn.close()
+
+
+def address_finding_action(project, body, *, prepare=None):
+    parsed, error = _parse_address_body(body)
+    if error is not None:
+        return error
+    follow_up_id, by, note = parsed
+    verified, error = _preflight_address(project, follow_up_id, by, note)
+    if error is not None:
+        return error
+    target = project if prepare is None else prepare()
+    try:
+        conn = open_store(target)
         try:
-            _check_addressable(conn, follow_up_id, by, note=note)
-        finally:
-            conn.close()
-        conn = open_store(project)
-        try:
-            row = address_follow_up(conn, follow_up_id, by, note=note)
+            row = address_follow_up(conn, follow_up_id, by, note=note,
+                                    ticket_verified=verified)
         finally:
             conn.close()
     except FollowUpNotFound as missing:

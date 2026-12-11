@@ -19,6 +19,7 @@ from serve_fixture import MIN, ServeTestCase  # noqa: E402 - after the insert
 import store  # noqa: E402 - after the sys.path insert above
 import store.follow_ups  # noqa: E402 - after the sys.path insert above
 import store.tickets  # noqa: E402 - after the sys.path insert above
+from holophyte.board import linear_provider  # noqa: E402
 from holophyte.holo import cli as holo_cli  # noqa: E402
 from tests.phase_fixture import finish_run  # noqa: E402
 
@@ -451,6 +452,63 @@ class FindingsAddressActionTests(FindingsCase):
         self.assertEqual((by_id[rows["ledger"]]["state"],
                           by_id[rows["ledger"]]["addressed_by"]),
                          ("addressed", fix_key))
+
+    def test_post_validates_unmirrored_linear_tickets_against_configured_project(self):
+        rows = self.seed_follow_ups()
+        token = self.root / "serve.token"
+        token.write_text(self.TOKEN + "\n")
+        token.chmod(0o600)
+        self.start(config=(
+            f'[serve]\ntoken_file = "{token}"\nactions = true\n'
+            '[board]\nproject_id = "proj-1"\nteam = "KO"\n'))
+        before = list(self.conn.iterdump())
+        issues = {
+            "KO-77": {"identifier": "KO-77", "project": {"id": "proj-1"}},
+            "KO-88": {"identifier": "KO-88", "project": {"id": "proj-other"}},
+        }
+
+        def fake_gql(query, variables=None):
+            ident = (variables or {}).get("id")
+            if ident in issues:
+                return {"issue": issues[ident]}
+            raise linear_provider.GraphQLError([{
+                "message": "Entity not found: Issue",
+                "extensions": {"code": "INPUT_ERROR"},
+            }])
+
+        with patch.object(linear_provider, "_gql", fake_gql):
+            for bad_key in ("KO-88", "KO-99"):
+                with self.subTest(ref=bad_key):
+                    code, _, body = self.post_address(
+                        {"id": rows["ledger"], "by": bad_key})
+                    self.assertEqual(code, 400)
+                    self.assertIn(bad_key, body["error"])
+            self.assertEqual(list(self.conn.iterdump()), before)
+
+        def unreachable(query, variables=None):
+            raise RuntimeError("Linear timed out")
+
+        with patch.object(linear_provider, "_gql", unreachable):
+            code, _, body = self.post_address(
+                {"id": rows["ledger"], "by": "KO-77"})
+            self.assertEqual(code, 503)
+            self.assertIn("KO-77", body["error"])
+            self.assertEqual(list(self.conn.iterdump()), before)
+
+        with patch.object(linear_provider, "_gql", fake_gql):
+            code, _, body = self.post_address(
+                {"id": rows["ledger"], "by": "KO-77"})
+        self.assertEqual(code, 200)
+        self.assertEqual((body["state"], body["addressed_by"]),
+                         ("addressed", "KO-77"))
+
+        code, _, listed = self.request(
+            "GET", f"/findings?since={self.now - 7 * DAY}")
+        self.assertEqual(code, 200)
+        by_id = {row["id"]: row for row in listed["follow_ups"]}
+        self.assertEqual((by_id[rows["ledger"]]["state"],
+                          by_id[rows["ledger"]]["addressed_by"]),
+                         ("addressed", "KO-77"))
 
 
 if __name__ == "__main__":

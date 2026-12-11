@@ -73,6 +73,9 @@ class Board(Protocol):
     def stored_body(self, identifier) -> str:
         ...
 
+    def has_ticket(self, identifier) -> bool:
+        ...
+
 
 class LinearBoard:
     """The module is imported at first use, so read-only modes never touch it."""
@@ -159,6 +162,9 @@ class LinearBoard:
 
     def stored_body(self, identifier):
         return self._linear().fetch_description(identifier)
+
+    def has_ticket(self, identifier):
+        return self._linear().issue_in_project(self.project_id, identifier)
 
 
 def _refuse_native_update(identifier, revision, priority, labels):
@@ -348,6 +354,9 @@ class FileProvider:
     def stored_body(self, identifier):
         self._require(identifier)
         return self._path(identifier).read_text()
+
+    def has_ticket(self, identifier):
+        return "." not in identifier and self._path(identifier).is_file()
 
 
 def _file_column(name):

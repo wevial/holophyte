@@ -34,9 +34,11 @@ import store.board  # noqa: E402
 import store.follow_ups  # noqa: E402
 import store.tickets  # noqa: E402
 from holophyte.agents.fix_session import fix_turn  # noqa: E402
+from holophyte.board import linear_provider  # noqa: E402
 from holophyte.board.native_board import NativeBoard  # noqa: E402
 from holophyte.board.projection import release_run  # noqa: E402
 from holophyte.board.provider import LinearBoard, board_for  # noqa: E402
+from holophyte.config.project import state_dir  # noqa: E402
 from holophyte.holo import cli as holo_cli  # noqa: E402
 from holophyte.loop.follow_ups import capture, settle  # noqa: E402
 from holophyte.loop.runs import open_store  # noqa: E402
@@ -731,6 +733,122 @@ class AddressFollowUpTests(NativeProject):
                 self.assertIn(expected_state, err)
 
         self.assertEqual(list(self.conn.iterdump()), before)
+
+    def test_linear_project_validates_unmirrored_done_tickets_and_refuses_others(self):
+        self.configure('[board]\nproject_id = "proj-1"\nteam = "KO"\n')
+        row_id = self.add_follow_up("guardrail", "Lint verify commands",
+                                    settle_as="ledger")
+        before = list(self.conn.iterdump())
+        issues = {
+            "KO-77": {"identifier": "KO-77", "project": {"id": "proj-1"}},
+            "KO-88": {"identifier": "KO-88", "project": {"id": "proj-other"}},
+        }
+        queries = []
+
+        def fake_gql(query, variables=None):
+            queries.append((query, variables))
+            ident = (variables or {}).get("id")
+            if ident in issues:
+                return {"issue": issues[ident]}
+            raise linear_provider.GraphQLError([{
+                "message": "Entity not found: Issue",
+                "extensions": {"code": "INPUT_ERROR"},
+            }])
+
+        with patch.object(linear_provider, "_gql", fake_gql):
+            for bad_key in ("KO-88", "KO-99"):
+                with self.subTest(ref=bad_key):
+                    code, _, err = self.run_holo(
+                        "finding", "address", str(row_id), "--by", bad_key)
+                    self.assertEqual(code, 2, err)
+            self.assertEqual(list(self.conn.iterdump()), before)
+
+        def unreachable(query, variables=None):
+            raise RuntimeError("Linear unreachable")
+
+        with patch.object(linear_provider, "_gql", unreachable):
+            code, _, err = self.run_holo(
+                "finding", "address", str(row_id), "--by", "KO-77")
+            self.assertEqual(code, 1)
+            self.assertIn("KO-77", err)
+            self.assertEqual(list(self.conn.iterdump()), before)
+
+        with patch.object(linear_provider, "_gql", fake_gql):
+            code, out, err = self.run_holo(
+                "finding", "address", str(row_id), "--by", "KO-77",
+                "-n", "fixed directly in Linear")
+        self.assertEqual(code, 0, err)
+        self.assertIn("KO-77", out)
+        self.assertTrue(any("project" in q for q, _ in queries))
+        [listed] = store.follow_ups.follow_ups_since(self.conn, 0)
+        self.assertEqual((listed.id, listed.state, listed.addressed_by),
+                         (row_id, "addressed", "KO-77"))
+
+    def test_refusals_do_not_adopt_legacy_state_layout(self):
+        legacy_target = self.target.parent / "legacy-repo"
+        legacy_target.mkdir()
+        legacy_dir = self.target.parent / "legacy-repo.holophyte"
+        legacy_dir.mkdir()
+        (legacy_dir / "config.toml").write_text(NATIVE)
+        legacy_db = legacy_dir / "store.db"
+        conn = store.open(str(legacy_db))
+        self.addCleanup(conn.close)
+        store.init(conn)
+        project_id = store.tickets.ensure_project(
+            conn, "native:NAT", legacy_target)
+        key = store.board.file_ticket(conn, project_id, "NAT", VALID_BODY)
+        fix_key = store.board.file_ticket(conn, project_id, "NAT", VALID_BODY)
+        ticket = store.read.ticket_by_identifier(conn, key)
+        run_id = store.claim(conn, project_id, ticket.id)
+        ledger_id = store.follow_ups.record_follow_up(
+            conn, run_id, "f" * 40, "guardrail", True, "Keep legacy untouched",
+            fingerprint="legacy-ledger", now=1001)
+        store.follow_ups.settle_ledger(conn, ledger_id, now=2001)
+        filed_id = store.follow_ups.record_follow_up(
+            conn, run_id, "f" * 40, "feature", True, "Already filed",
+            fingerprint="legacy-filed", now=1002)
+        store.follow_ups.settle_filed(conn, filed_id, "NAT-90", now=2002)
+        before = list(conn.iterdump())
+        current_dir = state_dir(legacy_target)
+        self.assertFalse(current_dir.exists())
+        self.assertTrue((legacy_dir / "store.db-wal").exists())
+
+        def run_legacy(*argv):
+            out, err = io.StringIO(), io.StringIO()
+            with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+                try:
+                    code = holo_cli.main([*argv, "-p", str(legacy_target)])
+                except SystemExit as stop:
+                    code = stop.code if isinstance(stop.code, int) else 1
+            return code, out.getvalue(), err.getvalue()
+
+        for argv, expected in (
+                (("finding", "address", str(ledger_id), "--by", "bad-ref"), 2),
+                (("finding", "address", str(ledger_id), "--by", "NAT-999999"), 2),
+                (("finding", "address", "9999", "--by", fix_key), 1),
+                (("finding", "address", str(filed_id), "--by", fix_key), 1)):
+            with self.subTest(argv=argv):
+                code, _, _ = run_legacy(*argv)
+                self.assertEqual(code, expected)
+                self.assertTrue(legacy_db.exists())
+                self.assertTrue((legacy_dir / "store.db-wal").exists())
+                self.assertTrue((legacy_dir / "config.toml").exists())
+                self.assertFalse(current_dir.exists())
+
+        self.assertEqual(list(conn.iterdump()), before)
+        conn.close()
+
+        code, out, err = run_legacy(
+            "finding", "address", str(ledger_id), "--by", fix_key)
+        self.assertEqual(code, 0, err)
+        self.assertIn(fix_key, out)
+        self.assertFalse(legacy_db.exists())
+        self.assertTrue((current_dir / "store.db").exists())
+        with closing(store.read.open_readonly(current_dir / "store.db")) as ro:
+            by_id = {row.id: row
+                     for row in store.follow_ups.follow_ups_since(ro, 0)}
+        self.assertEqual((by_id[ledger_id].state, by_id[ledger_id].addressed_by),
+                         ("addressed", fix_key))
 
 
 if __name__ == "__main__":

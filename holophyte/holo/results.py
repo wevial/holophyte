@@ -1,4 +1,5 @@
 """A `holo` write verb's one result: a JSON object, or a line for a person."""
+import dataclasses
 import json
 import sys
 import tempfile
@@ -50,7 +51,7 @@ def run_write(args, resolve):
     try:
         with redirect_stdout(out), redirect_stderr(err):
             target = resolve()
-            before = newest_intervention(target)
+            before = newest_intervention(target) if args.command.records else None
             code, message = exit_parts(call(args, target))
     except SystemExit as stop:
         code, message = exit_parts(stop.code)
@@ -309,13 +310,34 @@ def finding_address(args, target):
     body = finding_address_body(args)
     if not target:
         args.leaf.error("holo finding address needs its project: -p NAME|PATH")
-    code, reply = address_finding_action(located(target), body)
+    code, reply = address_finding_action(
+        unadopted(target), body, prepare=lambda: located(target))
     if code == 400:
         args.leaf.error(reply["error"])
     if code != 200 or not reply.get("ok"):
         return PREFIX + (reply.get("detail") or reply.get("error", ""))
     print(PREFIX + reply["detail"])
     return 0
+
+
+def unadopted(target):
+    from holophyte.config.checks import check_config
+    project = Project.locate(target[0], adopt=False)
+    layouts = legacy_state_layouts(target[0])
+    stores = [source for _, moves in layouts for source, name in moves
+              if name == "store.db"]
+    if len(stores) > 1 or (stores and project.store_path.exists()):
+        Project.locate(target[0])
+    if not project.store_path.exists() and len(layouts) == 1:
+        by_name = {name: source for source, name in layouts[0][1]}
+        project = dataclasses.replace(
+            project,
+            store_path=by_name.get("store.db", project.store_path),
+            config_path=by_name.get("config.toml", project.config_path),
+            _config=None)
+    project.config()
+    check_config(project)
+    return project
 
 
 def located(target):

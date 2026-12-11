@@ -170,6 +170,10 @@ class FollowUpNotFound(ValueError):
     pass
 
 
+class _TicketUnverified(ValueError):
+    pass
+
+
 class AddressRefused(ValueError):
     def __init__(self, message, state):
         super().__init__(message)
@@ -201,7 +205,8 @@ def _validate_inputs(follow_up_id, by, note):
         " commit SHA")
 
 
-def _check_addressable(conn, follow_up_id, by, note=None):
+def _check_addressable(conn, follow_up_id, by, note=None, *,
+                       ticket_verified=False):
     is_ticket, clean_note = _validate_inputs(follow_up_id, by, note)
     row = conn.execute(
         f"SELECT {_WINDOW_COLUMNS}, f.fingerprint, r.projectId,"
@@ -211,27 +216,29 @@ def _check_addressable(conn, follow_up_id, by, note=None):
         (*_SETTLED_STATES, follow_up_id)).fetchone()
     if row is None:
         raise FollowUpNotFound(f"no follow-up {follow_up_id}")
-    if is_ticket:
-        exists = conn.execute(
-            "SELECT 1 FROM tickets WHERE projectId = ?"
-            " AND linearIdentifier = ?", (row[13], by)).fetchone()
-        if exists is None:
-            raise ValueError(
-                f"{by!r} is not a ticket of this project"
-                " (expected an existing ticket key or a 7-40 hex commit SHA)")
     state = _state_of(row[3], row[8], row[14])
     if state not in _ADDRESSABLE_STATES:
         raise AddressRefused(
             f"follow-up {follow_up_id} is {state}; only ledger and"
             " unfiled follow-ups can be addressed", state)
+    if is_ticket and not ticket_verified:
+        exists = conn.execute(
+            "SELECT 1 FROM tickets WHERE projectId = ?"
+            " AND linearIdentifier = ?", (row[13], by)).fetchone()
+        if exists is None:
+            raise _TicketUnverified(
+                f"{by!r} is not a ticket of this project"
+                " (expected an existing ticket key or a 7-40 hex commit SHA)")
     return row, clean_note
 
 
-def address_follow_up(conn, follow_up_id, by, note=None, now=None):
+def address_follow_up(conn, follow_up_id, by, note=None, now=None, *,
+                      ticket_verified=False):
     _validate_inputs(follow_up_id, by, note)
     now = _now(now)
     with _transaction(conn):
-        row, clean_note = _check_addressable(conn, follow_up_id, by, note)
+        row, clean_note = _check_addressable(
+            conn, follow_up_id, by, note, ticket_verified=ticket_verified)
         summary = f"follow-up {follow_up_id}: addressed by {by}"
         if clean_note is not None:
             summary += f" ({clean_note})"

@@ -689,3 +689,19 @@ def fetch_description(identifier):
         raise RuntimeError(f"Linear has no issue {identifier!r}")
     return _from_linear(data["issue"]["description"] or "")
 
+
+PROJECT_QUERY = (
+    "query($id: String!) { issue(id: $id) { identifier project { id } } }"
+)
+
+
+def issue_in_project(project_id, identifier):
+    try:
+        issue = _gql(PROJECT_QUERY, {"id": identifier})["issue"]
+    except GraphQLError as e:
+        if _issue_not_found(e):
+            return False
+        raise
+    return bool(issue and issue.get("identifier") == identifier
+                and (issue.get("project") or {}).get("id") == project_id)
+
