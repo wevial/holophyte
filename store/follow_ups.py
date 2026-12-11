@@ -156,6 +156,15 @@ _EVENTLESS_SETTLE_STATES = {"guardrail": "ledger", "feature": "superseded"}
 _ADDRESSABLE_STATES = frozenset({"ledger", "unfiled"})
 _SHA_RE = re.compile(r"[0-9a-fA-F]{7,40}\Z")
 _TICKET_RE = re.compile(r"([A-Z][A-Z0-9]*)-[1-9][0-9]*\Z")
+_WINDOW_COLUMNS = ("f.id, f.runId, t.linearIdentifier, f.kind, f.text, f.path,"
+                   " f.line, f.createdAt, f.settledAt, f.filedAs,"
+                   " f.duplicateOf, f.error")
+_SETTLED_MARKS = ", ".join("?" for _ in _SETTLED_STATES)
+_PAYLOAD_ID = ("CASE WHEN json_valid(e.payload)"
+               " THEN json_extract(e.payload, '$.id') END")
+_LATEST_EVENT = ("SELECT e.kind FROM runEvents e WHERE e.runId = f.runId"
+                 f" AND e.kind IN ({_SETTLED_MARKS}) AND {_PAYLOAD_ID} = f.id"
+                 " ORDER BY e.seq DESC LIMIT 1")
 
 
 class FollowUpNotFound(ValueError):
@@ -166,6 +175,12 @@ class AddressRefused(ValueError):
     def __init__(self, message, state):
         super().__init__(message)
         self.state = state
+
+
+def _state_of(kind, settled_at, event_kind):
+    if settled_at is None:
+        return "pending"
+    return _SETTLED_STATES.get(event_kind, _EVENTLESS_SETTLE_STATES[kind])
 
 
 def _validate_inputs(follow_up_id, by, note):
@@ -203,31 +218,16 @@ def _project_prefixes(conn, project_id):
     return prefixes
 
 
-def _latest_state(conn, run_id, follow_up_id, kind, settled_at):
-    if settled_at is None:
-        return "pending"
-    marks = ", ".join("?" for _ in _SETTLED_STATES)
-    row = conn.execute(
-        "SELECT e.kind FROM runEvents e WHERE e.runId = ?"
-        f" AND e.kind IN ({marks}) AND CASE WHEN json_valid(e.payload)"
-        " THEN json_extract(e.payload, '$.id') END = ?"
-        " ORDER BY e.seq DESC LIMIT 1",
-        (run_id, *_SETTLED_STATES, follow_up_id)).fetchone()
-    event_kind = None if row is None else row[0]
-    return _SETTLED_STATES.get(event_kind, _EVENTLESS_SETTLE_STATES[kind])
-
-
 def address_follow_up(conn, follow_up_id, by, note=None, now=None):
     prefix, clean_note = _validate_inputs(follow_up_id, by, note)
     now = _now(now)
     with _transaction(conn):
         row = conn.execute(
-            "SELECT f.id, f.runId, t.linearIdentifier, f.kind, f.text,"
-            " f.path, f.line, f.createdAt, f.settledAt, f.filedAs,"
-            " f.duplicateOf, f.error, f.fingerprint, r.projectId"
+            f"SELECT {_WINDOW_COLUMNS}, f.fingerprint, r.projectId,"
+            f" ({_LATEST_EVENT})"
             " FROM followUps f JOIN runs r ON r.id = f.runId"
             " JOIN tickets t ON t.id = f.ticketId WHERE f.id = ?",
-            (follow_up_id,)).fetchone()
+            (*_SETTLED_STATES, follow_up_id)).fetchone()
         if row is None:
             raise FollowUpNotFound(f"no follow-up {follow_up_id}")
         if prefix is not None:
@@ -237,7 +237,7 @@ def address_follow_up(conn, follow_up_id, by, note=None, now=None):
                 raise ValueError(
                     f"{by!r} is not a ticket key ({expected}) or a 7-40 hex"
                     " commit SHA")
-        state = _latest_state(conn, row[1], follow_up_id, row[3], row[8])
+        state = _state_of(row[3], row[8], row[14])
         if state not in _ADDRESSABLE_STATES:
             raise AddressRefused(
                 f"follow-up {follow_up_id} is {state}; only ledger and"
@@ -272,19 +272,11 @@ class WindowFollowUp:
 
 
 def follow_ups_since(conn, since, until=None):
-    marks = ", ".join("?" for _ in _SETTLED_STATES)
     rows = conn.execute(
-        "SELECT f.id, f.runId, t.linearIdentifier, f.kind, f.text, f.path,"
-        " f.line, f.createdAt, f.settledAt, f.filedAs, f.duplicateOf, f.error,"
-        " (SELECT e.kind FROM runEvents e WHERE e.runId = f.runId"
-        f"  AND e.kind IN ({marks}) AND CASE WHEN json_valid(e.payload)"
-        "  THEN json_extract(e.payload, '$.id') END = f.id"
-        "  ORDER BY e.seq DESC LIMIT 1),"
+        f"SELECT {_WINDOW_COLUMNS}, ({_LATEST_EVENT}),"
         " (SELECT json_extract(e.payload, '$.by') FROM runEvents e"
         "  WHERE e.runId = f.runId AND e.kind = 'follow_up_addressed'"
-        "  AND CASE WHEN json_valid(e.payload)"
-        "  THEN json_extract(e.payload, '$.id') END = f.id"
-        "  ORDER BY e.seq DESC LIMIT 1)"
+        f"  AND {_PAYLOAD_ID} = f.id ORDER BY e.seq DESC LIMIT 1)"
         " FROM followUps f JOIN tickets t ON t.id = f.ticketId"
         " WHERE (f.createdAt >= ? OR (? IS NULL AND f.settledAt IS NULL))"
         " AND (? IS NULL OR f.createdAt < ?)"
@@ -292,8 +284,7 @@ def follow_ups_since(conn, since, until=None):
         (*_SETTLED_STATES, since, until, until, until)).fetchall()
     result = []
     for row in rows:
-        state = ("pending" if row[8] is None else _SETTLED_STATES.get(
-            row[12], _EVENTLESS_SETTLE_STATES[row[3]]))
+        state = _state_of(row[3], row[8], row[12])
         result.append(WindowFollowUp(
             *row[:12], state=state,
             addressed_by=row[13] if state == "addressed" else None))

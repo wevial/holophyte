@@ -70,14 +70,18 @@ function useRowAction(action: RowAction | null, polled: string) {
   const setDone = (fate: RowFate) => setTaken({ fate, over: polled });
   const busy = steer.isPending || filing;
 
+  const send = async (post: Parameters<typeof steer.mutateAsync>[0], fate: RowFate): Promise<boolean> => {
+    const result = await steer.mutateAsync(post);
+    if (result.ok) setDone(fate);
+    else toast(result.detail);
+    return result.ok;
+  };
+
   const press = async () => {
     if (action == null || busy || action.kind === "address") return;
     if (action.kind === "steer") {
-      const said = `Steered ${action.ticket} with the finding.`;
       const body = { ticket: action.ticket, note: action.note, hint: false };
-      const result = await steer.mutateAsync({ label: "Steer", base: action.base, route: "/actions/steer", body, said });
-      if (result.ok) setDone(steeredFate(action.ticket));
-      else toast(result.detail);
+      await send({ label: "Steer", base: action.base, route: "/actions/steer", body, said: `Steered ${action.ticket} with the finding.` }, steeredFate(action.ticket));
       return;
     }
     setFiling(true);
@@ -91,23 +95,10 @@ function useRowAction(action: RowAction | null, polled: string) {
     }
   };
 
-  const address = async (by: string): Promise<boolean> => {
-    if (action == null || action.kind !== "address" || busy) return false;
-    const said = `Marked finding addressed by ${by}.`;
-    const result = await steer.mutateAsync({
-      label: "Mark addressed",
-      base: action.base,
-      route: "/actions/finding-address",
-      body: { id: action.id, by },
-      said,
-    });
-    if (result.ok) {
-      setDone(addressedFate(by));
-      return true;
-    }
-    toast(result.detail);
-    return false;
-  };
+  const address = (by: string) =>
+    action?.kind === "address" && !busy
+      ? send({ label: "Mark addressed", base: action.base, route: "/actions/finding-address", body: { id: action.id, by }, said: `Marked finding addressed by ${by}.` }, addressedFate(by))
+      : Promise.resolve(false);
 
   return { busy, done: taken != null && taken.over === polled ? taken.fate : null, press, address };
 }

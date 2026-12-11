@@ -308,19 +308,20 @@ class FindingsAddressActionTests(FindingsCase):
                        started=self.now - DAY - 30 * MIN, write=write)
         return rows
 
+    def post_address(self, body, headers=BEARER):
+        return self.request("POST", "/actions/finding-address",
+                            headers=headers, body=body)
+
     def test_post_addresses_ledger_and_unfiled_and_updates_findings_response(self):
         rows = self.seed_follow_ups()
         self.start_with_actions()
 
-        code, _, _ = self.request(
-            "POST", "/actions/finding-address",
-            body={"id": rows["ledger"], "by": "KO-42"})
+        code, _, _ = self.post_address({"id": rows["ledger"], "by": "KO-42"},
+                                       headers=None)
         self.assertEqual(code, 401)
 
-        code, _, body = self.request(
-            "POST", "/actions/finding-address", headers=self.BEARER,
-            body={"id": rows["ledger"], "by": "KO-42",
-                  "note": "fixed in lint"})
+        code, _, body = self.post_address(
+            {"id": rows["ledger"], "by": "KO-42", "note": "fixed in lint"})
         self.assertEqual(code, 200)
         self.assertEqual(body["id"], rows["ledger"])
         self.assertEqual(body["state"], "addressed")
@@ -329,9 +330,7 @@ class FindingsAddressActionTests(FindingsCase):
         self.assertEqual(body["kind"], "guardrail")
 
         sha = "abcdef1234567"
-        code, _, unfiled = self.request(
-            "POST", "/actions/finding-address", headers=self.BEARER,
-            body={"id": rows["unfiled"], "by": sha})
+        code, _, unfiled = self.post_address({"id": rows["unfiled"], "by": sha})
         self.assertEqual(code, 200)
         self.assertEqual((unfiled["state"], unfiled["addressed_by"]),
                          ("addressed", sha))
@@ -352,34 +351,24 @@ class FindingsAddressActionTests(FindingsCase):
         self.start_with_actions()
         before = list(self.conn.iterdump())
 
-        code, _, body = self.request(
-            "POST", "/actions/finding-address", headers=self.BEARER,
-            body={"id": rows["filed"], "by": "KO-42"})
+        code, _, body = self.post_address({"id": rows["filed"], "by": "KO-42"})
         self.assertEqual(code, 409)
         self.assertEqual(body["state"], "filed")
         self.assertIn("filed", body["error"])
         self.assertEqual(list(self.conn.iterdump()), before)
 
-        code, _, _ = self.request(
-            "POST", "/actions/finding-address", headers=self.BEARER,
-            body={"id": rows["ledger"], "by": "KO-42"})
+        code, _, _ = self.post_address({"id": rows["ledger"], "by": "KO-42"})
         self.assertEqual(code, 200)
-        code, _, again = self.request(
-            "POST", "/actions/finding-address", headers=self.BEARER,
-            body={"id": rows["ledger"], "by": "KO-43"})
+        code, _, again = self.post_address({"id": rows["ledger"], "by": "KO-43"})
         self.assertEqual(code, 409)
         self.assertEqual(again["state"], "addressed")
         self.assertIn("addressed", again["error"])
 
-        code, _, missing = self.request(
-            "POST", "/actions/finding-address", headers=self.BEARER,
-            body={"id": 9999, "by": "KO-42"})
+        code, _, missing = self.post_address({"id": 9999, "by": "KO-42"})
         self.assertEqual(code, 404)
         self.assertIn("9999", missing["error"])
 
-        code, _, bad = self.request(
-            "POST", "/actions/finding-address", headers=self.BEARER,
-            body={"id": rows["unfiled"], "by": "bad-ref"})
+        code, _, bad = self.post_address({"id": rows["unfiled"], "by": "bad-ref"})
         self.assertEqual(code, 400)
         self.assertIn("bad-ref", bad["error"])
 

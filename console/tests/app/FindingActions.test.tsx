@@ -281,8 +281,9 @@ const followUp = (id: number, text: string, facts: Partial<FollowUpRow>): Follow
   ...facts,
 });
 
+const ledgerFollowUp = followUp(11, "Fail the export test when a column is renamed", { kind: "guardrail", state: "ledger" });
+
 test("a ledger follow-up offers Mark addressed, saves a reference through /actions/finding-address and stamps the addressed fate; filed and other rows show no action", async () => {
-  const ledger = followUp(11, "Fail the export test when a column is renamed", { kind: "guardrail", state: "ledger" });
   const unfiled = followUp(12, "Retry the board sync on timeout", { kind: "feature", state: "unfiled", error: "board refused" });
   const filed = followUp(13, "Cache the board read", { kind: "feature", state: "filed", filed_as: "DEMO-20" });
   const pending = followUp(14, "Trim the log tail", { kind: "guardrail", state: "pending", settled_ms: null });
@@ -292,7 +293,7 @@ test("a ledger follow-up offers Mark addressed, saves a reference through /actio
   const held = new Promise<Response>((resolve) => (release = resolve));
   const { fetch, posts } = daemon({
     runs: [],
-    followUps: [ledger, unfiled, filed, pending, already],
+    followUps: [ledgerFollowUp, unfiled, filed, pending, already],
     actions: true,
     answer: () => held,
   });
@@ -329,7 +330,7 @@ test("a ledger follow-up offers Mark addressed, saves a reference through /actio
   expect(buttonOf(ledgerRow, /^Saving…$/)).toBeDefined();
 
   await act(async () => {
-    release(Response.json({ action: "finding-address", ok: true, detail: "follow-up 11 addressed by DEMO-10", ...ledger, state: "addressed", addressed_by: "DEMO-10" }));
+    release(Response.json({ action: "finding-address", ok: true, detail: "follow-up 11 addressed by DEMO-10", ...ledgerFollowUp, state: "addressed", addressed_by: "DEMO-10" }));
     await settle();
   });
   for (let step = 0; step < 3; step += 1) await act(settle);
@@ -341,10 +342,9 @@ test("a ledger follow-up offers Mark addressed, saves a reference through /actio
 });
 
 test("a refused Mark addressed keeps the inline input and fate line and toasts the daemon's error, and actions off disables Mark addressed", async () => {
-  const ledger = followUp(11, "Fail the export test when a column is renamed", { kind: "guardrail", state: "ledger" });
   const { fetch } = daemon({
     runs: [],
-    followUps: [ledger],
+    followUps: [ledgerFollowUp],
     actions: true,
     answer: async () => Response.json({ error: "follow-up 11 is filed", state: "filed" }, { status: 409 }),
   });
@@ -365,7 +365,7 @@ test("a refused Mark addressed keeps the inline input and fate line and toasts t
   expect(toast()).toContain("follow-up 11 is filed");
 
   cleanup();
-  const off = daemon({ runs: [], followUps: [ledger], actions: null });
+  const off = daemon({ runs: [], followUps: [ledgerFollowUp], actions: null });
   await mount(off.fetch);
   const disabled = buttonOf(unfold("Follow-ups", "Fail the export test"), /^Mark addressed$/)!;
   expect(disabled.disabled).toBe(true);

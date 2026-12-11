@@ -619,25 +619,22 @@ class AddressFollowUpTests(NativeProject):
         self.run_id = store.claim(self.conn, self.project_id, ticket.id)
         self.seq = 0
 
+    _SETTLERS = {
+        "ledger": (store.follow_ups.settle_ledger, ()),
+        "filed": (store.follow_ups.settle_filed, ("NAT-90",)),
+        "duplicate": (store.follow_ups.settle_duplicate, ("NAT-90",)),
+        "superseded": (store.follow_ups.settle_superseded, ("a" * 40,)),
+        "unfiled": (store.follow_ups.settle_unfiled, ("board refused",)),
+    }
+
     def add_follow_up(self, kind, text, settle_as=None):
         self.seq += 1
         row_id = store.follow_ups.record_follow_up(
             self.conn, self.run_id, "f" * 40, kind, True, text,
             fingerprint=f"fp-{self.seq}", now=1000 + self.seq)
-        if settle_as == "ledger":
-            store.follow_ups.settle_ledger(self.conn, row_id, now=2000 + self.seq)
-        elif settle_as == "filed":
-            store.follow_ups.settle_filed(self.conn, row_id, "NAT-90",
-                                          now=2000 + self.seq)
-        elif settle_as == "duplicate":
-            store.follow_ups.settle_duplicate(self.conn, row_id, "NAT-90",
-                                              now=2000 + self.seq)
-        elif settle_as == "superseded":
-            store.follow_ups.settle_superseded(self.conn, row_id, "a" * 40,
-                                               now=2000 + self.seq)
-        elif settle_as == "unfiled":
-            store.follow_ups.settle_unfiled(self.conn, row_id, "board refused",
-                                            now=2000 + self.seq)
+        if settle_as is not None:
+            fn, extra = self._SETTLERS[settle_as]
+            fn(self.conn, row_id, *extra, now=2000 + self.seq)
         return row_id
 
     def run_holo(self, *argv):
