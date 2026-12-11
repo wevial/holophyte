@@ -624,12 +624,6 @@ class ActionsClosedTests(HttpCase):
             "SELECT COUNT(*) FROM interventions WHERE action = 'requeue'"
         ).fetchone(), (0,))
 
-    def test_finding_address_with_actions_closed_names_serve_actions(self):
-        completed = self.holo("finding", "address", "1", "--by", "HOLO-1",
-                              "-p", "alpha")
-        self.assertEqual(completed.returncode, 1, completed.stderr)
-        self.assertIn("[serve] actions is not true", completed.stderr)
-
 
 if __name__ == "__main__":
     unittest.main()

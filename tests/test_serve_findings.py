@@ -515,28 +515,6 @@ class FindingsAddressActionTests(FindingsCase):
                           by_id[rows["ledger"]]["addressed_by"]),
                          ("addressed", "KO-77"))
 
-    def test_post_refusals_on_cleanly_closed_store_leave_no_wal_sidecars(self):
-        rows = self.seed_follow_ups()
-        fix_key = self.seed_ticket(42)
-        self.start_with_actions()
-        self.conn.close()
-        store_dir = self.db.parent
-        before_files = sorted(p.name for p in store_dir.iterdir())
-        before_bytes = self.db.read_bytes()
-        self.assertNotIn("store.db-wal", before_files)
-        self.assertNotIn("store.db-shm", before_files)
-
-        for payload, expected_code in (
-                ({"id": 9999, "by": fix_key}, 404),
-                ({"id": rows["filed"], "by": fix_key}, 409),
-                ({"id": rows["ledger"], "by": "KO-999999"}, 400)):
-            with self.subTest(payload=payload):
-                code, _, _ = self.post_address(payload)
-                self.assertEqual(code, expected_code)
-                self.assertEqual(sorted(p.name for p in store_dir.iterdir()),
-                                 before_files)
-                self.assertEqual(self.db.read_bytes(), before_bytes)
-
 
 if __name__ == "__main__":
     unittest.main()

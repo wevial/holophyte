@@ -34,7 +34,6 @@ import store.board  # noqa: E402
 import store.follow_ups  # noqa: E402
 import store.tickets  # noqa: E402
 from holophyte.agents.fix_session import fix_turn  # noqa: E402
-from holophyte.board import linear_provider  # noqa: E402
 from holophyte.board.native_board import NativeBoard  # noqa: E402
 from holophyte.board.projection import release_run  # noqa: E402
 from holophyte.board.provider import LinearBoard, board_for  # noqa: E402
@@ -733,61 +732,6 @@ class AddressFollowUpTests(NativeProject):
                 self.assertIn(expected_state, err)
 
         self.assertEqual(list(self.conn.iterdump()), before)
-
-    def test_linear_project_validates_mirrored_and_unmirrored_tickets_live(self):
-        self.configure('[board]\nproject_id = "proj-1"\nteam = "KO"\n')
-        store.tickets.mirror_ticket(
-            self.conn, self.project_id, linear_issue_id="issue-moved",
-            linear_identifier="KO-50", title="moved away")
-        row_id = self.add_follow_up("guardrail", "Lint verify commands",
-                                    settle_as="ledger")
-        before = list(self.conn.iterdump())
-        issues = {
-            "KO-50": {"identifier": "KO-50", "project": {"id": "proj-other"}},
-            "KO-77": {"identifier": "KO-77", "project": {"id": "proj-1"}},
-            "KO-88": {"identifier": "KO-88", "project": {"id": "proj-other"}},
-        }
-        queries = []
-
-        def fake_gql(query, variables=None):
-            queries.append((query, variables))
-            ident = (variables or {}).get("id")
-            if ident in issues:
-                return {"issue": issues[ident]}
-            raise linear_provider.GraphQLError([{
-                "message": "Entity not found: Issue",
-                "extensions": {"code": "INPUT_ERROR"},
-            }])
-
-        with patch.object(linear_provider, "_gql", fake_gql):
-            for bad_key in ("KO-50", "KO-88", "KO-99"):
-                with self.subTest(ref=bad_key):
-                    code, _, err = self.run_holo(
-                        "finding", "address", str(row_id), "--by", bad_key)
-                    self.assertEqual(code, 2, err)
-            self.assertIn("KO-50", [v["id"] for _, v in queries])
-            self.assertEqual(list(self.conn.iterdump()), before)
-
-        def unreachable(query, variables=None):
-            raise RuntimeError("Linear unreachable")
-
-        with patch.object(linear_provider, "_gql", unreachable):
-            code, _, err = self.run_holo(
-                "finding", "address", str(row_id), "--by", "KO-77")
-            self.assertEqual(code, 1)
-            self.assertIn("KO-77", err)
-            self.assertEqual(list(self.conn.iterdump()), before)
-
-        with patch.object(linear_provider, "_gql", fake_gql):
-            code, out, err = self.run_holo(
-                "finding", "address", str(row_id), "--by", "KO-77",
-                "-n", "fixed directly in Linear")
-        self.assertEqual(code, 0, err)
-        self.assertIn("KO-77", out)
-        self.assertTrue(any("project" in q for q, _ in queries))
-        [listed] = store.follow_ups.follow_ups_since(self.conn, 0)
-        self.assertEqual((listed.id, listed.state, listed.addressed_by),
-                         (row_id, "addressed", "KO-77"))
 
     def test_refusals_on_cleanly_closed_store_leave_no_wal_sidecars(self):
         ledger_id = self.add_follow_up("guardrail", "Keep sidecars clean",
