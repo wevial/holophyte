@@ -37,6 +37,8 @@ from holophyte.agents.fix_session import fix_turn  # noqa: E402
 from holophyte.board.native_board import NativeBoard  # noqa: E402
 from holophyte.board.projection import release_run  # noqa: E402
 from holophyte.board.provider import LinearBoard, board_for  # noqa: E402
+from holophyte.config.project import state_dir  # noqa: E402
+from holophyte.holo import cli as holo_cli  # noqa: E402
 from holophyte.loop.follow_ups import capture, settle  # noqa: E402
 from holophyte.loop.runs import open_store  # noqa: E402
 from holophyte.tickets import ticket_template  # noqa: E402
@@ -605,6 +607,221 @@ class LinearMergeTests(LoopRuns):
         self.assertEqual(self.read(
             "SELECT kind, settledAt FROM followUps ORDER BY id"),
             [("feature", None), ("guardrail", None)])
+
+
+class AddressFollowUpTests(NativeProject):
+    """`holo finding address` and `address_follow_up()` over a real store."""
+
+    def setUp(self):
+        super().setUp()
+        self.key = store.board.file_ticket(self.conn, self.project_id, "NAT",
+                                           VALID_BODY)
+        ticket = store.read.ticket_by_identifier(self.conn, self.key)
+        self.run_id = store.claim(self.conn, self.project_id, ticket.id)
+        self.seq = 0
+
+    _SETTLERS = {
+        "ledger": (store.follow_ups.settle_ledger, ()),
+        "filed": (store.follow_ups.settle_filed, ("NAT-90",)),
+        "duplicate": (store.follow_ups.settle_duplicate, ("NAT-90",)),
+        "superseded": (store.follow_ups.settle_superseded, ("a" * 40,)),
+        "unfiled": (store.follow_ups.settle_unfiled, ("board refused",)),
+    }
+
+    def add_follow_up(self, kind, text, settle_as=None):
+        self.seq += 1
+        row_id = store.follow_ups.record_follow_up(
+            self.conn, self.run_id, "f" * 40, kind, True, text,
+            fingerprint=f"fp-{self.seq}", now=1000 + self.seq)
+        if settle_as is not None:
+            fn, extra = self._SETTLERS[settle_as]
+            fn(self.conn, row_id, *extra, now=2000 + self.seq)
+        return row_id
+
+    def run_holo(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+            try:
+                code = holo_cli.main([*argv, "-p", str(self.target)])
+            except SystemExit as stop:
+                code = stop.code if isinstance(stop.code, int) else 1
+        return code, out.getvalue(), err.getvalue()
+
+    def test_holo_finding_address_on_ledger_with_ticket_key_records_addressed(self):
+        fix_key = store.board.file_ticket(self.conn, self.project_id, "NAT",
+                                          VALID_BODY)
+        row_id = self.add_follow_up("guardrail", "Lint verify commands",
+                                    settle_as="ledger")
+
+        code, out, err = self.run_holo(
+            "finding", "address", str(row_id), "--by", fix_key,
+            "-n", "covered by the new lint")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn(fix_key, out)
+        [event] = events(self.conn, self.run_id, "follow_up_addressed")
+        self.assertEqual(event["id"], row_id)
+        self.assertEqual(event["by"], fix_key)
+        self.assertEqual(event["note"], "covered by the new lint")
+        [listed] = store.follow_ups.follow_ups_since(self.conn, 0)
+        self.assertEqual((listed.id, listed.state, listed.addressed_by),
+                         (row_id, "addressed", fix_key))
+
+    def test_holo_finding_address_on_unfiled_with_commit_sha_records_addressed(self):
+        row_id = self.add_follow_up("feature", "Retry the board read",
+                                    settle_as="unfiled")
+
+        code, out, err = self.run_holo(
+            "finding", "address", str(row_id), "--by", "a1b2c3d")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("a1b2c3d", out)
+        [event] = events(self.conn, self.run_id, "follow_up_addressed")
+        self.assertEqual((event["id"], event["by"], event["note"]),
+                         (row_id, "a1b2c3d", None))
+        [listed] = store.follow_ups.follow_ups_since(self.conn, 0)
+        self.assertEqual((listed.id, listed.state, listed.addressed_by),
+                         (row_id, "addressed", "a1b2c3d"))
+
+    def test_malformed_references_and_unknown_id_are_refused_without_writes(self):
+        other_project = store.tickets.ensure_project(
+            self.conn, "native:OTHER", self.target.parent / "other")
+        other_key = store.board.file_ticket(self.conn, other_project, "OTHER",
+                                            VALID_BODY)
+        row_id = self.add_follow_up("guardrail", "Lint verify commands",
+                                    settle_as="ledger")
+        before = list(self.conn.iterdump())
+
+        for bad_ref in ("not-a-ref", "abc123", "a" * 41, "123456g", other_key,
+                        "NAT-0", "NAT-999999"):
+            with self.subTest(ref=bad_ref):
+                code, _, err = self.run_holo(
+                    "finding", "address", str(row_id), "--by", bad_ref)
+                self.assertEqual(code, 2)
+                self.assertTrue(err.strip())
+
+        code, _, err = self.run_holo(
+            "finding", "address", "9999", "--by", self.key)
+        self.assertEqual(code, 1)
+        self.assertIn("9999", err)
+        self.assertEqual(list(self.conn.iterdump()), before)
+
+    def test_non_addressable_states_are_refused_naming_their_state(self):
+        fix_key = store.board.file_ticket(self.conn, self.project_id, "NAT",
+                                          VALID_BODY)
+        pending = self.add_follow_up("guardrail", "pending row", settle_as=None)
+        filed = self.add_follow_up("feature", "filed row", settle_as="filed")
+        duplicate = self.add_follow_up("feature", "dup row",
+                                       settle_as="duplicate")
+        superseded = self.add_follow_up("feature", "sup row",
+                                        settle_as="superseded")
+        addressed = self.add_follow_up("guardrail", "done row",
+                                       settle_as="ledger")
+        store.follow_ups.address_follow_up(self.conn, addressed, fix_key)
+        before = list(self.conn.iterdump())
+
+        for row_id, expected_state in ((pending, "pending"),
+                                       (filed, "filed"),
+                                       (duplicate, "duplicate"),
+                                       (superseded, "superseded"),
+                                       (addressed, "addressed")):
+            with self.subTest(state=expected_state):
+                code, _, err = self.run_holo(
+                    "finding", "address", str(row_id), "--by", fix_key)
+                self.assertEqual(code, 1)
+                self.assertIn(expected_state, err)
+
+        self.assertEqual(list(self.conn.iterdump()), before)
+
+    def test_refusals_on_cleanly_closed_store_leave_no_wal_sidecars(self):
+        ledger_id = self.add_follow_up("guardrail", "Keep sidecars clean",
+                                       settle_as="ledger")
+        filed_id = self.add_follow_up("feature", "Already filed",
+                                      settle_as="filed")
+        self.conn.close()
+        store_dir = self.project.store_path.parent
+        before_files = sorted(p.name for p in store_dir.iterdir())
+        before_bytes = self.project.store_path.read_bytes()
+        self.assertNotIn("store.db-wal", before_files)
+        self.assertNotIn("store.db-shm", before_files)
+
+        for argv, expected in (
+                (("finding", "address", "9999", "--by", self.key), 1),
+                (("finding", "address", str(filed_id), "--by", self.key), 1),
+                (("finding", "address", str(ledger_id), "--by", "NAT-999999"), 2)):
+            with self.subTest(argv=argv):
+                code, _, _ = self.run_holo(*argv)
+                self.assertEqual(code, expected)
+                self.assertEqual(sorted(p.name for p in store_dir.iterdir()),
+                                 before_files)
+                self.assertEqual(self.project.store_path.read_bytes(),
+                                 before_bytes)
+
+    def test_refusals_do_not_adopt_legacy_state_layout(self):
+        legacy_target = self.target.parent / "legacy-repo"
+        legacy_target.mkdir()
+        legacy_dir = self.target.parent / "legacy-repo.holophyte"
+        legacy_dir.mkdir()
+        (legacy_dir / "config.toml").write_text(NATIVE)
+        legacy_db = legacy_dir / "store.db"
+        conn = store.open(str(legacy_db))
+        self.addCleanup(conn.close)
+        store.init(conn)
+        project_id = store.tickets.ensure_project(
+            conn, "native:NAT", legacy_target)
+        key = store.board.file_ticket(conn, project_id, "NAT", VALID_BODY)
+        fix_key = store.board.file_ticket(conn, project_id, "NAT", VALID_BODY)
+        ticket = store.read.ticket_by_identifier(conn, key)
+        run_id = store.claim(conn, project_id, ticket.id)
+        ledger_id = store.follow_ups.record_follow_up(
+            conn, run_id, "f" * 40, "guardrail", True, "Keep legacy untouched",
+            fingerprint="legacy-ledger", now=1001)
+        store.follow_ups.settle_ledger(conn, ledger_id, now=2001)
+        filed_id = store.follow_ups.record_follow_up(
+            conn, run_id, "f" * 40, "feature", True, "Already filed",
+            fingerprint="legacy-filed", now=1002)
+        store.follow_ups.settle_filed(conn, filed_id, "NAT-90", now=2002)
+        before = list(conn.iterdump())
+        current_dir = state_dir(legacy_target)
+        self.assertFalse(current_dir.exists())
+        self.assertTrue((legacy_dir / "store.db-wal").exists())
+
+        def run_legacy(*argv):
+            out, err = io.StringIO(), io.StringIO()
+            with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+                try:
+                    code = holo_cli.main([*argv, "-p", str(legacy_target)])
+                except SystemExit as stop:
+                    code = stop.code if isinstance(stop.code, int) else 1
+            return code, out.getvalue(), err.getvalue()
+
+        for argv, expected in (
+                (("finding", "address", str(ledger_id), "--by", "bad-ref"), 2),
+                (("finding", "address", str(ledger_id), "--by", "NAT-999999"), 2),
+                (("finding", "address", "9999", "--by", fix_key), 1),
+                (("finding", "address", str(filed_id), "--by", fix_key), 1)):
+            with self.subTest(argv=argv):
+                code, _, _ = run_legacy(*argv)
+                self.assertEqual(code, expected)
+                self.assertTrue(legacy_db.exists())
+                self.assertTrue((legacy_dir / "store.db-wal").exists())
+                self.assertTrue((legacy_dir / "config.toml").exists())
+                self.assertFalse(current_dir.exists())
+
+        self.assertEqual(list(conn.iterdump()), before)
+        conn.close()
+
+        code, out, err = run_legacy(
+            "finding", "address", str(ledger_id), "--by", fix_key)
+        self.assertEqual(code, 0, err)
+        self.assertIn(fix_key, out)
+        self.assertFalse(legacy_db.exists())
+        self.assertTrue((current_dir / "store.db").exists())
+        with closing(store.read.open_readonly(current_dir / "store.db")) as ro:
+            by_id = {row.id: row
+                     for row in store.follow_ups.follow_ups_since(ro, 0)}
+        self.assertEqual((by_id[ledger_id].state, by_id[ledger_id].addressed_by),
+                         ("addressed", fix_key))
 
 
 if __name__ == "__main__":

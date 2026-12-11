@@ -3,7 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { fileTicket } from "../../lib/boardWrites";
 import type { Severity } from "../../lib/findings";
 import { useAction } from "../actions";
-import { filedFate, type FindingRowView, type RowAction, type RowFate } from "../findings";
+import { addressedFate, filedFate, type FindingRowView, type RowAction, type RowFate } from "../findings";
 import { runPage } from "../run";
 import { PollDepsContext } from "../scope";
 import { Btn } from "./Btn";
@@ -67,17 +67,23 @@ function useRowAction(action: RowAction | null, polled: string) {
   const toast = useToast();
   const [filing, setFiling] = useState(false);
   const [taken, setTaken] = useState<{ fate: RowFate; over: string } | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [refText, setRefText] = useState("");
   const setDone = (fate: RowFate) => setTaken({ fate, over: polled });
   const busy = steer.isPending || filing;
 
+  const send = async (post: Parameters<typeof steer.mutateAsync>[0], fate: RowFate): Promise<boolean> => {
+    const result = await steer.mutateAsync(post);
+    if (result.ok) setDone(fate);
+    else toast(result.detail);
+    return result.ok;
+  };
+
   const press = async () => {
-    if (action == null || busy) return;
+    if (action == null || busy || action.kind === "address") return;
     if (action.kind === "steer") {
-      const said = `Steered ${action.ticket} with the finding.`;
       const body = { ticket: action.ticket, note: action.note, hint: false };
-      const result = await steer.mutateAsync({ label: "Steer", base: action.base, route: "/actions/steer", body, said });
-      if (result.ok) setDone(steeredFate(action.ticket));
-      else toast(result.detail);
+      await send({ label: "Steer", base: action.base, route: "/actions/steer", body, said: `Steered ${action.ticket} with the finding.` }, steeredFate(action.ticket));
       return;
     }
     setFiling(true);
@@ -90,10 +96,20 @@ function useRowAction(action: RowAction | null, polled: string) {
       toast("problems" in result ? (result.problems[0] ?? "The daemon refused the ticket.") : result.error);
     }
   };
-  return { busy, done: taken != null && taken.over === polled ? taken.fate : null, press };
+
+  const save = async () => {
+    const by = refText.trim();
+    if (action?.kind !== "address" || busy || by === "") return;
+    if (await send({ label: "Mark addressed", base: action.base, route: "/actions/finding-address", body: { id: action.id, by }, said: `Marked finding addressed by ${by}.` }, addressedFate(by))) {
+      setEditing(false);
+      setRefText("");
+    }
+  };
+
+  return { busy, done: taken != null && taken.over === polled ? taken.fate : null, press, editing, setEditing, refText, setRefText, save };
 }
 
-function RowActionButton({ action, busy, press }: { action: RowAction; busy: boolean; press: () => Promise<void> }) {
+function RowActionButton({ action, busy, press }: { action: Exclude<RowAction, { kind: "address" }>; busy: boolean; press: () => Promise<void> }) {
   const steering = action.kind === "steer";
   return (
     <Btn
@@ -108,14 +124,57 @@ function RowActionButton({ action, busy, press }: { action: RowAction; busy: boo
   );
 }
 
+function AddressAction({ off, state }: { off: string | null; state: ReturnType<typeof useRowAction> }) {
+  const { busy, editing, setEditing, refText, setRefText, save } = state;
+  if (!editing) {
+    return (
+      <Btn disabled={off != null} title={off ?? undefined} onClick={off != null ? undefined : () => setEditing(true)}>
+        Mark addressed
+      </Btn>
+    );
+  }
+  return (
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        void save();
+      }}
+      className="flex flex-wrap items-center gap-2"
+    >
+      <input
+        type="text"
+        aria-label="Addressed by"
+        autoFocus
+        placeholder="Ticket key or commit SHA"
+        value={refText}
+        disabled={busy}
+        onChange={(event) => setRefText(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && !busy) {
+            event.preventDefault();
+            setEditing(false);
+          }
+        }}
+        className="field w-52 font-mono text-[13px]"
+      />
+      <Btn variant="primary" busy={busy} busyLabel="Saving…" disabled={refText.trim() === ""} onClick={() => void save()}>
+        Save
+      </Btn>
+      <Btn disabled={busy} onClick={() => setEditing(false)}>
+        Cancel
+      </Btn>
+    </form>
+  );
+}
+
 /** One finding, follow-up or advisory thread on a line that folds open to
  *  its text, place and fate, and its one action. A taken action's fate
  *  stands while the page is mounted. */
 export function FindingRow({ row, showProject }: { row: FindingRowView; showProject: boolean }) {
   const [open, setOpen] = useState(false);
-  const { busy, done, press } = useRowAction(row.action, row.fate.line);
+  const rowAction = useRowAction(row.action, row.fate.line);
   const body = useId();
-  const fate = done ?? row.fate;
+  const fate = rowAction.done ?? row.fate;
   return (
     <li data-finding-row className="border-t border-hair first:border-t-0">
       <button
@@ -147,7 +206,7 @@ export function FindingRow({ row, showProject }: { row: FindingRowView; showProj
               {row.text !== "" && <p data-text className="whitespace-pre-line text-ink-2">{row.text}</p>}
               <p data-place className="mt-1 font-mono text-[12px] text-ink-3">{row.place}</p>
               <p data-fate className={`mt-1 font-sans text-[12.5px] font-medium leading-[1.4] ${TONE_TEXT[fate.tone]}`}>
-                {done == null ? fate.line : <span className="stamp">{fate.line}</span>}
+                {rowAction.done == null ? fate.line : <span className="stamp">{fate.line}</span>}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -156,7 +215,11 @@ export function FindingRow({ row, showProject }: { row: FindingRowView; showProj
                   Open run
                 </Link>
               )}
-              {row.action != null && done == null && <RowActionButton action={row.action} busy={busy} press={press} />}
+              {row.action != null && rowAction.done == null && (
+                row.action.kind === "address"
+                  ? <AddressAction off={row.action.off} state={rowAction} />
+                  : <RowActionButton action={row.action} busy={rowAction.busy} press={rowAction.press} />
+              )}
               {row.scout != null && <ScoutThis target={row.scout} />}
             </div>
           </div>

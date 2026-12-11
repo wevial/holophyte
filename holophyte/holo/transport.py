@@ -16,6 +16,7 @@ from urllib.parse import quote, urlencode
 
 from holophyte.holo.grammar import (
     AUTOMATION_READS,
+    FINDING_ADDRESS,
     FOLLOW,
     JSON,
     LAUNCH,
@@ -53,6 +54,7 @@ from holophyte.holo.results import (
     PREFIX,
     STDIN,
     build_result,
+    finding_address_body,
     human_line,
     human_text,
     parse_run,
@@ -392,6 +394,8 @@ HTTP_ROUTES = {
     QUEUE_JUMP: Route("POST", "/actions/queue-jump", ("pr", "note", "author")),
     QUEUE_REMOVE: Route("POST", "/actions/queue-remove",
                         ("pr", "note", "author")),
+    FINDING_ADDRESS: Route("POST", "/actions/finding-address",
+                           ("id", "by", "note")),
 }
 
 
@@ -497,16 +501,19 @@ def fields(args, route):
         return {}
     command = args.command
     values, note = arguments(args, command)
-    if route.path == HTTP_ROUTES[("scout", LAUNCH)].path:
-        return scout_body(args)
-    if route.path == HTTP_ROUTES[SCOUT_FILE].path:
-        return scout_file_body(args)
-    if route.path == HTTP_ROUTES[SCOUT_STOP].path:
-        return scout_stop_body(args)
-    if route.path == HTTP_ROUTES[SCOUT_ASK].path:
-        return scout_message_body(args)
-    if command.words in (QUEUE_JUMP, QUEUE_REMOVE):
-        return queue_body(args)
+    builders = {
+        ("scout", LAUNCH): scout_body,
+        **dict.fromkeys(SCOUT_KINDS, scout_body),
+        SCOUT_FILE: scout_file_body,
+        SCOUT_STOP: scout_stop_body,
+        SCOUT_ASK: scout_message_body,
+        SCOUT_STEER: scout_message_body,
+        QUEUE_JUMP: queue_body,
+        QUEUE_REMOVE: queue_body,
+        FINDING_ADDRESS: finding_address_body,
+    }
+    if command.words in builders:
+        return builders[command.words](args)
     if note is not None and "note" not in route.body:
         args.leaf.error(f"{route.method} {route.path} takes no note; a hold"
                         " is released over http with holo release NOTE")

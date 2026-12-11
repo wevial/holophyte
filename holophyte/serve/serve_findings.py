@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from pathlib import Path
 
 import store.read
+import store.schema
+from holophyte.board.provider import LinearBoard, board_for
 from holophyte.config.config_tables import sweep_config
 from holophyte.host.supervisor import (
     CRITERION_STUCK,
@@ -10,6 +14,8 @@ from holophyte.host.supervisor import (
     SWEEP_EVENT,
     criteria_stuck,
 )
+from holophyte.loop.runs import open_store
+from holophyte.redact import known_secrets, outbound
 from holophyte.serve.serve_runs import (
     advisories,
     ledger_entry,
@@ -19,7 +25,14 @@ from holophyte.serve.serve_runs import (
     parse_until,
     run_rounds,
 )
-from store.follow_ups import follow_ups_since
+from store.follow_ups import (
+    AddressRefused,
+    FollowUpNotFound,
+    _check_addressable,
+    _validate_inputs,
+    address_follow_up,
+    follow_ups_since,
+)
 
 FINDINGS_LIMIT = 100
 FINDINGS_CAP = 500
@@ -148,4 +161,115 @@ def follow_up_body(row):
             "line": row.line, "created_ms": row.createdAt,
             "settled_ms": row.settledAt, "state": row.state,
             "filed_as": row.filedAs, "duplicate_of": row.duplicateOf,
-            "error": row.error}
+            "error": row.error, "addressed_by": row.addressed_by}
+
+
+def _open_preflight(path):
+    store_path = Path(path)
+    if (not Path(f"{store_path}-wal").exists()
+            and not Path(f"{store_path}-shm").exists()):
+        uri = store_path.resolve().as_uri() + "?mode=rw"
+        try:
+            conn = sqlite3.connect(
+                uri, uri=True, timeout=store.schema.BUSY_TIMEOUT_S)
+        except sqlite3.OperationalError:
+            pass
+        else:
+            try:
+                conn.execute("PRAGMA query_only = ON")
+                return conn
+            except sqlite3.Error:
+                conn.close()
+                raise
+    return store.read.open_readonly(store_path)
+
+
+def _parse_address_body(body):
+    follow_up_id = body.get("id")
+    if type(follow_up_id) is not int or not 0 < follow_up_id < 2**63:
+        return None, (400, {"error": "id must be a positive integer"})
+    by = body.get("by")
+    if not isinstance(by, str) or not by.strip():
+        return None, (400, {"error": "by must name a ticket key or a 7-40 hex"
+                                     " commit SHA"})
+    note = body.get("note")
+    if note is not None and not isinstance(note, str):
+        return None, (400, {"error": "note must be text"})
+    by = by.strip()
+    try:
+        is_ticket, _ = _validate_inputs(follow_up_id, by, note)
+    except ValueError as bad:
+        return None, (400, {"error": str(bad)})
+    return (follow_up_id, by, note, is_ticket), None
+
+
+def _verify_on_board(project, board, by):
+    try:
+        found = board.has_ticket(by)
+    except (RuntimeError, OSError, json.JSONDecodeError) as failed:
+        message = outbound(f"could not verify {by} on the board: {failed}",
+                           known_secrets(project.config()))
+        return 503, {"error": message}
+    if not found:
+        return 400, {
+            "error": f"{by!r} is not a ticket of this project"
+                     " (expected an existing ticket key or a 7-40 hex"
+                     " commit SHA)"}
+    return None
+
+
+def _preflight_address(project, follow_up_id, by, note, is_ticket):
+    if not project.store_path.exists():
+        return False, (503, no_store(project))
+    board = board_for(project) if is_ticket else None
+    live_board = isinstance(board, LinearBoard)
+    conn = _open_preflight(project.store_path)
+    try:
+        _check_addressable(conn, follow_up_id, by, note=note,
+                           ticket_verified=live_board)
+    except FollowUpNotFound as missing:
+        return False, (404, {"error": "no such follow-up", "id": follow_up_id,
+                             "detail": str(missing)})
+    except AddressRefused as refused:
+        return False, (409, {"error": str(refused), "state": refused.state})
+    except ValueError as bad:
+        return False, (400, {"error": str(bad)})
+    finally:
+        conn.close()
+    if live_board:
+        failure = _verify_on_board(project, board, by)
+        return (False, failure) if failure is not None else (True, None)
+    return False, None
+
+
+def address_finding_action(project, body, *, prepare=None):
+    parsed, error = _parse_address_body(body)
+    if error is not None:
+        return error
+    follow_up_id, by, note, is_ticket = parsed
+    verified, error = _preflight_address(
+        project, follow_up_id, by, note, is_ticket)
+    if error is not None:
+        return error
+    target = project if prepare is None else prepare()
+    try:
+        conn = open_store(target)
+        try:
+            row = address_follow_up(conn, follow_up_id, by, note=note,
+                                    ticket_verified=verified)
+        finally:
+            conn.close()
+    except FollowUpNotFound as missing:
+        return 404, {"error": "no such follow-up", "id": follow_up_id,
+                     "detail": str(missing)}
+    except AddressRefused as refused:
+        return 409, {"error": str(refused), "state": refused.state}
+    except ValueError as bad:
+        return 400, {"error": str(bad)}
+    return 200, {"ok": True,
+                 "detail": f"follow-up {row.id} addressed by"
+                           f" {row.addressed_by}",
+                 **follow_up_body(row)}
+
+
+FINDING_ACTIONS = {"finding-address": address_finding_action}

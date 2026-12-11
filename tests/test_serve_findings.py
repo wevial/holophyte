@@ -5,10 +5,12 @@ Run: python3 -m unittest discover -s tests -p 'test_serve_findings*' -v
 """
 from __future__ import annotations
 
+import io
 import sys
 import unittest
 from pathlib import Path
 from time import time
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -17,6 +19,8 @@ from serve_fixture import MIN, ServeTestCase  # noqa: E402 - after the insert
 import store  # noqa: E402 - after the sys.path insert above
 import store.follow_ups  # noqa: E402 - after the sys.path insert above
 import store.tickets  # noqa: E402 - after the sys.path insert above
+from holophyte.board import linear_provider  # noqa: E402
+from holophyte.holo import cli as holo_cli  # noqa: E402
 from tests.phase_fixture import finish_run  # noqa: E402
 
 DAY = 24 * 60 * MIN
@@ -269,6 +273,247 @@ class FindingsWindowParameterTests(FindingsCase):
         self.assertEqual(code, 200)
         self.assertEqual(body["limit"], 2)
         self.assertEqual([r["run"] for r in body["runs"]], [runs[2], runs[3]])
+
+
+class FindingsAddressActionTests(FindingsCase):
+    TOKEN = "findings-action-token"
+    BEARER = {"Authorization": f"Bearer {TOKEN}"}
+
+    def start_with_actions(self):
+        token = self.root / "serve.token"
+        token.write_text(self.TOKEN + "\n")
+        token.chmod(0o600)
+        self.start(config=f'[serve]\ntoken_file = "{token}"\nactions = true\n')
+
+    def seed_ticket(self, n):
+        key = f"KO-{n}"
+        store.tickets.mirror_ticket(
+            self.conn, self.project_id, linear_issue_id=f"issue-{n}",
+            linear_identifier=key, title=f"ticket {n}",
+            acceptance_criteria=[f"Given ticket {n}, then it is worked"],
+            verification_commands=["echo ok"], time_box_ms=25 * MIN)
+        return key
+
+    def seed_follow_ups(self):
+        rows = {}
+
+        def write(run):
+            yesterday = self.now - DAY
+            for offset, (name, kind) in enumerate((
+                    ("pending", "guardrail"),
+                    ("ledger", "guardrail"),
+                    ("filed", "feature"),
+                    ("unfiled", "feature"))):
+                rows[name] = store.follow_ups.record_follow_up(
+                    self.conn, run, "f" * 40, kind, True, f"{name} text",
+                    fingerprint=name, now=yesterday + offset * MIN)
+            settled = yesterday + 10 * MIN
+            store.follow_ups.settle_ledger(self.conn, rows["ledger"],
+                                           now=settled)
+            store.follow_ups.settle_filed(self.conn, rows["filed"], "KO-90",
+                                          now=settled)
+            store.follow_ups.settle_unfiled(self.conn, rows["unfiled"],
+                                            "board refused", now=settled)
+
+        self.ended_run(1, [("pass", [], self.now - DAY)],
+                       started=self.now - DAY - 30 * MIN, write=write)
+        return rows
+
+    def post_address(self, body, headers=BEARER):
+        return self.request("POST", "/actions/finding-address",
+                            headers=headers, body=body)
+
+    def test_post_addresses_ledger_and_unfiled_and_updates_findings_response(self):
+        rows = self.seed_follow_ups()
+        fix_key = self.seed_ticket(42)
+        self.start_with_actions()
+
+        code, _, _ = self.post_address({"id": rows["ledger"], "by": fix_key},
+                                       headers=None)
+        self.assertEqual(code, 401)
+
+        code, _, body = self.post_address(
+            {"id": rows["ledger"], "by": fix_key, "note": "fixed in lint"})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["id"], rows["ledger"])
+        self.assertEqual(body["state"], "addressed")
+        self.assertEqual(body["addressed_by"], fix_key)
+        self.assertEqual(body["ticket"], "KO-1")
+        self.assertEqual(body["kind"], "guardrail")
+
+        sha = "abcdef1234567"
+        code, _, unfiled = self.post_address({"id": rows["unfiled"], "by": sha})
+        self.assertEqual(code, 200)
+        self.assertEqual((unfiled["state"], unfiled["addressed_by"]),
+                         ("addressed", sha))
+
+        code, _, listed = self.request(
+            "GET", f"/findings?since={self.now - 7 * DAY}")
+        self.assertEqual(code, 200)
+        by_id = {row["id"]: row for row in listed["follow_ups"]}
+        self.assertEqual((by_id[rows["ledger"]]["state"],
+                          by_id[rows["ledger"]]["addressed_by"]),
+                         ("addressed", fix_key))
+        self.assertEqual((by_id[rows["unfiled"]]["state"],
+                          by_id[rows["unfiled"]]["addressed_by"]),
+                         ("addressed", sha))
+
+    def test_post_returns_409_with_state_for_filed_or_already_addressed(self):
+        rows = self.seed_follow_ups()
+        fix_key = self.seed_ticket(42)
+        second_key = self.seed_ticket(43)
+        self.start_with_actions()
+        before = list(self.conn.iterdump())
+
+        code, _, body = self.post_address({"id": rows["filed"], "by": fix_key})
+        self.assertEqual(code, 409)
+        self.assertEqual(body["state"], "filed")
+        self.assertIn("filed", body["error"])
+        self.assertEqual(list(self.conn.iterdump()), before)
+
+        code, _, _ = self.post_address({"id": rows["ledger"], "by": fix_key})
+        self.assertEqual(code, 200)
+        code, _, again = self.post_address(
+            {"id": rows["ledger"], "by": second_key})
+        self.assertEqual(code, 409)
+        self.assertEqual(again["state"], "addressed")
+        self.assertIn("addressed", again["error"])
+
+        code, _, missing = self.post_address({"id": 9999, "by": fix_key})
+        self.assertEqual(code, 404)
+        self.assertEqual(missing["error"], "no such follow-up")
+        self.assertEqual(missing["id"], 9999)
+        self.assertIn("9999", missing["detail"])
+
+        code, _, bad = self.post_address({"id": rows["unfiled"], "by": "bad-ref"})
+        self.assertEqual(code, 400)
+        self.assertIn("bad-ref", bad["error"])
+
+        code, _, unknown_key = self.post_address(
+            {"id": rows["unfiled"], "by": "KO-999999"})
+        self.assertEqual(code, 400)
+        self.assertIn("KO-999999", unknown_key["error"])
+
+    def test_refusals_do_not_migrate_a_prior_schema_store(self):
+        rows = self.seed_follow_ups()
+        fix_key = self.seed_ticket(42)
+        self.conn.execute("PRAGMA user_version = 74")
+        self.conn.commit()
+        (migrates_before,) = self.conn.execute(
+            "SELECT COUNT(*) FROM interventions WHERE action = 'migrate'"
+        ).fetchone()
+        before = list(self.conn.iterdump())
+        self.start_with_actions()
+
+        for payload, expected_code in (
+                ({"id": rows["ledger"], "by": "bad-ref"}, 400),
+                ({"id": rows["ledger"], "by": "KO-999999"}, 400),
+                ({"id": 9999, "by": fix_key}, 404),
+                ({"id": rows["pending"], "by": fix_key}, 409),
+                ({"id": rows["filed"], "by": fix_key}, 409)):
+            with self.subTest(payload=payload):
+                code, _, _ = self.post_address(payload)
+                self.assertEqual(code, expected_code)
+
+        for argv, expected_exit in (
+                (["finding", "address", str(rows["ledger"]),
+                  "--by", "bad-ref"], 2),
+                (["finding", "address", "9999", "--by", fix_key], 1),
+                (["finding", "address", str(rows["filed"]),
+                  "--by", fix_key], 1)):
+            with self.subTest(argv=argv):
+                out, err = io.StringIO(), io.StringIO()
+                with (patch.object(sys, "stdout", out),
+                      patch.object(sys, "stderr", err)):
+                    code = holo_cli.main([*argv, "-p", str(self.target)])
+                self.assertEqual(code, expected_exit)
+
+        self.assertEqual(
+            self.conn.execute("PRAGMA user_version").fetchone(), (74,))
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM interventions WHERE action = 'migrate'"
+        ).fetchone(), (migrates_before,))
+        self.assertEqual(list(self.conn.iterdump()), before)
+
+    def test_holo_finding_address_is_served_in_findings_response(self):
+        rows = self.seed_follow_ups()
+        fix_key = self.seed_ticket(55)
+        self.start()
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+            code = holo_cli.main(["finding", "address", str(rows["ledger"]),
+                                  "--by", fix_key, "-p", str(self.target)])
+        self.assertEqual(code, 0, err.getvalue())
+
+        code, _, listed = self.request(
+            "GET", f"/findings?since={self.now - 7 * DAY}")
+        self.assertEqual(code, 200)
+        by_id = {row["id"]: row for row in listed["follow_ups"]}
+        self.assertEqual((by_id[rows["ledger"]]["state"],
+                          by_id[rows["ledger"]]["addressed_by"]),
+                         ("addressed", fix_key))
+
+    def test_post_validates_mirrored_and_unmirrored_linear_tickets_live(self):
+        rows = self.seed_follow_ups()
+        moved_key = self.seed_ticket(50)
+        token = self.root / "serve.token"
+        token.write_text(self.TOKEN + "\n")
+        token.chmod(0o600)
+        self.start(config=(
+            f'[serve]\ntoken_file = "{token}"\nactions = true\n'
+            '[board]\nproject_id = "proj-1"\nteam = "KO"\n'))
+        before = list(self.conn.iterdump())
+        issues = {
+            moved_key: {"identifier": moved_key, "project": {"id": "proj-other"}},
+            "KO-77": {"identifier": "KO-77", "project": {"id": "proj-1"}},
+            "KO-88": {"identifier": "KO-88", "project": {"id": "proj-other"}},
+        }
+        queried = []
+
+        def fake_gql(query, variables=None):
+            ident = (variables or {}).get("id")
+            queried.append(ident)
+            if ident in issues:
+                return {"issue": issues[ident]}
+            raise linear_provider.GraphQLError([{
+                "message": "Entity not found: Issue",
+                "extensions": {"code": "INPUT_ERROR"},
+            }])
+
+        with patch.object(linear_provider, "_gql", fake_gql):
+            for bad_key in (moved_key, "KO-88", "KO-99"):
+                with self.subTest(ref=bad_key):
+                    code, _, body = self.post_address(
+                        {"id": rows["ledger"], "by": bad_key})
+                    self.assertEqual(code, 400)
+                    self.assertIn(bad_key, body["error"])
+            self.assertIn(moved_key, queried)
+            self.assertEqual(list(self.conn.iterdump()), before)
+
+        def unreachable(query, variables=None):
+            raise RuntimeError("Linear timed out")
+
+        with patch.object(linear_provider, "_gql", unreachable):
+            code, _, body = self.post_address(
+                {"id": rows["ledger"], "by": "KO-77"})
+            self.assertEqual(code, 503)
+            self.assertIn("KO-77", body["error"])
+            self.assertEqual(list(self.conn.iterdump()), before)
+
+        with patch.object(linear_provider, "_gql", fake_gql):
+            code, _, body = self.post_address(
+                {"id": rows["ledger"], "by": "KO-77"})
+        self.assertEqual(code, 200)
+        self.assertEqual((body["state"], body["addressed_by"]),
+                         ("addressed", "KO-77"))
+
+        code, _, listed = self.request(
+            "GET", f"/findings?since={self.now - 7 * DAY}")
+        self.assertEqual(code, 200)
+        by_id = {row["id"]: row for row in listed["follow_ups"]}
+        self.assertEqual((by_id[rows["ledger"]]["state"],
+                          by_id[rows["ledger"]]["addressed_by"]),
+                         ("addressed", "KO-77"))
 
 
 if __name__ == "__main__":

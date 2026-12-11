@@ -69,6 +69,7 @@ SWARM = Flag("--swarm", "N")
 MINUTES = Flag("--minutes", "M")
 ABOUT = Flag("--about", "KIND:REF")
 TASK = Flag("--task", "N")
+BY = Flag("--by", "REF")
 SCOUT_FLAGS = (LEAD, HELPER_ROUTE, SWARM, MINUTES, ABOUT, AUTHOR)
 
 REQUIRED, OPTIONAL = "required", "optional"
@@ -201,6 +202,9 @@ COMMANDS = (
             "take a hand pull request out of the merge queue",
             takes=("PR",), note=OPTIONAL, flags=(AUTHOR,),
             records=("queue_remove",)),
+    Command(("finding", "address"), None,
+            "mark a ledger or unfiled follow-up addressed by a ticket or commit",
+            takes=("ID",), note=OPTIONAL, flags=(BY,), records=()),
     Command(("bug",), None, "launch a bug scout on an ask",
             note=REQUIRED, flags=SCOUT_FLAGS, records=()),
     Command(("idea",), None, "launch a research scout on an ask",
@@ -268,6 +272,7 @@ SCOUT_KINDS = {("bug",): "bug", ("idea",): "research"}
 QUEUE = ("queue",)
 QUEUE_JUMP = ("queue", "jump")
 QUEUE_REMOVE = ("queue", "remove")
+FINDING_ADDRESS = ("finding", "address")
 SHOWN = {"run": "= holo run N", "board": None, "ticket": None, "queue": None}
 
 NOT_EXPOSED = {"--worker": "internal: the loop's pool spawns it",
@@ -303,6 +308,8 @@ GROUPS = {
              " scout; holo scout steer ID TEXT: steer one, running or done",
     "queue": "holo queue: the merge queue; holo queue jump PR [NOTE] and"
              " holo queue remove PR [NOTE] act on a pull request in it",
+    "finding": "holo finding address ID --by REF [-n NOTE]: mark a ledger or"
+               " unfiled follow-up addressed",
 }
 
 PROJECT_HELP = "factory.py project VERB, its arguments passed unchanged"

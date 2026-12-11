@@ -62,7 +62,7 @@ from holophyte.serve.serve_config import (
     require_tomlkit,
     write_config,
 )
-from holophyte.serve.serve_findings import findings
+from holophyte.serve.serve_findings import FINDING_ACTIONS, findings
 from holophyte.serve.serve_harnesses import HARNESSES_PATH, harnesses
 from holophyte.serve.serve_history import flow, history
 from holophyte.serve.serve_levers import LEVERS, holds
@@ -464,7 +464,8 @@ class StatusHandler(BaseHTTPRequestHandler):
         if action == SCOUT_MESSAGE_ACTION:
             return message_action(project, body)
         handler = (LEVERS.get(action) or QUEUE_ACTIONS.get(action)
-                   or SCOUT_ITEM_ACTIONS.get(action))
+                   or SCOUT_ITEM_ACTIONS.get(action)
+                   or FINDING_ACTIONS.get(action))
         if handler is not None:
             return handler(project, body)
         return unit_action(project, action, scope.unit_name)

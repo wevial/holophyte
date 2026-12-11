@@ -160,6 +160,9 @@ class LinearBoard:
     def stored_body(self, identifier):
         return self._linear().fetch_description(identifier)
 
+    def has_ticket(self, identifier):
+        return self._linear().issue_in_project(self.project_id, identifier)
+
 
 def _refuse_native_update(identifier, revision, priority, labels):
     given = [name for name, value in (("revision", revision),

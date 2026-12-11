@@ -8,11 +8,7 @@ from holophyte.serve.contract_emit import ClientDefault, check, render, write
 from holophyte.serve.contract_pipeline import Harnesses, PipelineNumbers, PipelinePrompt
 from holophyte.serve.contract_pr import PullRequestFacts, WaitsOn
 from holophyte.serve.contract_prefs import Prefs
-from holophyte.serve.contract_routes import (
-    ActiveRoute,
-    RouteLabels,
-    SeatProbes,
-)
+from holophyte.serve.contract_routes import ActiveRoute, RouteLabels, SeatProbes
 from holophyte.serve.contract_routes import RouteProbe as RouteProbe
 from holophyte.serve.contract_run import Precheck, Reverted, Round, RunStages
 from holophyte.serve.contract_search import Search
@@ -713,10 +709,11 @@ class FollowUpRow(TypedDict):
     created_ms: int
     settled_ms: int | None
     state: Literal["pending", "filed", "duplicate", "ledger", "superseded",
-                   "unfiled"]
+                   "unfiled", "addressed"]
     filed_as: str | None
     duplicate_of: str | None
     error: str | None
+    addressed_by: NotRequired[str | None]
 
 
 class TicketDefect(TypedDict):

@@ -99,7 +99,8 @@
       "state": "pending",
       "filed_as": null,
       "duplicate_of": null,
-      "error": null
+      "error": null,
+      "addressed_by": null
     }
   ],
   "ticket_defects": []

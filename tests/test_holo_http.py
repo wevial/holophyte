@@ -24,6 +24,7 @@ from unittest.mock import patch
 import holophyte.cli.entry
 import store
 import store.board
+import store.follow_ups
 import store.scouts
 import store.tickets
 from holophyte.config.project import Project
@@ -82,6 +83,7 @@ COVERED = {
     ("queue",): ["queue"],
     ("queue", "jump"): ["queue", "jump", "1"],
     ("queue", "remove"): ["queue", "remove", "1"],
+    ("finding", "address"): ["finding", "address", "1", "--by", "HOLO-1"],
 }
 
 
@@ -499,6 +501,46 @@ class WriteTests(HttpCase):
                           "answers": 7})
         self.assertEqual(self.requests,
                          [("POST", "/projects/alpha/actions/scout-message")])
+
+    def test_finding_address_over_http_preserves_refusals_and_exit_codes(self):
+        run = self.failed_run("HOLO-1")
+        ledger_id = store.follow_ups.record_follow_up(
+            self.conn, run, "f" * 40, "guardrail", True, "keep schema clean",
+            fingerprint="fp-ledger", now=T0)
+        store.follow_ups.settle_ledger(self.conn, ledger_id, now=T0 + 1)
+        filed_id = store.follow_ups.record_follow_up(
+            self.conn, run, "f" * 40, "feature", True, "add export flag",
+            fingerprint="fp-filed", now=T0 + 2)
+        store.follow_ups.settle_filed(self.conn, filed_id, "HOLO-9", now=T0 + 3)
+
+        missing = self.holo("finding", "address", "9999", "--by", "HOLO-1",
+                            "-p", "alpha")
+        self.assertEqual(missing.returncode, 1, missing.stderr)
+        self.assertIn("no follow-up 9999", missing.stderr)
+        self.assertNotIn("[serve] actions is not true", missing.stderr)
+
+        bad = self.holo("finding", "address", str(ledger_id), "--by", "bad-ref",
+                        "-p", "alpha")
+        self.assertEqual(bad.returncode, 2, bad.stderr)
+        self.assertIn("bad-ref", bad.stderr)
+
+        unknown_key = self.holo("finding", "address", str(ledger_id),
+                                "--by", "HOLO-999999", "-p", "alpha")
+        self.assertEqual(unknown_key.returncode, 2, unknown_key.stderr)
+        self.assertIn("HOLO-999999", unknown_key.stderr)
+
+        refused = self.holo("finding", "address", str(filed_id),
+                            "--by", "HOLO-1", "-p", "alpha")
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("filed", refused.stderr)
+
+        addressed = self.holo("finding", "address", str(ledger_id),
+                              "--by", "HOLO-1", "-n", "covered", "-p", "alpha")
+        self.assertEqual(addressed.returncode, 0, addressed.stderr)
+        self.assertIn("HOLO-1", addressed.stdout)
+        by_id = {row.id: (row.state, row.addressed_by)
+                 for row in store.follow_ups.follow_ups_since(self.conn, 0)}
+        self.assertEqual(by_id[ledger_id], ("addressed", "HOLO-1"))
 
 
 class RefusalTests(HttpCase):

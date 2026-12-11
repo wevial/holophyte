@@ -412,7 +412,8 @@ class StoreSurfaceTests(unittest.TestCase):
                                  # fix turn's ADDRESS(follow-up N) line fixed.
                                  # HOLO-344: `follow_ups_since`, the
                                  # findings window's follow-up rows.
-                                 (store.follow_ups, ["filed_drafts",
+                                 (store.follow_ups, ["address_follow_up",
+                                                     "filed_drafts",
                                                      "follow_ups_since",
                                                      "pending_follow_ups",
                                                      "record_follow_up",

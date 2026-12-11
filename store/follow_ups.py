@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass
 
@@ -149,8 +150,100 @@ _SETTLED_STATES = {"follow_up_filed": "filed",
                    "follow_up_duplicate": "duplicate",
                    "follow_up_ledger": "ledger",
                    "follow_up_superseded": "superseded",
-                   "follow_up_unfiled": "unfiled"}
+                   "follow_up_unfiled": "unfiled",
+                   "follow_up_addressed": "addressed"}
 _EVENTLESS_SETTLE_STATES = {"guardrail": "ledger", "feature": "superseded"}
+_ADDRESSABLE_STATES = frozenset({"ledger", "unfiled"})
+_SHA_RE = re.compile(r"[0-9a-fA-F]{7,40}\Z")
+_TICKET_RE = re.compile(r"([A-Z][A-Z0-9]*)-[1-9][0-9]*\Z")
+_WINDOW_COLUMNS = ("f.id, f.runId, t.linearIdentifier, f.kind, f.text, f.path,"
+                   " f.line, f.createdAt, f.settledAt, f.filedAs,"
+                   " f.duplicateOf, f.error")
+_PAYLOAD_ID = ("CASE WHEN json_valid(e.payload)"
+               " THEN json_extract(e.payload, '$.id') END")
+_LATEST_EVENT = ("SELECT e.kind FROM runEvents e WHERE e.runId = f.runId"
+                 f" AND e.kind IN ({', '.join('?' * len(_SETTLED_STATES))})"
+                 f" AND {_PAYLOAD_ID} = f.id ORDER BY e.seq DESC LIMIT 1")
+
+
+class FollowUpNotFound(ValueError):
+    pass
+
+
+class AddressRefused(ValueError):
+    def __init__(self, message, state):
+        super().__init__(message)
+        self.state = state
+
+
+def _state_of(kind, settled_at, event_kind):
+    if settled_at is None:
+        return "pending"
+    return _SETTLED_STATES.get(event_kind, _EVENTLESS_SETTLE_STATES[kind])
+
+
+def _validate_inputs(follow_up_id, by, note):
+    if type(follow_up_id) is not int or not 0 < follow_up_id < 2**63:
+        raise ValueError(
+            f"follow-up id must be a positive integer, got {follow_up_id!r}")
+    if not isinstance(by, str) or not by:
+        raise ValueError(
+            "reference must be a ticket key or a 7-40 hex commit SHA")
+    if note is not None and not isinstance(note, str):
+        raise ValueError("note must be text")
+    clean_note = note.strip() or None if note is not None else None
+    if _SHA_RE.fullmatch(by):
+        return False, clean_note
+    if _TICKET_RE.fullmatch(by):
+        return True, clean_note
+    raise ValueError(
+        f"{by!r} is not a ticket key of the project or a 7-40 hex"
+        " commit SHA")
+
+
+def _check_addressable(conn, follow_up_id, by, note=None, *,
+                       ticket_verified=False):
+    is_ticket, clean_note = _validate_inputs(follow_up_id, by, note)
+    row = conn.execute(
+        f"SELECT {_WINDOW_COLUMNS}, f.fingerprint, r.projectId,"
+        f" ({_LATEST_EVENT})"
+        " FROM followUps f JOIN runs r ON r.id = f.runId"
+        " JOIN tickets t ON t.id = f.ticketId WHERE f.id = ?",
+        (*_SETTLED_STATES, follow_up_id)).fetchone()
+    if row is None:
+        raise FollowUpNotFound(f"no follow-up {follow_up_id}")
+    state = _state_of(row[3], row[8], row[14])
+    if state not in _ADDRESSABLE_STATES:
+        raise AddressRefused(
+            f"follow-up {follow_up_id} is {state}; only ledger and"
+            " unfiled follow-ups can be addressed", state)
+    if is_ticket and not ticket_verified:
+        exists = conn.execute(
+            "SELECT 1 FROM tickets WHERE projectId = ?"
+            " AND linearIdentifier = ?", (row[13], by)).fetchone()
+        if exists is None:
+            raise ValueError(
+                f"{by!r} is not a ticket of this project"
+                " (expected an existing ticket key or a 7-40 hex commit SHA)")
+    return row, clean_note
+
+
+def address_follow_up(conn, follow_up_id, by, note=None, now=None, *,
+                      ticket_verified=False):
+    _validate_inputs(follow_up_id, by, note)
+    now = _now(now)
+    with _transaction(conn):
+        row, clean_note = _check_addressable(
+            conn, follow_up_id, by, note, ticket_verified=ticket_verified)
+        summary = f"follow-up {follow_up_id}: addressed by {by}"
+        if clean_note is not None:
+            summary += f" ({clean_note})"
+        payload = json.dumps({"id": follow_up_id, "kind": row[3],
+                              "fingerprint": row[12], "by": by,
+                              "note": clean_note})
+        record_event(conn, row[1], "follow_up_addressed", summary,
+                     level="detail", now=now, payload=payload)
+    return WindowFollowUp(*row[:12], state="addressed", addressed_by=by)
 
 
 @dataclass(frozen=True)
@@ -168,23 +261,24 @@ class WindowFollowUp:
     duplicateOf: str | None
     error: str | None
     state: str
+    addressed_by: str | None = None
 
 
 def follow_ups_since(conn, since, until=None):
-    marks = ", ".join("?" for _ in _SETTLED_STATES)
     rows = conn.execute(
-        "SELECT f.id, f.runId, t.linearIdentifier, f.kind, f.text, f.path,"
-        " f.line, f.createdAt, f.settledAt, f.filedAs, f.duplicateOf, f.error,"
-        " (SELECT e.kind FROM runEvents e WHERE e.runId = f.runId"
-        f"  AND e.kind IN ({marks}) AND CASE WHEN json_valid(e.payload)"
-        "  THEN json_extract(e.payload, '$.id') END = f.id"
-        "  ORDER BY e.seq DESC LIMIT 1)"
+        f"SELECT {_WINDOW_COLUMNS}, ({_LATEST_EVENT}),"
+        " (SELECT json_extract(e.payload, '$.by') FROM runEvents e"
+        "  WHERE e.runId = f.runId AND e.kind = 'follow_up_addressed'"
+        f"  AND {_PAYLOAD_ID} = f.id ORDER BY e.seq DESC LIMIT 1)"
         " FROM followUps f JOIN tickets t ON t.id = f.ticketId"
         " WHERE (f.createdAt >= ? OR (? IS NULL AND f.settledAt IS NULL))"
         " AND (? IS NULL OR f.createdAt < ?)"
         " ORDER BY f.createdAt DESC, f.id DESC",
         (*_SETTLED_STATES, since, until, until, until)).fetchall()
-    return [WindowFollowUp(*row[:12], state=(
-        "pending" if row[8] is None
-        else _SETTLED_STATES.get(row[12], _EVENTLESS_SETTLE_STATES[row[3]])))
-        for row in rows]
+    result = []
+    for row in rows:
+        state = _state_of(row[3], row[8], row[12])
+        result.append(WindowFollowUp(
+            *row[:12], state=state,
+            addressed_by=row[13] if state == "addressed" else None))
+    return result
