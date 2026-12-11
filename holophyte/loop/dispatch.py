@@ -3,6 +3,7 @@ from pathlib import Path
 from time import time
 
 import store
+import store.follow_ups
 from holophyte.agents.review_workspace import cleanup_review_refs
 from holophyte.board.projection import (
     body_problems,
@@ -188,8 +189,11 @@ def _dispatch(target, conn, run_id, provider, task, ticket_id, refresh=True):
         elif merged is SWEPT or merged is HANDED_OFF or merged is REEXEC:
             pass
         elif merged:
-            release_run(conn, run_id, True,
-                        merge_sha=merged if isinstance(merged, str) else None)
+            with store.transaction(conn):
+                release_run(
+                    conn, run_id, True,
+                    merge_sha=merged if isinstance(merged, str) else None)
+                store.follow_ups.settle_linked_follow_ups(conn, run_id)
             settle_follow_ups(target, conn, run_id)
             mirror_status(conn, ticket_id, "merged", provider)
             close_reverted(conn, run_id, provider)

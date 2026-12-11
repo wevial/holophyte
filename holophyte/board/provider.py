@@ -163,6 +163,16 @@ class LinearBoard:
     def has_ticket(self, identifier):
         return self._linear().issue_in_project(self.project_id, identifier)
 
+    def has_issue(self, issue_id, identifier=None):
+        return self._linear().issue_belongs_to_project(
+            self.project_id, issue_id, identifier)
+
+    def ticket_state(self, identifier):
+        return self._linear().issue_project_state(self.project_id, identifier)
+
+    def issue_state(self, issue_id):
+        return self._linear().issue_state_by_id(issue_id)
+
 
 def _refuse_native_update(identifier, revision, priority, labels):
     given = [name for name, value in (("revision", revision),

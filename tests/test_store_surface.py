@@ -412,16 +412,25 @@ class StoreSurfaceTests(unittest.TestCase):
                                  # fix turn's ADDRESS(follow-up N) line fixed.
                                  # HOLO-344: `follow_ups_since`, the
                                  # findings window's follow-up rows.
+                                 # HOLO-939: `link_follow_up`,
+                                 # `linked_tickets`, `unlink_follow_up`,
+                                 # `settle_linked_follow_ups`,
+                                 # `unlink_ticket_follow_ups`.
                                  (store.follow_ups, ["address_follow_up",
                                                      "filed_drafts",
                                                      "follow_ups_since",
+                                                     "link_follow_up",
+                                                     "linked_tickets",
                                                      "pending_follow_ups",
                                                      "record_follow_up",
                                                      "settle_duplicate",
                                                      "settle_filed",
                                                      "settle_ledger",
+                                                     "settle_linked_follow_ups",
                                                      "settle_superseded",
-                                                     "settle_unfiled"]),
+                                                     "settle_unfiled",
+                                                     "unlink_follow_up",
+                                                     "unlink_ticket_follow_ups"]),
                                  # HOLO-225: `holo steer`'s notes, routed by
                                  # the ticket's state, read and consumed.
                                  # HOLO-226: `close` ends a live run's steer

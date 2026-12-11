@@ -92,12 +92,14 @@ async function mount(fetchImpl: Fetch) {
   window.location.hash = "#/findings";
   const fake = fakeDeps(fetchImpl);
   fake.clock.now = NOW;
+  const client = consoleQueryClient();
   render(
-    <QueryClientProvider client={consoleQueryClient()}>
+    <QueryClientProvider client={client}>
       <ConsoleApp base={DEMO} pollDeps={fake.deps} />
     </QueryClientProvider>,
   );
   for (let step = 0; step < 6; step += 1) await act(settle);
+  return { client, fake };
 }
 
 const rowOf = (group: string, text: string) =>
@@ -367,4 +369,163 @@ test("a refused Mark addressed keeps the inline input and fate line and toasts t
   expect(disabled.title).toBe(ACTIONS_OFF);
   fireEvent.click(disabled);
   expect(off.posts).toHaveLength(0);
+});
+
+test("a ledger follow-up offers Link ticket, saves a key through /actions/finding-link and shows being fixed with an Unlink action", async () => {
+  const unfiled = followUp(12, "Retry the board sync on timeout", { kind: "feature", state: "unfiled", error: "board refused" });
+  const filed = followUp(13, "Cache the board read", { kind: "feature", state: "filed", filed_as: "DEMO-20" });
+  const linked = followUp(16, "Guard the empty diff check", { kind: "guardrail", state: "being_fixed", being_fixed_by: "DEMO-2" });
+
+  let release: (response: Response) => void = () => {};
+  let held = new Promise<Response>((resolve) => (release = resolve));
+  const opts: Parameters<typeof daemon>[0] = {
+    runs: [],
+    followUps: [ledgerFollowUp, unfiled, filed, linked],
+    actions: true,
+    answer: () => held,
+  };
+  const { fetch, posts } = daemon(opts);
+  await mount(fetch);
+
+  const ledgerRow = unfold("Follow-ups", "Fail the export test");
+  expect(buttonOf(ledgerRow, /^Mark addressed$/)).toBeDefined();
+  expect(buttonOf(ledgerRow, /^Link ticket$/)).toBeDefined();
+  expect(buttonOf(unfold("Follow-ups", "Retry the board sync"), /^Link ticket$/)).toBeDefined();
+  expect(buttonOf(unfold("Follow-ups", "Cache the board read"), /^Link ticket$/)).toBeUndefined();
+
+  const alreadyLinked = unfold("Follow-ups", "Guard the empty diff check");
+  expect(alreadyLinked.querySelector("[data-fate-word]")!.textContent).toBe("being fixed");
+  expect(alreadyLinked.querySelector("[data-state]")!.getAttribute("data-state")).toBe("running");
+  expect(fateOf(alreadyLinked)).toBe("being fixed by DEMO-2");
+  expect(buttonOf(alreadyLinked, /^Unlink$/)).toBeDefined();
+  expect(buttonOf(alreadyLinked, /Mark addressed|Link ticket/)).toBeUndefined();
+
+  fireEvent.click(buttonOf(ledgerRow, /^Link ticket$/)!);
+  const input = ledgerRow.querySelector<HTMLInputElement>('input[aria-label="Ticket key"]')!;
+  expect(input).not.toBeNull();
+  expect(buttonOf(ledgerRow, /^Save$/)!.disabled).toBe(true);
+
+  fireEvent.change(input, { target: { value: "DEMO-2" } });
+  expect(buttonOf(ledgerRow, /^Save$/)!.disabled).toBe(false);
+
+  await act(async () => {
+    fireEvent.click(buttonOf(ledgerRow, /^Save$/)!);
+    await settle();
+  });
+  expect(posts).toHaveLength(1);
+  expect(posts[0]!.url).toBe(`${PROJECT}/actions/finding-link`);
+  expect(posts[0]!.body).toEqual({ id: 11, key: "DEMO-2" });
+  expect(buttonOf(ledgerRow, /^Saving…$/)).toBeDefined();
+
+  await act(async () => {
+    opts.followUps = [{ ...ledgerFollowUp, state: "being_fixed", being_fixed_by: "DEMO-2" }, unfiled, filed, linked];
+    release(Response.json({ action: "finding-link", ok: true, detail: "follow-up 11 linked to DEMO-2", ...ledgerFollowUp, state: "being_fixed", being_fixed_by: "DEMO-2" }));
+    await settle();
+  });
+  for (let step = 0; step < 3; step += 1) await act(settle);
+
+  expect(ledgerRow.querySelector("[data-fate-word]")!.textContent).toBe("being fixed");
+  expect(ledgerRow.querySelector("[data-state]")!.getAttribute("data-state")).toBe("running");
+  expect(fateOf(ledgerRow)).toBe("being fixed by DEMO-2");
+  expect(buttonOf(ledgerRow, /^Unlink$/)).toBeDefined();
+  expect(buttonOf(ledgerRow, /Link ticket|Mark addressed|Save/)).toBeUndefined();
+  expect(toast()).toBe("Linked finding to DEMO-2.");
+
+  held = new Promise<Response>((resolve) => (release = resolve));
+  await act(async () => {
+    fireEvent.click(buttonOf(ledgerRow, /^Unlink$/)!);
+    await settle();
+  });
+  expect(posts).toHaveLength(2);
+  expect(posts[1]!.url).toBe(`${PROJECT}/actions/finding-unlink`);
+  expect(posts[1]!.body).toEqual({ id: 11 });
+  expect(buttonOf(ledgerRow, /^Unlinking…$/)).toBeDefined();
+
+  await act(async () => {
+    opts.followUps = [ledgerFollowUp, unfiled, filed, linked];
+    release(Response.json({ action: "finding-unlink", ok: true, detail: "follow-up 11 unlinked", ...ledgerFollowUp, state: "ledger", being_fixed_by: null }));
+    await settle();
+  });
+  for (let step = 0; step < 3; step += 1) await act(settle);
+
+  expect(fateOf(ledgerRow)).toBe("added to the findings ledger when DEMO-5 merged");
+  expect(buttonOf(ledgerRow, /^Link ticket$/)).toBeDefined();
+  expect(buttonOf(ledgerRow, /^Mark addressed$/)).toBeDefined();
+  expect(toast()).toBe("Unlinked DEMO-2 from finding.");
+});
+
+test("a refused Link ticket keeps the inline input and toasts the error, and actions off disables Link ticket and Unlink", async () => {
+  const { fetch } = daemon({
+    runs: [],
+    followUps: [ledgerFollowUp],
+    actions: true,
+    answer: async () => Response.json({ error: "DEMO-5 is merged; link an open ticket instead", state: "merged" }, { status: 409 }),
+  });
+  await mount(fetch);
+  const row = unfold("Follow-ups", "Fail the export test");
+  fireEvent.click(buttonOf(row, /^Link ticket$/)!);
+  fireEvent.change(row.querySelector<HTMLInputElement>('input[aria-label="Ticket key"]')!, { target: { value: "DEMO-5" } });
+  await act(async () => {
+    fireEvent.click(buttonOf(row, /^Save$/)!);
+    await settle();
+  });
+  for (let step = 0; step < 3; step += 1) await act(settle);
+  expect(row.querySelector<HTMLInputElement>('input[aria-label="Ticket key"]')!.value).toBe("DEMO-5");
+  expect(buttonOf(row, /^Save$/)!.disabled).toBe(false);
+  expect(fateOf(row)).toBe("added to the findings ledger when DEMO-5 merged");
+  expect(toast()).toContain("409");
+  expect(toast()).toContain("DEMO-5 is merged");
+
+  cleanup();
+  const linked = followUp(16, "Guard the empty diff check", { kind: "guardrail", state: "being_fixed", being_fixed_by: "DEMO-2" });
+  const off = daemon({ runs: [], followUps: [ledgerFollowUp, linked], actions: null });
+  await mount(off.fetch);
+  const linkBtn = buttonOf(unfold("Follow-ups", "Fail the export test"), /^Link ticket$/)!;
+  const unlinkBtn = buttonOf(unfold("Follow-ups", "Guard the empty diff check"), /^Unlink$/)!;
+  for (const button of [linkBtn, unlinkBtn]) {
+    expect(button.disabled).toBe(true);
+    expect(button.title).toBe(ACTIONS_OFF);
+    fireEvent.click(button);
+  }
+  expect(off.posts).toHaveLength(0);
+});
+
+test("after a findings outage during which an external unlink restores the ledger, recovery clears the optimistic link", async () => {
+  let findingsDown = false;
+  const opts: Parameters<typeof daemon>[0] = { runs: [], followUps: [ledgerFollowUp], actions: true };
+  opts.answer = async () => {
+    findingsDown = true;
+    return Response.json({ action: "finding-link", ok: true, detail: "follow-up 11 linked to DEMO-2", ...ledgerFollowUp, state: "being_fixed", being_fixed_by: "DEMO-2" });
+  };
+  const base = daemon(opts);
+  const fetch: Fetch = async (url, init) => {
+    if (findingsDown && url.includes("/findings?")) return new Response("unavailable", { status: 503 });
+    return base.fetch(url, init);
+  };
+  const { client } = await mount(fetch);
+
+  const row = unfold("Follow-ups", "Fail the export test");
+  fireEvent.click(buttonOf(row, /^Link ticket$/)!);
+  fireEvent.change(row.querySelector<HTMLInputElement>('input[aria-label="Ticket key"]')!, { target: { value: "DEMO-2" } });
+  await act(async () => {
+    fireEvent.click(buttonOf(row, /^Save$/)!);
+    await settle();
+  });
+  for (let step = 0; step < 6; step += 1) await act(settle);
+  expect(fateOf(row)).toBe("being fixed by DEMO-2");
+  expect(row.querySelector("[data-fate] .stamp")).not.toBeNull();
+  expect(buttonOf(row, /^Unlink$/)).toBeDefined();
+
+  // Findings reads recover with the original ledger state (external unlink during outage).
+  findingsDown = false;
+  await act(async () => {
+    await client.invalidateQueries();
+    await settle();
+  });
+  for (let step = 0; step < 6; step += 1) await act(settle);
+
+  expect(fateOf(row)).toBe("added to the findings ledger when DEMO-5 merged");
+  expect(buttonOf(row, /^Link ticket$/)).toBeDefined();
+  expect(buttonOf(row, /^Mark addressed$/)).toBeDefined();
+  expect(buttonOf(row, /^Unlink$/)).toBeUndefined();
 });

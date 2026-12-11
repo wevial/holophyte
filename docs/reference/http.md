@@ -1370,7 +1370,7 @@ from history.
    "text": "page the window", "path": "holophyte/serve/serve_findings.py",
    "line": 30, "created_ms": 1788451661675, "settled_ms": 1788451661675,
    "state": "filed", "filed_as": "KO-230", "duplicate_of": null,
-   "error": null, "addressed_by": null}
+   "error": null, "addressed_by": null, "being_fixed_by": null}
  ],
  "ticket_defects": [
   {"ticket": "KO-221", "run": 54, "kind": "contradiction", "criteria": ["C4"],
@@ -1400,15 +1400,18 @@ every row created at or after `since` plus every row still unsettled,
 newest first; with `until`, only the rows created from `since` to before
 `until`, settled or not. Each is its `id`, `run`, `ticket`, `kind`
 (`feature` or `guardrail`), `text`, `path`, `line`, `created_ms`,
-`settled_ms`, `state`, `filed_as`, `duplicate_of`, `error` and `addressed_by`.
-`state` is `pending` until the row settles, then `filed`, `duplicate`, `ledger`,
-`superseded`, `unfiled` or `addressed`, read from the newest event for that row;
-a row settled before those events named their row reads `ledger` for a
-`guardrail` and `superseded` for a `feature`. `addressed_by` is the ticket key
-or commit SHA recorded by `POST /actions/finding-address` (or `holo finding
-address`) when `state` is `addressed`, and null otherwise; an older daemon
-leaves it out. The route serves rows, not fates: which group a finding falls in
-is the console's to work out.
+`settled_ms`, `state`, `filed_as`, `duplicate_of`, `error`, `addressed_by` and
+`being_fixed_by`. `state` is `pending` until the row settles, then `filed`,
+`duplicate`, `ledger`, `superseded`, `unfiled`, `addressed` or `being_fixed`,
+read from the newest events for that row; a row settled before those events
+named their row reads `ledger` for a `guardrail` and `superseded` for a
+`feature`. `addressed_by` is the ticket key or commit SHA recorded by `POST
+/actions/finding-address` (or `holo finding address`, or by a linked ticket
+merging) when `state` is `addressed`, and null otherwise; `being_fixed_by` is
+the open ticket key recorded by `POST /actions/finding-link` (or `holo finding
+link`) when `state` is `being_fixed`, and null otherwise; an older daemon
+leaves both out. The route serves rows, not fates: which group a finding falls
+in is the console's to work out.
 
 `ticket_defects` holds the runs that stopped because their ticket was
 wrong, newest stop first, at most `limit` of them. A run is one when it
@@ -2337,16 +2340,69 @@ existing ticket key of the project or a 7-40 hex commit SHA; `note` (optional)
 is free text. On success it answers 200 with `ok: true`, `detail`, `action`,
 `recorded` (null) and every field of the updated follow-up body (`id`, `run`,
 `ticket`, `kind`, `text`, `path`, `line`, `created_ms`, `settled_ms`, `state`:
-`"addressed"`, `filed_as`, `duplicate_of`, `error`, `addressed_by`).
+`"addressed"`, `filed_as`, `duplicate_of`, `error`, `addressed_by`,
+`being_fixed_by`).
 
 A missing or non-positive `id`, a missing, malformed or unknown-ticket `by`, or
 a non-string `note` is 400 with `{"error": ...}`. An unknown follow-up `id` is
 404 with `{"error": "no such follow-up", "id": ..., "detail": ...}`. A
 follow-up in any state other than `ledger` or `unfiled` (`pending`, `filed`,
-`duplicate`, `superseded`, or already `addressed`) is 409 with `{"error": ...,
-"state": "..."}` naming its current state. Refused requests write nothing to
-the store. A project with no store, or a Linear project whose board cannot be
-reached to verify a ticket key, is 503.
+`duplicate`, `superseded`, `being_fixed`, or already `addressed`) is 409 with
+`{"error": ..., "state": "..."}` naming its current state. Refused requests
+write nothing to the store. A project with no store, or a Linear project whose
+board cannot be reached to verify a ticket key, is 503.
+
+## `POST /actions/finding-link`
+
+Opened by `[serve] actions = true` ([The daemon's actions](daemon.md)),
+behind its token. It links a follow-up in state `ledger`, `unfiled` or
+`being_fixed` to an open ticket of the project (not merged or canceled),
+recording a `follow_up_linked` event on the follow-up's run with the follow-up
+`id`, `key` and optional `note`. Linking again replaces the link. `holo finding
+link ID KEY [-n NOTE]` and the Findings page's "Link ticket" action call this
+route.
+
+```json
+{"id": 7, "key": "KO-245", "note": "fixed alongside the migration"}
+```
+
+`id` (required) is the positive integer follow-up id; `key` (required) is an
+open ticket key of the project; `note` (optional) is free text. On success it
+answers 200 with `ok: true`, `detail`, `action`, `recorded` (null) and every
+field of the updated follow-up body (`state`: `"being_fixed"`,
+`being_fixed_by`: `key`, `addressed_by`: null).
+
+A missing or non-positive `id`, a missing, malformed or unknown `key`, or a
+non-string `note` is 400 with `{"error": ...}`. An unknown follow-up `id` is
+404 with `{"error": "no such follow-up", "id": ..., "detail": ...}`. A
+follow-up in a state other than `ledger`, `unfiled` or `being_fixed`
+(`pending`, `filed`, `duplicate`, `superseded`, or `addressed`), or a ticket
+that is merged, canceled or abandoned, is 409 with `{"error": ..., "state":
+"..."}`. Refused requests write nothing to the store. A project with no store,
+or a Linear project whose board cannot be reached to verify the ticket, is 503.
+
+## `POST /actions/finding-unlink`
+
+Opened by `[serve] actions = true` ([The daemon's actions](daemon.md)),
+behind its token. It removes a linked follow-up's link by recording a
+`follow_up_unlinked` event on the follow-up's run so the follow-up reads as
+before it was linked. `holo finding unlink ID` and the Findings page's "Unlink"
+action call this route.
+
+```json
+{"id": 7}
+```
+
+`id` (required) is the positive integer follow-up id. On success it answers 200
+with `ok: true`, `detail`, `action`, `recorded` (null) and every field of the
+updated follow-up body (`state`: `"ledger"` or `"unfiled"`, `being_fixed_by`:
+null).
+
+A missing or non-positive `id` is 400 with `{"error": ...}`. An unknown
+follow-up `id` is 404 with `{"error": "no such follow-up", "id": ...,
+"detail": ...}`. A follow-up not in state `being_fixed` is 409 with `{"error":
+..., "state": "..."}` naming its current state. Refused requests write nothing
+to the store. A project with no store is 503.
 
 ## `GET /peers`
 

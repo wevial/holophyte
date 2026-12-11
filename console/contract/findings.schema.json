@@ -583,7 +583,8 @@
             "ledger",
             "superseded",
             "unfiled",
-            "addressed"
+            "addressed",
+            "being_fixed"
           ]
         },
         "filed_as": {
@@ -617,6 +618,16 @@
           ]
         },
         "addressed_by": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "being_fixed_by": {
           "anyOf": [
             {
               "type": "string"

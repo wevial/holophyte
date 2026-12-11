@@ -1,9 +1,9 @@
-import { useContext, useId, useState } from "react";
+import { useContext, useId, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { fileTicket } from "../../lib/boardWrites";
 import type { Severity } from "../../lib/findings";
 import { useAction } from "../actions";
-import { addressedFate, filedFate, type FindingRowView, type RowAction, type RowFate } from "../findings";
+import { addressedFate, beingFixedFate, filedFate, type FindingRowView, type RowAction, type RowFate } from "../findings";
 import { runPage } from "../run";
 import { PollDepsContext } from "../scope";
 import { Btn } from "./Btn";
@@ -57,82 +57,132 @@ const steeredFate = (ticket: string): RowFate => ({
   tone: "live",
 });
 
+const unlinkedFate: RowFate = {
+  state: "ready_to_merge",
+  word: "unlinked",
+  line: "unlinked",
+  tone: "ink-2",
+};
+
+type FollowUpMode = "address" | "link" | null;
+
 /** What the row's action posts, held by the row so its pending post
- *  outlives a fold: a taken post sets `done` to the row's new fate over
- *  the `polled` fate line it replaced, until a poll reads another; a
- *  refusal says its reason in the toast and leaves the button enabled. */
-function useRowAction(action: RowAction | null, polled: string) {
+ *  outlives a fold: a taken post sets `done` to the row's new fate (and
+ *  optional follow-on action) over the `polled` fate line it replaced,
+ *  until a poll reads another; a refusal says its reason in the toast
+ *  and leaves the button enabled. */
+function useRowAction(action: RowAction | null, polled: string, read: number) {
   const steer = useAction();
   const deps = useContext(PollDepsContext);
   const toast = useToast();
   const [filing, setFiling] = useState(false);
-  const [taken, setTaken] = useState<{ fate: RowFate; over: string } | null>(null);
-  const [editing, setEditing] = useState(false);
-  const [refText, setRefText] = useState("");
-  const setDone = (fate: RowFate) => setTaken({ fate, over: polled });
+  const [taken, setTaken] = useState<{ fate: RowFate; next: RowAction | null; over: string; overRead: number | null } | null>(null);
+  const [mode, setMode] = useState<FollowUpMode>(null);
+  const [inputText, setInputText] = useState("");
+  const readRef = useRef(read);
+  readRef.current = read;
+  const stale = taken != null && (taken.over !== polled || (taken.overRead != null && taken.overRead !== read));
+  if (stale) setTaken(null);
+  const activeTaken = taken != null && !stale ? taken : null;
+  const activeAction = activeTaken != null ? activeTaken.next : action;
   const busy = steer.isPending || filing;
 
-  const send = async (post: Parameters<typeof steer.mutateAsync>[0], fate: RowFate): Promise<boolean> => {
+  const send = async (
+    post: Parameters<typeof steer.mutateAsync>[0],
+    fate: RowFate | null,
+    next: RowAction | null = null,
+    clearOnRead = false,
+  ): Promise<boolean> => {
     const result = await steer.mutateAsync(post);
-    if (result.ok) setDone(fate);
-    else toast(result.detail);
-    return result.ok;
+    if (!result.ok) {
+      toast(result.detail);
+      return false;
+    }
+    setTaken(fate == null ? null : { fate, next, over: polled, overRead: clearOnRead ? readRef.current : null });
+    return true;
+  };
+
+  const openMode = (nextMode: FollowUpMode) => {
+    setMode(nextMode);
+    setInputText("");
   };
 
   const press = async () => {
-    if (action == null || busy || action.kind === "address") return;
-    if (action.kind === "steer") {
-      const body = { ticket: action.ticket, note: action.note, hint: false };
-      await send({ label: "Steer", base: action.base, route: "/actions/steer", body, said: `Steered ${action.ticket} with the finding.` }, steeredFate(action.ticket));
+    if (activeAction == null || busy || activeAction.kind === "address") return;
+    if (activeAction.kind === "steer") {
+      const body = { ticket: activeAction.ticket, note: activeAction.note, hint: false };
+      await send({ label: "Steer", base: activeAction.base, route: "/actions/steer", body, said: `Steered ${activeAction.ticket} with the finding.` }, steeredFate(activeAction.ticket));
+      return;
+    }
+    if (activeAction.kind === "unlink") {
+      const restore = action?.kind === "address";
+      await send(
+        { label: "Unlink", base: activeAction.base, route: "/actions/finding-unlink", body: { id: activeAction.id }, said: `Unlinked ${activeAction.key} from finding.` },
+        restore ? null : unlinkedFate,
+        restore ? null : { kind: "address", base: activeAction.base, id: activeAction.id, off: activeAction.off },
+        true,
+      );
       return;
     }
     setFiling(true);
-    const result = await fileTicket(action.base, action.body, null, deps.fetch, "backlog");
+    const result = await fileTicket(activeAction.base, activeAction.body, null, deps.fetch, "backlog");
     setFiling(false);
     if (result.ok) {
       toast(`Filed ${result.ticket} in Backlog.`);
-      setDone(filedFate(result.ticket));
+      setTaken({ fate: filedFate(result.ticket), next: null, over: polled, overRead: null });
     } else {
       toast("problems" in result ? (result.problems[0] ?? "The daemon refused the ticket.") : result.error);
     }
   };
 
   const save = async () => {
-    const by = refText.trim();
-    if (action?.kind !== "address" || busy || by === "") return;
-    if (await send({ label: "Mark addressed", base: action.base, route: "/actions/finding-address", body: { id: action.id, by }, said: `Marked finding addressed by ${by}.` }, addressedFate(by))) {
-      setEditing(false);
-      setRefText("");
-    }
+    const value = inputText.trim();
+    if (activeAction?.kind !== "address" || busy || value === "" || mode == null) return;
+    const linking = mode === "link";
+    const post = linking
+      ? { label: "Link ticket", route: "/actions/finding-link", body: { id: activeAction.id, key: value }, said: `Linked finding to ${value}.` }
+      : { label: "Mark addressed", route: "/actions/finding-address", body: { id: activeAction.id, by: value }, said: `Marked finding addressed by ${value}.` };
+    const next: RowAction | null = linking ? { kind: "unlink", base: activeAction.base, id: activeAction.id, key: value, off: activeAction.off } : null;
+    if (await send({ ...post, base: activeAction.base }, linking ? beingFixedFate(value) : addressedFate(value), next, linking)) openMode(null);
   };
 
-  return { busy, done: taken != null && taken.over === polled ? taken.fate : null, press, editing, setEditing, refText, setRefText, save };
+  return { busy, done: activeTaken?.fate ?? null, activeAction, press, mode, openMode, inputText, setInputText, save };
 }
 
 function RowActionButton({ action, busy, press }: { action: Exclude<RowAction, { kind: "address" }>; busy: boolean; press: () => Promise<void> }) {
-  const steering = action.kind === "steer";
+  const labels = {
+    steer: { idle: "Steer into next run", busy: "Steering…" },
+    file: { idle: "File ticket", busy: "Filing…" },
+    unlink: { idle: "Unlink", busy: "Unlinking…" },
+  }[action.kind];
   return (
     <Btn
       busy={busy}
-      busyLabel={steering ? "Steering…" : "Filing…"}
+      busyLabel={labels.busy}
       disabled={action.off != null}
       title={action.off ?? undefined}
       onClick={action.off != null ? undefined : () => void press()}
     >
-      {steering ? "Steer into next run" : "File ticket"}
+      {labels.idle}
     </Btn>
   );
 }
 
 function AddressAction({ off, state }: { off: string | null; state: ReturnType<typeof useRowAction> }) {
-  const { busy, editing, setEditing, refText, setRefText, save } = state;
-  if (!editing) {
+  const { busy, mode, openMode, inputText, setInputText, save } = state;
+  if (mode == null) {
     return (
-      <Btn disabled={off != null} title={off ?? undefined} onClick={off != null ? undefined : () => setEditing(true)}>
-        Mark addressed
-      </Btn>
+      <>
+        <Btn disabled={off != null} title={off ?? undefined} onClick={off != null ? undefined : () => openMode("address")}>
+          Mark addressed
+        </Btn>
+        <Btn disabled={off != null} title={off ?? undefined} onClick={off != null ? undefined : () => openMode("link")}>
+          Link ticket
+        </Btn>
+      </>
     );
   }
+  const linking = mode === "link";
   return (
     <form
       onSubmit={(event) => {
@@ -143,24 +193,24 @@ function AddressAction({ off, state }: { off: string | null; state: ReturnType<t
     >
       <input
         type="text"
-        aria-label="Addressed by"
+        aria-label={linking ? "Ticket key" : "Addressed by"}
         autoFocus
-        placeholder="Ticket key or commit SHA"
-        value={refText}
+        placeholder={linking ? "Ticket key" : "Ticket key or commit SHA"}
+        value={inputText}
         disabled={busy}
-        onChange={(event) => setRefText(event.target.value)}
+        onChange={(event) => setInputText(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === "Escape" && !busy) {
             event.preventDefault();
-            setEditing(false);
+            openMode(null);
           }
         }}
         className="field w-52 font-mono text-[13px]"
       />
-      <Btn variant="primary" busy={busy} busyLabel="Saving…" disabled={refText.trim() === ""} onClick={() => void save()}>
+      <Btn variant="primary" busy={busy} busyLabel="Saving…" disabled={inputText.trim() === ""} onClick={() => void save()}>
         Save
       </Btn>
-      <Btn disabled={busy} onClick={() => setEditing(false)}>
+      <Btn disabled={busy} onClick={() => openMode(null)}>
         Cancel
       </Btn>
     </form>
@@ -172,7 +222,7 @@ function AddressAction({ off, state }: { off: string | null; state: ReturnType<t
  *  stands while the page is mounted. */
 export function FindingRow({ row, showProject }: { row: FindingRowView; showProject: boolean }) {
   const [open, setOpen] = useState(false);
-  const rowAction = useRowAction(row.action, row.fate.line);
+  const rowAction = useRowAction(row.action, row.fate.line, row.read);
   const body = useId();
   const fate = rowAction.done ?? row.fate;
   return (
@@ -215,10 +265,10 @@ export function FindingRow({ row, showProject }: { row: FindingRowView; showProj
                   Open run
                 </Link>
               )}
-              {row.action != null && rowAction.done == null && (
-                row.action.kind === "address"
-                  ? <AddressAction off={row.action.off} state={rowAction} />
-                  : <RowActionButton action={row.action} busy={rowAction.busy} press={rowAction.press} />
+              {rowAction.activeAction != null && (
+                rowAction.activeAction.kind === "address"
+                  ? <AddressAction off={rowAction.activeAction.off} state={rowAction} />
+                  : <RowActionButton action={rowAction.activeAction} busy={rowAction.busy} press={rowAction.press} />
               )}
               {row.scout != null && <ScoutThis target={row.scout} />}
             </div>

@@ -3,9 +3,11 @@ import subprocess
 from dataclasses import replace
 
 import store
+import store.follow_ups
 import store.read
 from holophyte.babysit.babysitter import _babysit
 from holophyte.board.projection import block_ticket, ledger, merge_drift, mirror_task
+from holophyte.board.provider import GONE, LinearBoard
 from holophyte.commit_hygiene import strip_attribution
 from holophyte.config.config_tables import merge_config, sweep_config, verify_config
 from holophyte.config.pipeline_settings import pinned_checks_problem
@@ -353,12 +355,29 @@ def _verify_at_gate(project, conn, run_id, provider, task_id, branch, wt,
     return ok, out
 
 
+def _has_linked_findings(conn, run_id, task_id, issue_id):
+    if conn is None or run_id is None:
+        return False
+    row = conn.execute("SELECT projectId FROM runs WHERE id = ?",
+                       (run_id,)).fetchone()
+    if row is None:
+        return False
+    return any(
+        (linked_issue is not None and issue_id is not None
+         and linked_issue == issue_id)
+        or linked_key == task_id
+        for linked_key, linked_issue
+        in store.follow_ups.linked_tickets(conn, row[0]))
+
+
 def _check_contract_at_gate(conn, run_id, provider, task_id, issue_id, branch,
                             sha):
     # A body edited since the claim is a contract this candidate never answered.
     store_mode = getattr(provider, "store_mode", False) is True
-    if store_mode:
-        _end_if_canceled(conn, run_id, provider, task_id)
+    if store_mode or (isinstance(provider, LinearBoard)
+                      and _has_linked_findings(conn, run_id, task_id,
+                                               issue_id)):
+        _end_if_canceled(conn, run_id, provider, task_id, issue_id)
     drift, live = merge_drift(conn, run_id, provider, issue_id)
     if drift and store_mode:
         _requeue_drift(conn, run_id, provider, task_id, live, drift, branch,
@@ -566,17 +585,21 @@ def _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
                       f"; {summary}")
 
 
-def _end_if_canceled(conn, run_id, provider, task_id):
+def _end_if_canceled(conn, run_id, provider, task_id, issue_id=None):
     """A raise or any answer but canceled is no evidence; the gate goes on."""
     if conn is None or run_id is None:
         return
     try:
         answer = provider.states([task_id]).get(task_id)
+        state = answer["state"] if answer else None
+        if (state == GONE and issue_id is not None
+                and isinstance(provider, LinearBoard)):
+            state = provider.issue_state(issue_id)
     except Exception as e:  # noqa: BLE001 - no evidence, never the gate
         warn_on_run(conn, run_id, f"could not ask the board whether {task_id}"
                                   f" was canceled ({e}); the gate goes on")
         return
-    if answer and answer["state"] == "canceled":
+    if state == "canceled":
         note = f"{task_id} was canceled on the board"
         print(f"[holo2] {note}; ending the run at the merge gate")
         store.abort(conn, run_id, note, source="factory",
