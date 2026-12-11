@@ -12,6 +12,7 @@ from holophyte.config.project import Project, legacy_state_layouts
 from holophyte.holo.grammar import (
     ALIASES,
     COMMANDS,
+    FINDING_ADDRESS,
     KIND,
     LAUNCH,
     QUEUE_JUMP,
@@ -123,6 +124,8 @@ def call(args, target):
         return scout_message(args, target)
     if args.command.words in (QUEUE_JUMP, QUEUE_REMOVE):
         return queue(args, target)
+    if args.command.words == FINDING_ADDRESS:
+        return finding_address(args, target)
     from holophyte.holo.units import VERBS
     return VERBS[args.command.words](args, target)
 
@@ -286,6 +289,31 @@ def queue(args, target):
         return code, reply
     return scout_action(args, target, queue_body(args), answered,
                         f"holo {' '.join(args.command.words)}")
+
+
+def finding_address_body(args):
+    values, note = arguments(args, args.command)
+    follow_up_id = parse_run(values[0])
+    if follow_up_id is None:
+        args.leaf.error(
+            f"ID must be a positive follow-up id, not {values[0]!r}")
+    by = last(args, "by")
+    if by is None or not by.strip():
+        args.leaf.error("holo finding address needs --by REF")
+    body = {"id": follow_up_id, "by": by.strip(), "note": note}
+    return {key: value for key, value in body.items() if value is not None}
+
+
+def finding_address(args, target):
+    from holophyte.serve.serve_findings import address_finding_action
+    body = finding_address_body(args)
+    if not target:
+        args.leaf.error("holo finding address needs its project: -p NAME|PATH")
+    code, reply = address_finding_action(located(target), body)
+    if code != 200 or not reply.get("ok"):
+        return PREFIX + (reply.get("detail") or reply.get("error", ""))
+    print(PREFIX + reply["detail"])
+    return 0
 
 
 def located(target):

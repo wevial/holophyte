@@ -582,7 +582,8 @@
             "duplicate",
             "ledger",
             "superseded",
-            "unfiled"
+            "unfiled",
+            "addressed"
           ]
         },
         "filed_as": {
@@ -606,6 +607,16 @@
           ]
         },
         "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "addressed_by": {
           "anyOf": [
             {
               "type": "string"

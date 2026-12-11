@@ -82,6 +82,7 @@ COVERED = {
     ("queue",): ["queue"],
     ("queue", "jump"): ["queue", "jump", "1"],
     ("queue", "remove"): ["queue", "remove", "1"],
+    ("finding", "address"): ["finding", "address", "1", "--by", "HOLO-1"],
 }
 
 

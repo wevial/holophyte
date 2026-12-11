@@ -1370,7 +1370,7 @@ from history.
    "text": "page the window", "path": "holophyte/serve/serve_findings.py",
    "line": 30, "created_ms": 1788451661675, "settled_ms": 1788451661675,
    "state": "filed", "filed_as": "KO-230", "duplicate_of": null,
-   "error": null}
+   "error": null, "addressed_by": null}
  ],
  "ticket_defects": [
   {"ticket": "KO-221", "run": 54, "kind": "contradiction", "criteria": ["C4"],
@@ -1400,12 +1400,15 @@ every row created at or after `since` plus every row still unsettled,
 newest first; with `until`, only the rows created from `since` to before
 `until`, settled or not. Each is its `id`, `run`, `ticket`, `kind`
 (`feature` or `guardrail`), `text`, `path`, `line`, `created_ms`,
-`settled_ms`, `state`, `filed_as`, `duplicate_of` and `error`. `state`
-is `pending` until the row settles, then `filed`, `duplicate`, `ledger`, `superseded` or
-`unfiled`, read from the event that settled it; a row settled before
-those events named their row reads `ledger` for a `guardrail` and
-`superseded` for a `feature`. The route serves rows, not fates: which
-group a finding falls in is the console's to work out.
+`settled_ms`, `state`, `filed_as`, `duplicate_of`, `error` and `addressed_by`.
+`state` is `pending` until the row settles, then `filed`, `duplicate`, `ledger`,
+`superseded`, `unfiled` or `addressed`, read from the newest event for that row;
+a row settled before those events named their row reads `ledger` for a
+`guardrail` and `superseded` for a `feature`. `addressed_by` is the ticket key
+or commit SHA recorded by `POST /actions/finding-address` (or `holo finding
+address`) when `state` is `addressed`, and null otherwise; an older daemon
+leaves it out. The route serves rows, not fates: which group a finding falls in
+is the console's to work out.
 
 `ticket_defects` holds the runs that stopped because their ticket was
 wrong, newest stop first, at most `limit` of them. A run is one when it
@@ -2315,6 +2318,33 @@ factory wakes from) is refused, nothing written and nothing sent:
 read or mutation that fails is also `ok: false`, naming the pull request,
 with no event and no wake. A `run` that is not a positive integer is 400; a
 project with no store is 503.
+
+## `POST /actions/finding-address`
+
+Opened by `[serve] actions = true` ([The daemon's actions](daemon.md)),
+behind its token. It marks a follow-up in state `ledger` or `unfiled` addressed
+by a ticket key of the project or a 7-40 hex commit SHA, recording a
+`follow_up_addressed` event on the follow-up's run with the follow-up `id`,
+`by` and optional `note`. `holo finding address ID --by REF [-n NOTE]` and the
+Findings page's "Mark addressed" action call this route.
+
+```json
+{"id": 7, "by": "KO-245", "note": "covered by the new lint"}
+```
+
+`id` (required) is the positive integer follow-up id; `by` (required) is a
+ticket key of the project or a 7-40 hex commit SHA; `note` (optional) is free
+text. On success it answers 200 with `ok: true`, `detail`, `action`, `recorded`
+(null) and every field of the updated follow-up body (`id`, `run`, `ticket`,
+`kind`, `text`, `path`, `line`, `created_ms`, `settled_ms`, `state`:
+`"addressed"`, `filed_as`, `duplicate_of`, `error`, `addressed_by`).
+
+A missing or non-positive `id`, a missing or malformed `by`, or a non-string
+`note` is 400 with `{"error": ...}`. An unknown follow-up `id` is 404. A
+follow-up in any state other than `ledger` or `unfiled` (`pending`, `filed`,
+`duplicate`, `superseded`, or already `addressed`) is 409 with `{"error": ...,
+"state": "..."}` naming its current state, and nothing is written. A project
+with no store is 503.
 
 ## `GET /peers`
 

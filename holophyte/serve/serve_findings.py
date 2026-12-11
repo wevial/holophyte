@@ -10,6 +10,7 @@ from holophyte.host.supervisor import (
     SWEEP_EVENT,
     criteria_stuck,
 )
+from holophyte.loop.runs import open_store
 from holophyte.serve.serve_runs import (
     advisories,
     ledger_entry,
@@ -19,13 +20,19 @@ from holophyte.serve.serve_runs import (
     parse_until,
     run_rounds,
 )
-from store.follow_ups import follow_ups_since
+from store.follow_ups import (
+    AddressRefused,
+    FollowUpNotFound,
+    address_follow_up,
+    follow_ups_since,
+)
 
 FINDINGS_LIMIT = 100
 FINDINGS_CAP = 500
 ADJUDICATION_KINDS = ("round", "adjudication")
 CONTRADICTION = "contradiction"
 SWEEP_ACTED = "; failing the run and releasing its leases"
+FINDING_ADDRESS_ACTION = "finding-address"
 
 
 def findings(project, query):
@@ -148,4 +155,37 @@ def follow_up_body(row):
             "line": row.line, "created_ms": row.createdAt,
             "settled_ms": row.settledAt, "state": row.state,
             "filed_as": row.filedAs, "duplicate_of": row.duplicateOf,
-            "error": row.error}
+            "error": row.error, "addressed_by": row.addressed_by}
+
+
+def address_finding_action(project, body):
+    follow_up_id = body.get("id")
+    if type(follow_up_id) is not int or not 0 < follow_up_id < 2**63:
+        return 400, {"error": "id must be a positive integer"}
+    by = body.get("by")
+    if not isinstance(by, str) or not by.strip():
+        return 400, {"error": "by must name a ticket key or a 7-40 hex"
+                              " commit SHA"}
+    note = body.get("note")
+    if note is not None and not isinstance(note, str):
+        return 400, {"error": "note must be text"}
+    if not project.store_path.exists():
+        return 503, no_store(project)
+    conn = open_store(project)
+    try:
+        row = address_follow_up(conn, follow_up_id, by.strip(), note=note)
+    except FollowUpNotFound as missing:
+        return 404, {"error": str(missing)}
+    except AddressRefused as refused:
+        return 409, {"error": str(refused), "state": refused.state}
+    except ValueError as bad:
+        return 400, {"error": str(bad)}
+    finally:
+        conn.close()
+    return 200, {"ok": True,
+                 "detail": f"follow-up {row.id} addressed by"
+                           f" {row.addressed_by}",
+                 **follow_up_body(row)}
+
+
+FINDING_ACTIONS = {FINDING_ADDRESS_ACTION: address_finding_action}

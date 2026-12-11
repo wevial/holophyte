@@ -5,10 +5,12 @@ Run: python3 -m unittest discover -s tests -p 'test_serve_findings*' -v
 """
 from __future__ import annotations
 
+import io
 import sys
 import unittest
 from pathlib import Path
 from time import time
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -17,6 +19,7 @@ from serve_fixture import MIN, ServeTestCase  # noqa: E402 - after the insert
 import store  # noqa: E402 - after the sys.path insert above
 import store.follow_ups  # noqa: E402 - after the sys.path insert above
 import store.tickets  # noqa: E402 - after the sys.path insert above
+from holophyte.holo import cli as holo_cli  # noqa: E402
 from tests.phase_fixture import finish_run  # noqa: E402
 
 DAY = 24 * 60 * MIN
@@ -269,6 +272,133 @@ class FindingsWindowParameterTests(FindingsCase):
         self.assertEqual(code, 200)
         self.assertEqual(body["limit"], 2)
         self.assertEqual([r["run"] for r in body["runs"]], [runs[2], runs[3]])
+
+
+class FindingsAddressActionTests(FindingsCase):
+    TOKEN = "findings-action-token"
+    BEARER = {"Authorization": f"Bearer {TOKEN}"}
+
+    def start_with_actions(self):
+        token = self.root / "serve.token"
+        token.write_text(self.TOKEN + "\n")
+        token.chmod(0o600)
+        self.start(config=f'[serve]\ntoken_file = "{token}"\nactions = true\n')
+
+    def seed_follow_ups(self):
+        rows = {}
+
+        def write(run):
+            yesterday = self.now - DAY
+            for offset, (name, kind) in enumerate((
+                    ("ledger", "guardrail"),
+                    ("filed", "feature"),
+                    ("unfiled", "feature"))):
+                rows[name] = store.follow_ups.record_follow_up(
+                    self.conn, run, "f" * 40, kind, True, f"{name} text",
+                    fingerprint=name, now=yesterday + offset * MIN)
+            settled = yesterday + 10 * MIN
+            store.follow_ups.settle_ledger(self.conn, rows["ledger"],
+                                           now=settled)
+            store.follow_ups.settle_filed(self.conn, rows["filed"], "KO-90",
+                                          now=settled)
+            store.follow_ups.settle_unfiled(self.conn, rows["unfiled"],
+                                            "board refused", now=settled)
+
+        self.ended_run(1, [("pass", [], self.now - DAY)],
+                       started=self.now - DAY - 30 * MIN, write=write)
+        return rows
+
+    def test_post_addresses_ledger_and_unfiled_and_updates_findings_response(self):
+        rows = self.seed_follow_ups()
+        self.start_with_actions()
+
+        code, _, _ = self.request(
+            "POST", "/actions/finding-address",
+            body={"id": rows["ledger"], "by": "KO-42"})
+        self.assertEqual(code, 401)
+
+        code, _, body = self.request(
+            "POST", "/actions/finding-address", headers=self.BEARER,
+            body={"id": rows["ledger"], "by": "KO-42",
+                  "note": "fixed in lint"})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["id"], rows["ledger"])
+        self.assertEqual(body["state"], "addressed")
+        self.assertEqual(body["addressed_by"], "KO-42")
+        self.assertEqual(body["ticket"], "KO-1")
+        self.assertEqual(body["kind"], "guardrail")
+
+        sha = "abcdef1234567"
+        code, _, unfiled = self.request(
+            "POST", "/actions/finding-address", headers=self.BEARER,
+            body={"id": rows["unfiled"], "by": sha})
+        self.assertEqual(code, 200)
+        self.assertEqual((unfiled["state"], unfiled["addressed_by"]),
+                         ("addressed", sha))
+
+        code, _, listed = self.request(
+            "GET", f"/findings?since={self.now - 7 * DAY}")
+        self.assertEqual(code, 200)
+        by_id = {row["id"]: row for row in listed["follow_ups"]}
+        self.assertEqual((by_id[rows["ledger"]]["state"],
+                          by_id[rows["ledger"]]["addressed_by"]),
+                         ("addressed", "KO-42"))
+        self.assertEqual((by_id[rows["unfiled"]]["state"],
+                          by_id[rows["unfiled"]]["addressed_by"]),
+                         ("addressed", sha))
+
+    def test_post_returns_409_with_state_for_filed_or_already_addressed(self):
+        rows = self.seed_follow_ups()
+        self.start_with_actions()
+        before = list(self.conn.iterdump())
+
+        code, _, body = self.request(
+            "POST", "/actions/finding-address", headers=self.BEARER,
+            body={"id": rows["filed"], "by": "KO-42"})
+        self.assertEqual(code, 409)
+        self.assertEqual(body["state"], "filed")
+        self.assertIn("filed", body["error"])
+        self.assertEqual(list(self.conn.iterdump()), before)
+
+        code, _, _ = self.request(
+            "POST", "/actions/finding-address", headers=self.BEARER,
+            body={"id": rows["ledger"], "by": "KO-42"})
+        self.assertEqual(code, 200)
+        code, _, again = self.request(
+            "POST", "/actions/finding-address", headers=self.BEARER,
+            body={"id": rows["ledger"], "by": "KO-43"})
+        self.assertEqual(code, 409)
+        self.assertEqual(again["state"], "addressed")
+        self.assertIn("addressed", again["error"])
+
+        code, _, missing = self.request(
+            "POST", "/actions/finding-address", headers=self.BEARER,
+            body={"id": 9999, "by": "KO-42"})
+        self.assertEqual(code, 404)
+        self.assertIn("9999", missing["error"])
+
+        code, _, bad = self.request(
+            "POST", "/actions/finding-address", headers=self.BEARER,
+            body={"id": rows["unfiled"], "by": "bad-ref"})
+        self.assertEqual(code, 400)
+        self.assertIn("bad-ref", bad["error"])
+
+    def test_holo_finding_address_is_served_in_findings_response(self):
+        rows = self.seed_follow_ups()
+        self.start()
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+            code = holo_cli.main(["finding", "address", str(rows["ledger"]),
+                                  "--by", "KO-55", "-p", str(self.target)])
+        self.assertEqual(code, 0, err.getvalue())
+
+        code, _, listed = self.request(
+            "GET", f"/findings?since={self.now - 7 * DAY}")
+        self.assertEqual(code, 200)
+        by_id = {row["id"]: row for row in listed["follow_ups"]}
+        self.assertEqual((by_id[rows["ledger"]]["state"],
+                          by_id[rows["ledger"]]["addressed_by"]),
+                         ("addressed", "KO-55"))
 
 
 if __name__ == "__main__":

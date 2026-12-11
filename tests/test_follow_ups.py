@@ -37,6 +37,7 @@ from holophyte.agents.fix_session import fix_turn  # noqa: E402
 from holophyte.board.native_board import NativeBoard  # noqa: E402
 from holophyte.board.projection import release_run  # noqa: E402
 from holophyte.board.provider import LinearBoard, board_for  # noqa: E402
+from holophyte.holo import cli as holo_cli  # noqa: E402
 from holophyte.loop.follow_ups import capture, settle  # noqa: E402
 from holophyte.loop.runs import open_store  # noqa: E402
 from holophyte.tickets import ticket_template  # noqa: E402
@@ -605,6 +606,123 @@ class LinearMergeTests(LoopRuns):
         self.assertEqual(self.read(
             "SELECT kind, settledAt FROM followUps ORDER BY id"),
             [("feature", None), ("guardrail", None)])
+
+
+class AddressFollowUpTests(NativeProject):
+    """`holo finding address` and `address_follow_up()` over a real store."""
+
+    def setUp(self):
+        super().setUp()
+        self.key = store.board.file_ticket(self.conn, self.project_id, "NAT",
+                                           VALID_BODY)
+        ticket = store.read.ticket_by_identifier(self.conn, self.key)
+        self.run_id = store.claim(self.conn, self.project_id, ticket.id)
+        self.seq = 0
+
+    def add_follow_up(self, kind, text, settle_as=None):
+        self.seq += 1
+        row_id = store.follow_ups.record_follow_up(
+            self.conn, self.run_id, "f" * 40, kind, True, text,
+            fingerprint=f"fp-{self.seq}", now=1000 + self.seq)
+        if settle_as == "ledger":
+            store.follow_ups.settle_ledger(self.conn, row_id, now=2000 + self.seq)
+        elif settle_as == "filed":
+            store.follow_ups.settle_filed(self.conn, row_id, "NAT-90",
+                                          now=2000 + self.seq)
+        elif settle_as == "duplicate":
+            store.follow_ups.settle_duplicate(self.conn, row_id, "NAT-90",
+                                              now=2000 + self.seq)
+        elif settle_as == "superseded":
+            store.follow_ups.settle_superseded(self.conn, row_id, "a" * 40,
+                                               now=2000 + self.seq)
+        elif settle_as == "unfiled":
+            store.follow_ups.settle_unfiled(self.conn, row_id, "board refused",
+                                            now=2000 + self.seq)
+        return row_id
+
+    def run_holo(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+            try:
+                code = holo_cli.main([*argv, "-p", str(self.target)])
+            except SystemExit as stop:
+                code = stop.code if isinstance(stop.code, int) else 1
+        return code, out.getvalue(), err.getvalue()
+
+    def test_holo_finding_address_on_ledger_with_ticket_key_records_addressed(self):
+        row_id = self.add_follow_up("guardrail", "Lint verify commands",
+                                    settle_as="ledger")
+
+        code, out, err = self.run_holo(
+            "finding", "address", str(row_id), "--by", "NAT-42",
+            "-n", "covered by the new lint")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("NAT-42", out)
+        [event] = events(self.conn, self.run_id, "follow_up_addressed")
+        self.assertEqual(event["id"], row_id)
+        self.assertEqual(event["by"], "NAT-42")
+        self.assertEqual(event["note"], "covered by the new lint")
+        [listed] = store.follow_ups.follow_ups_since(self.conn, 0)
+        self.assertEqual((listed.id, listed.state, listed.addressed_by),
+                         (row_id, "addressed", "NAT-42"))
+
+    def test_holo_finding_address_on_unfiled_with_commit_sha_records_addressed(self):
+        row_id = self.add_follow_up("feature", "Retry the board read",
+                                    settle_as="unfiled")
+
+        code, out, err = self.run_holo(
+            "finding", "address", str(row_id), "--by", "a1b2c3d")
+
+        self.assertEqual(code, 0, err)
+        self.assertIn("a1b2c3d", out)
+        [listed] = store.follow_ups.follow_ups_since(self.conn, 0)
+        self.assertEqual((listed.id, listed.state, listed.addressed_by),
+                         (row_id, "addressed", "a1b2c3d"))
+
+    def test_malformed_references_and_unknown_id_are_refused_without_writes(self):
+        row_id = self.add_follow_up("guardrail", "Lint verify commands",
+                                    settle_as="ledger")
+        before = list(self.conn.iterdump())
+
+        for bad_ref in ("not-a-ref", "abc123", "a" * 41, "123456g", "OTHER-7",
+                        "NAT-0"):
+            with self.subTest(ref=bad_ref):
+                code, _, err = self.run_holo(
+                    "finding", "address", str(row_id), "--by", bad_ref)
+                self.assertNotEqual(code, 0)
+                self.assertTrue(err.strip())
+
+        code, _, err = self.run_holo(
+            "finding", "address", "9999", "--by", "NAT-42")
+        self.assertNotEqual(code, 0)
+        self.assertIn("9999", err)
+        self.assertEqual(list(self.conn.iterdump()), before)
+
+    def test_non_addressable_states_are_refused_naming_their_state(self):
+        pending = self.add_follow_up("guardrail", "pending row", settle_as=None)
+        filed = self.add_follow_up("feature", "filed row", settle_as="filed")
+        duplicate = self.add_follow_up("feature", "dup row",
+                                       settle_as="duplicate")
+        superseded = self.add_follow_up("feature", "sup row",
+                                        settle_as="superseded")
+        addressed = self.add_follow_up("guardrail", "done row",
+                                       settle_as="ledger")
+        store.follow_ups.address_follow_up(self.conn, addressed, "NAT-10")
+        before = list(self.conn.iterdump())
+
+        for row_id, expected_state in ((pending, "pending"),
+                                       (filed, "filed"),
+                                       (duplicate, "duplicate"),
+                                       (superseded, "superseded"),
+                                       (addressed, "addressed")):
+            with self.subTest(state=expected_state):
+                code, _, err = self.run_holo(
+                    "finding", "address", str(row_id), "--by", "NAT-99")
+                self.assertEqual(code, 1)
+                self.assertIn(expected_state, err)
+
+        self.assertEqual(list(self.conn.iterdump()), before)
 
 
 if __name__ == "__main__":

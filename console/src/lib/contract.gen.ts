@@ -1147,10 +1147,11 @@ export const followUpRowSchema = z.looseObject({
   line: z.int().nullable(),
   created_ms: z.int(),
   settled_ms: z.int().nullable(),
-  state: z.enum(["pending", "filed", "duplicate", "ledger", "superseded", "unfiled"]),
+  state: z.enum(["pending", "filed", "duplicate", "ledger", "superseded", "unfiled", "addressed"]),
   filed_as: z.string().nullable(),
   duplicate_of: z.string().nullable(),
   error: z.string().nullable(),
+  addressed_by: z.string().nullable().optional(),
 });
 export type FollowUpRow = z.infer<typeof followUpRowSchema>;
 

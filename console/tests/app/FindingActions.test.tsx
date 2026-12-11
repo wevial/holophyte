@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:te
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { ACTIONS_OFF } from "../../src/lib/actions";
-import type { Findings, FindingsRun, HostStatus, Round, Status } from "../../src/lib/contract.gen";
+import type { Findings, FindingsRun, FollowUpRow, HostStatus, Round, Status } from "../../src/lib/contract.gen";
 import type { Fetch } from "../../src/lib/poll";
 import { HOST_ONLY } from "../../src/app/findings";
 import { consoleQueryClient } from "../../src/app/fleet";
@@ -16,6 +16,7 @@ const pinned = (await Bun.file(new URL("findings.json", SERVE)).json()) as Findi
 const pinnedRun = pinned.runs[0]!;
 const pinnedRound = pinnedRun.rounds[0]!;
 const pinnedFinding = pinnedRound.findings[0]!;
+const pinnedFollowUp = pinned.follow_ups[0]!;
 
 const PROJECT = `${DEMO}/projects/demo`;
 const AT = NOW - 60 * MINUTE;
@@ -64,7 +65,7 @@ interface Post {
  *  `/status` without `actions` when `actions` is null, or with
  *  `projectDaemon` the project's own daemon at DEMO; each POST recorded in
  *  `posts` and answered by `answer`. */
-function daemon(opts: { runs: FindingsRun[]; actions: boolean | null; live?: Status["runs"]; projectDaemon?: boolean; answer?: (post: Post) => Promise<Response> }) {
+function daemon(opts: { runs: FindingsRun[]; followUps?: FollowUpRow[]; actions: boolean | null; live?: Status["runs"]; projectDaemon?: boolean; answer?: (post: Post) => Promise<Response> }) {
   const posts: Post[] = [];
   const base = opts.projectDaemon ? DEMO : PROJECT;
   const { actions: _served, ...rest } = working;
@@ -81,7 +82,7 @@ function daemon(opts: { runs: FindingsRun[]; actions: boolean | null; live?: Sta
     if (!opts.projectDaemon && url === `${DEMO}/attention`) return Response.json({ level: "none", now: NOW, items: [] });
     if (url === `${base}/status`) return Response.json(status());
     if (url === `${base}/attention`) return Response.json({ level: "none", now: NOW, project: "/srv/dev/demo", items: [] });
-    if (url.startsWith(`${base}/findings?`)) return Response.json({ ...pinned, since: 0, runs: opts.runs, follow_ups: [] });
+    if (url.startsWith(`${base}/findings?`)) return Response.json({ ...pinned, since: 0, runs: opts.runs, follow_ups: opts.followUps ?? [] });
     return new Response("not found", { status: 404 });
   };
   return { fetch, posts };
@@ -266,4 +267,109 @@ test("on a project daemon with actions on File ticket draws disabled while Steer
   const file = buttonOf(unfold("Follow-ups", "Consider a retry cap"), /^File ticket$/)!;
   expect(file.disabled).toBe(true);
   expect(file.title).toBe(HOST_ONLY);
+});
+
+const followUp = (id: number, text: string, facts: Partial<FollowUpRow>): FollowUpRow => ({
+  ...pinnedFollowUp,
+  id,
+  ticket: "DEMO-5",
+  text,
+  path: "holophyte/serve/server.py",
+  line: 12,
+  created_ms: AT,
+  settled_ms: AT,
+  ...facts,
+});
+
+test("a ledger follow-up offers Mark addressed, saves a reference through /actions/finding-address and stamps the addressed fate; filed and other rows show no action", async () => {
+  const ledger = followUp(11, "Fail the export test when a column is renamed", { kind: "guardrail", state: "ledger" });
+  const unfiled = followUp(12, "Retry the board sync on timeout", { kind: "feature", state: "unfiled", error: "board refused" });
+  const filed = followUp(13, "Cache the board read", { kind: "feature", state: "filed", filed_as: "DEMO-20" });
+  const pending = followUp(14, "Trim the log tail", { kind: "guardrail", state: "pending", settled_ms: null });
+  const already = followUp(15, "Pin the schema version", { kind: "guardrail", state: "addressed", addressed_by: "DEMO-9" });
+
+  let release: (response: Response) => void = () => {};
+  const held = new Promise<Response>((resolve) => (release = resolve));
+  const { fetch, posts } = daemon({
+    runs: [],
+    followUps: [ledger, unfiled, filed, pending, already],
+    actions: true,
+    answer: () => held,
+  });
+  await mount(fetch);
+
+  const ledgerRow = unfold("Follow-ups", "Fail the export test");
+  const unfiledRow = unfold("Follow-ups", "Retry the board sync");
+  const filedRow = unfold("Follow-ups", "Cache the board read");
+  const pendingRow = unfold("Follow-ups", "Trim the log tail");
+  const addressedRow = unfold("Follow-ups", "Pin the schema version");
+
+  expect(buttonOf(ledgerRow, /^Mark addressed$/)).toBeDefined();
+  expect(buttonOf(unfiledRow, /^Mark addressed$/)).toBeDefined();
+  expect(buttonOf(filedRow, /^Mark addressed$/)).toBeUndefined();
+  expect(buttonOf(pendingRow, /^Mark addressed$/)).toBeUndefined();
+  expect(buttonOf(addressedRow, /^Mark addressed$/)).toBeUndefined();
+  expect(fateOf(addressedRow)).toBe("addressed by DEMO-9");
+
+  fireEvent.click(buttonOf(ledgerRow, /^Mark addressed$/)!);
+  const input = ledgerRow.querySelector<HTMLInputElement>('input[aria-label="Addressed by"]')!;
+  expect(input).not.toBeNull();
+  expect(buttonOf(ledgerRow, /^Save$/)!.disabled).toBe(true);
+
+  fireEvent.change(input, { target: { value: "DEMO-10" } });
+  expect(buttonOf(ledgerRow, /^Save$/)!.disabled).toBe(false);
+
+  await act(async () => {
+    fireEvent.click(buttonOf(ledgerRow, /^Save$/)!);
+    await settle();
+  });
+  expect(posts).toHaveLength(1);
+  expect(posts[0]!.url).toBe(`${PROJECT}/actions/finding-address`);
+  expect(posts[0]!.body).toEqual({ id: 11, by: "DEMO-10" });
+  expect(buttonOf(ledgerRow, /^Saving…$/)).toBeDefined();
+
+  await act(async () => {
+    release(Response.json({ action: "finding-address", ok: true, detail: "follow-up 11 addressed by DEMO-10", ...ledger, state: "addressed", addressed_by: "DEMO-10" }));
+    await settle();
+  });
+  for (let step = 0; step < 3; step += 1) await act(settle);
+
+  expect(fateOf(ledgerRow)).toBe("addressed by DEMO-10");
+  expect(ledgerRow.querySelector("[data-fate] .stamp")).not.toBeNull();
+  expect(buttonOf(ledgerRow, /Mark addressed|Save/)).toBeUndefined();
+  expect(toast()).toBe("Marked finding addressed by DEMO-10.");
+});
+
+test("a refused Mark addressed keeps the inline input and fate line and toasts the daemon's error, and actions off disables Mark addressed", async () => {
+  const ledger = followUp(11, "Fail the export test when a column is renamed", { kind: "guardrail", state: "ledger" });
+  const { fetch } = daemon({
+    runs: [],
+    followUps: [ledger],
+    actions: true,
+    answer: async () => Response.json({ error: "follow-up 11 is filed", state: "filed" }, { status: 409 }),
+  });
+  await mount(fetch);
+  const row = unfold("Follow-ups", "Fail the export test");
+  fireEvent.click(buttonOf(row, /^Mark addressed$/)!);
+  const input = row.querySelector<HTMLInputElement>('input[aria-label="Addressed by"]')!;
+  fireEvent.change(input, { target: { value: "DEMO-10" } });
+  await act(async () => {
+    fireEvent.click(buttonOf(row, /^Save$/)!);
+    await settle();
+  });
+  for (let step = 0; step < 3; step += 1) await act(settle);
+  expect(row.querySelector<HTMLInputElement>('input[aria-label="Addressed by"]')!.value).toBe("DEMO-10");
+  expect(buttonOf(row, /^Save$/)!.disabled).toBe(false);
+  expect(fateOf(row)).toBe("added to the findings ledger when DEMO-5 merged");
+  expect(toast()).toContain("409");
+  expect(toast()).toContain("follow-up 11 is filed");
+
+  cleanup();
+  const off = daemon({ runs: [], followUps: [ledger], actions: null });
+  await mount(off.fetch);
+  const disabled = buttonOf(unfold("Follow-ups", "Fail the export test"), /^Mark addressed$/)!;
+  expect(disabled.disabled).toBe(true);
+  expect(disabled.title).toBe(ACTIONS_OFF);
+  fireEvent.click(disabled);
+  expect(off.posts).toHaveLength(0);
 });
