@@ -159,12 +159,11 @@ _TICKET_RE = re.compile(r"([A-Z][A-Z0-9]*)-[1-9][0-9]*\Z")
 _WINDOW_COLUMNS = ("f.id, f.runId, t.linearIdentifier, f.kind, f.text, f.path,"
                    " f.line, f.createdAt, f.settledAt, f.filedAs,"
                    " f.duplicateOf, f.error")
-_SETTLED_MARKS = ", ".join("?" for _ in _SETTLED_STATES)
 _PAYLOAD_ID = ("CASE WHEN json_valid(e.payload)"
                " THEN json_extract(e.payload, '$.id') END")
 _LATEST_EVENT = ("SELECT e.kind FROM runEvents e WHERE e.runId = f.runId"
-                 f" AND e.kind IN ({_SETTLED_MARKS}) AND {_PAYLOAD_ID} = f.id"
-                 " ORDER BY e.seq DESC LIMIT 1")
+                 f" AND e.kind IN ({', '.join('?' * len(_SETTLED_STATES))})"
+                 f" AND {_PAYLOAD_ID} = f.id ORDER BY e.seq DESC LIMIT 1")
 
 
 class FollowUpNotFound(ValueError):
@@ -192,15 +191,15 @@ def _validate_inputs(follow_up_id, by, note):
             "reference must be a ticket key or a 7-40 hex commit SHA")
     if note is not None and not isinstance(note, str):
         raise ValueError("note must be text")
-    prefix = None
-    if not _SHA_RE.fullmatch(by):
-        match = _TICKET_RE.fullmatch(by)
-        if not match:
-            raise ValueError(
-                f"{by!r} is not a ticket key of the project or a 7-40 hex"
-                " commit SHA")
-        prefix = match.group(1)
-    return prefix, note.strip() or None if note is not None else None
+    clean_note = note.strip() or None if note is not None else None
+    if _SHA_RE.fullmatch(by):
+        return None, clean_note
+    match = _TICKET_RE.fullmatch(by)
+    if not match:
+        raise ValueError(
+            f"{by!r} is not a ticket key of the project or a 7-40 hex"
+            " commit SHA")
+    return match.group(1), clean_note
 
 
 def _project_prefixes(conn, project_id):
