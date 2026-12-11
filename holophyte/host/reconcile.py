@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from time import time
 
 import store
+import store.follow_ups
 import store.read
 import store.tickets
 from holophyte import deadline
@@ -16,6 +17,7 @@ from holophyte.board.projection import (
 from holophyte.config.config_tables import merge_config
 from holophyte.config.project import worktree_path
 from holophyte.host import ci_wake
+from holophyte.loop.follow_ups import settle_links as settle_linked_follow_ups
 from holophyte.pr import pr_activity, pr_status
 from holophyte.revert.close import close_reverted
 from holophyte.review.findings import refresh_findings
@@ -85,11 +87,20 @@ def _reconcile_mirror(conn, project, provider, target=None):
                 _end_contradiction_park(conn, now, state)
             else:
                 line += "; no run to record the intervention against"
-            story_claim.walk_closed(conn, ticket.id, ticket.linearIdentifier,
-                                    to_status)
+            _close_mirror_ticket(conn, project, ticket.id,
+                                 ticket.linearIdentifier, now.linearIssueId,
+                                 to_status)
         print(line)
         if to_status == "abandoned" and target is not None:
             _retire_abandoned(target, conn, now)
+
+
+def _close_mirror_ticket(conn, project, ticket_id, identifier, issue_id,
+                         to_status):
+    story_claim.walk_closed(conn, ticket_id, identifier, to_status)
+    if to_status == "abandoned":
+        store.follow_ups.unlink_ticket_follow_ups(
+            conn, project, identifier, issue_id=issue_id)
 
 
 def _end_contradiction_park(conn, ticket, state):
@@ -129,7 +140,11 @@ def _close_canceled(target, conn, provider, ticket_id):
                 f"Linear holds {identifier} canceled; mirror walked"
                 " blocked_on_operator -> abandoned",
                 source="supervisor", trigger="linear_cancelled")
-        story_claim.walk_closed(conn, ticket_id, identifier, "abandoned")
+        (project_id,) = conn.execute(
+            "SELECT projectId FROM tickets WHERE id = ?",
+            (ticket_id,)).fetchone()
+        _close_mirror_ticket(conn, project_id, ticket_id, identifier,
+                             ticket.linearIssueId, "abandoned")
     if parked:
         if target is not None:
             from holophyte.board.projection import release_lease_label
@@ -256,6 +271,7 @@ def close_out_landed(target, conn, ticket_id, message, provider, run_id=None):
         store.set_question(conn, ticket_id, None)
         store.walk_ticket(conn, ticket_id, "merged")
         store.clear_merge_sha(conn, last)
+    settle_linked_follow_ups(conn, last)
     release_lease_label(target, conn, ticket_id, provider, last)
     mirror_push(conn, ticket_id, provider)
     post_ledger_comment(ticket.linearIssueId, ledger_text, provider)
@@ -544,6 +560,7 @@ def _land_github_merge(target, conn, provider, ticket, pull, status):
         store.release(conn, run_id, "merged", merge_sha=sha)
         store.set_question(conn, ticket.id, None)
         store.tickets.walk_ticket(conn, ticket.id, "merged")
+    settle_linked_follow_ups(conn, run_id)
     mirror_push(conn, ticket.id, provider)
     close_reverted(conn, run_id, provider)
     from holophyte.babysit.queue_eject import unlabel_ended_run

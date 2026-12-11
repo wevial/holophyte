@@ -92,12 +92,14 @@ async function mount(fetchImpl: Fetch) {
   window.location.hash = "#/findings";
   const fake = fakeDeps(fetchImpl);
   fake.clock.now = NOW;
+  const client = consoleQueryClient();
   render(
-    <QueryClientProvider client={consoleQueryClient()}>
+    <QueryClientProvider client={client}>
       <ConsoleApp base={DEMO} pollDeps={fake.deps} />
     </QueryClientProvider>,
   );
   for (let step = 0; step < 6; step += 1) await act(settle);
+  return { client, fake };
 }
 
 const rowOf = (group: string, text: string) =>
@@ -484,4 +486,37 @@ test("a refused Link ticket keeps the inline input and toasts the error, and act
     fireEvent.click(button);
   }
   expect(off.posts).toHaveLength(0);
+});
+
+test("after a poll confirms a console link, returning to the original ledger state does not revive the optimistic link", async () => {
+  const opts: Parameters<typeof daemon>[0] = { runs: [], followUps: [ledgerFollowUp], actions: true };
+  opts.answer = async () => {
+    opts.followUps = [{ ...ledgerFollowUp, state: "being_fixed", being_fixed_by: "DEMO-2" }];
+    return Response.json({ action: "finding-link", ok: true, detail: "follow-up 11 linked to DEMO-2", ...ledgerFollowUp, state: "being_fixed", being_fixed_by: "DEMO-2" });
+  };
+  const { client } = await mount(daemon(opts).fetch);
+
+  const row = unfold("Follow-ups", "Fail the export test");
+  fireEvent.click(buttonOf(row, /^Link ticket$/)!);
+  fireEvent.change(row.querySelector<HTMLInputElement>('input[aria-label="Ticket key"]')!, { target: { value: "DEMO-2" } });
+  await act(async () => {
+    fireEvent.click(buttonOf(row, /^Save$/)!);
+    await settle();
+  });
+  for (let step = 0; step < 6; step += 1) await act(settle);
+  expect(fateOf(row)).toBe("being fixed by DEMO-2");
+  expect(row.querySelector("[data-fate] .stamp")).toBeNull();
+  expect(buttonOf(row, /^Unlink$/)).toBeDefined();
+
+  opts.followUps = [ledgerFollowUp];
+  await act(async () => {
+    await client.invalidateQueries();
+    await settle();
+  });
+  for (let step = 0; step < 6; step += 1) await act(settle);
+
+  expect(fateOf(row)).toBe("added to the findings ledger when DEMO-5 merged");
+  expect(buttonOf(row, /^Link ticket$/)).toBeDefined();
+  expect(buttonOf(row, /^Mark addressed$/)).toBeDefined();
+  expect(buttonOf(row, /^Unlink$/)).toBeUndefined();
 });

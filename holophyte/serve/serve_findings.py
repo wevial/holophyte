@@ -224,21 +224,22 @@ def _verify_on_board(project, board, key, *, open_only=False):
     except (RuntimeError, OSError, json.JSONDecodeError) as failed:
         message = outbound(f"could not verify {key} on the board: {failed}",
                            known_secrets(project.config()))
-        return 503, {"error": message}
+        return (503, {"error": message}), None
     if not open_only:
         if state:
-            return None
-        return 400, {
+            return None, None
+        return (400, {
             "error": f"{key!r} is not a ticket of this project"
                      " (expected an existing ticket key or a 7-40 hex"
-                     " commit SHA)"}
+                     " commit SHA)"}), None
     if state is None:
-        return 400, {"error": f"{key!r} is not a ticket of this project"}
-    if state in ("completed", "canceled"):
-        word = "merged" if state == "completed" else "canceled"
-        return 409, {"error": f"{key} is {word}; link an open ticket instead",
-                     "state": word}
-    return None
+        return (400, {"error": f"{key!r} is not a ticket of this project"}), None
+    ticket_state, issue_id = state
+    if ticket_state in ("completed", "canceled"):
+        word = "merged" if ticket_state == "completed" else "canceled"
+        return (409, {"error": f"{key} is {word}; link an open ticket instead",
+                      "state": word}), None
+    return None, issue_id
 
 
 def _finding_error(follow_up_id, error):
@@ -256,18 +257,22 @@ def _run_finding_action(project, follow_up_id, preflight, apply, detail, *,
         return 503, no_store(project)
     board = board_for(project) if board_check is not None else None
     live_board = isinstance(board, LinearBoard)
+    team = board.team if live_board else None
     conn = _open_preflight(project.store_path)
     try:
-        preflight(conn, live_board)
+        preflight(conn, team)
     except (FollowUpNotFound, AddressRefused, ValueError) as failed:
         return _finding_error(follow_up_id, failed)
     finally:
         conn.close()
-    if live_board and (failure := board_check(project, board)) is not None:
-        return failure
+    issue_id = None
+    if live_board:
+        failure, issue_id = board_check(project, board)
+        if failure is not None:
+            return failure
     conn = open_store(project if prepare is None else prepare())
     try:
-        row = apply(conn, live_board)
+        row = apply(conn, team, issue_id)
     except (FollowUpNotFound, AddressRefused, ValueError) as failed:
         return _finding_error(follow_up_id, failed)
     finally:
@@ -285,10 +290,12 @@ def address_finding_action(project, body, *, prepare=None):
     follow_up_id, by, note, (is_ticket, _) = parsed
     return _run_finding_action(
         project, follow_up_id,
-        lambda conn, verified: _check_addressable(
-            conn, follow_up_id, by, is_ticket, ticket_verified=verified),
-        lambda conn, verified: address_follow_up(
-            conn, follow_up_id, by, note=note, ticket_verified=verified),
+        lambda conn, team: _check_addressable(
+            conn, follow_up_id, by, is_ticket,
+            ticket_verified=team is not None),
+        lambda conn, team, _: address_follow_up(
+            conn, follow_up_id, by, note=note,
+            ticket_verified=team is not None),
         lambda row: f"follow-up {row.id} addressed by {row.addressed_by}",
         board_check=((lambda p, b: _verify_on_board(p, b, by))
                      if is_ticket else None),
@@ -305,10 +312,11 @@ def link_finding_action(project, body, *, prepare=None):
     follow_up_id, key, note, _ = parsed
     return _run_finding_action(
         project, follow_up_id,
-        lambda conn, verified: _check_linkable(
-            conn, follow_up_id, key, ticket_verified=verified),
-        lambda conn, verified: link_follow_up(
-            conn, follow_up_id, key, note=note, ticket_verified=verified),
+        lambda conn, team: _check_linkable(
+            conn, follow_up_id, key, verified_team=team),
+        lambda conn, team, issue_id: link_follow_up(
+            conn, follow_up_id, key, note=note, verified_team=team,
+            ticket_issue_id=issue_id),
         lambda row: f"follow-up {row.id} linked to {row.being_fixed_by}",
         board_check=lambda p, b: _verify_on_board(p, b, key, open_only=True),
         prepare=prepare)
@@ -321,7 +329,7 @@ def unlink_finding_action(project, body, *, prepare=None):
     return _run_finding_action(
         project, follow_up_id,
         lambda conn, _: _check_unlinkable(conn, follow_up_id),
-        lambda conn, _: unlink_follow_up(conn, follow_up_id),
+        lambda conn, _, __: unlink_follow_up(conn, follow_up_id),
         lambda row: f"follow-up {row.id} unlinked",
         prepare=prepare)
 

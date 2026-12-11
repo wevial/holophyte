@@ -166,7 +166,7 @@ _LATEST_EVENT = ("SELECT e.kind FROM runEvents e WHERE e.runId = f.runId"
                  f" AND e.kind IN ({', '.join('?' * len(_SETTLED_STATES))})"
                  f" AND {_PAYLOAD_ID} = f.id ORDER BY e.seq DESC LIMIT 1")
 _LATEST_LINK = ("SELECT CASE WHEN e.kind = 'follow_up_linked'"
-                " THEN json_extract(e.payload, '$.key') END"
+                " THEN e.payload END"
                 " FROM runEvents e WHERE e.runId = f.runId"
                 " AND e.kind IN ('follow_up_linked', 'follow_up_unlinked')"
                 f" AND {_PAYLOAD_ID} = f.id ORDER BY e.seq DESC LIMIT 1")
@@ -180,6 +180,28 @@ class AddressRefused(ValueError):
     def __init__(self, message, state):
         super().__init__(message)
         self.state = state
+
+
+def _link_target(link_payload):
+    if not link_payload:
+        return None, None
+    data = json.loads(link_payload)
+    return data.get("key"), data.get("issue_id")
+
+
+def _current_key(conn, project_id, linked_key, linked_issue_id):
+    if linked_issue_id is None:
+        return linked_key
+    row = conn.execute(
+        "SELECT linearIdentifier FROM tickets WHERE projectId = ?"
+        " AND linearIssueId = ?", (project_id, linked_issue_id)).fetchone()
+    return row[0] if row is not None else linked_key
+
+
+def _matches_ticket(linked_key, linked_issue_id, key, issue_id):
+    if linked_issue_id is not None and issue_id is not None:
+        return linked_issue_id == issue_id
+    return linked_key == key
 
 
 def _effective_state(kind, settled_at, event_kind, linked_key):
@@ -228,19 +250,23 @@ def _validate_link_inputs(follow_up_id, key, note):
 def _fetch_follow_up(conn, follow_up_id):
     row = conn.execute(
         f"SELECT {_WINDOW_COLUMNS}, f.fingerprint, r.projectId,"
-        f" ({_LATEST_EVENT}), ({_LATEST_LINK})"
+        f" p.linearTeamId, ({_LATEST_EVENT}), ({_LATEST_LINK})"
         " FROM followUps f JOIN runs r ON r.id = f.runId"
-        " JOIN tickets t ON t.id = f.ticketId WHERE f.id = ?",
+        " JOIN tickets t ON t.id = f.ticketId"
+        " JOIN projects p ON p.id = r.projectId WHERE f.id = ?",
         (*_SETTLED_STATES, follow_up_id)).fetchone()
     if row is None:
         raise FollowUpNotFound(f"no follow-up {follow_up_id}")
-    state, linked_key, base = _effective_state(row[3], row[8], row[14], row[15])
-    return row, state, linked_key, base
+    linked_key, linked_issue_id = _link_target(row[16])
+    resolved = _current_key(conn, row[13], linked_key, linked_issue_id)
+    state, being_fixed_by, base = _effective_state(
+        row[3], row[8], row[15], resolved)
+    return row, state, being_fixed_by, base, row[14]
 
 
 def _check_addressable(conn, follow_up_id, by, is_ticket, *,
                        ticket_verified=False):
-    row, state, _, _ = _fetch_follow_up(conn, follow_up_id)
+    row, state, _, _, _ = _fetch_follow_up(conn, follow_up_id)
     if state not in _ADDRESSABLE_STATES:
         raise AddressRefused(
             f"follow-up {follow_up_id} is {state}; only ledger and"
@@ -256,31 +282,36 @@ def _check_addressable(conn, follow_up_id, by, is_ticket, *,
     return row
 
 
-def _check_linkable(conn, follow_up_id, key, *, ticket_verified=False):
-    row, state, _, _ = _fetch_follow_up(conn, follow_up_id)
+def _check_linkable(conn, follow_up_id, key, *, verified_team=None,
+                    ticket_issue_id=None):
+    row, state, _, _, team = _fetch_follow_up(conn, follow_up_id)
     if state not in _LINKABLE_STATES:
         raise AddressRefused(
             f"follow-up {follow_up_id} is {state}; only ledger, unfiled or"
             " linked follow-ups can be linked", state)
+    if verified_team is not None and verified_team != team:
+        raise ValueError(f"{key!r} is not a ticket of this project")
     ticket = conn.execute(
-        "SELECT status, boardColumn FROM tickets WHERE projectId = ?"
-        " AND linearIdentifier = ?", (row[13], key)).fetchone()
+        "SELECT status, boardColumn, linearIssueId FROM tickets"
+        " WHERE projectId = ? AND (linearIdentifier = ?"
+        " OR (? IS NOT NULL AND linearIssueId = ?))",
+        (row[13], key, ticket_issue_id, ticket_issue_id)).fetchone()
     if ticket is None:
-        if not ticket_verified:
+        if verified_team is None:
             raise ValueError(f"{key!r} is not a ticket of this project")
-        return row
-    status, column = ticket
+        return row, ticket_issue_id
+    status, column, issue_id = ticket
     closed = (status if status == "merged"
               else "canceled" if column == "canceled"
               else "abandoned" if status == "abandoned" else None)
     if closed is not None:
         raise AddressRefused(
             f"{key} is {closed}; link an open ticket instead", closed)
-    return row
+    return row, ticket_issue_id or issue_id
 
 
 def _check_unlinkable(conn, follow_up_id):
-    row, state, linked_key, base = _fetch_follow_up(conn, follow_up_id)
+    row, state, linked_key, base, _ = _fetch_follow_up(conn, follow_up_id)
     if state != "being_fixed":
         raise AddressRefused(
             f"follow-up {follow_up_id} is {state}; only a linked follow-up"
@@ -313,17 +344,21 @@ def address_follow_up(conn, follow_up_id, by, note=None, now=None, *,
 
 
 def link_follow_up(conn, follow_up_id, key, note=None, now=None, *,
-                   ticket_verified=False):
+                   verified_team=None, ticket_issue_id=None):
     clean_note = _validate_link_inputs(follow_up_id, key, note)
     now = _now(now)
     with _transaction(conn):
-        row = _check_linkable(
-            conn, follow_up_id, key, ticket_verified=ticket_verified)
+        row, issue_id = _check_linkable(
+            conn, follow_up_id, key, verified_team=verified_team,
+            ticket_issue_id=ticket_issue_id)
         detail = f"linked to {key}" + (
             f" ({clean_note})" if clean_note is not None else "")
+        extra = {"key": key, "note": clean_note}
+        if issue_id is not None:
+            extra["issue_id"] = issue_id
         _record_follow_up_event(
             conn, row[1], follow_up_id, row[3], row[12],
-            "follow_up_linked", detail, now, key=key, note=clean_note)
+            "follow_up_linked", detail, now, **extra)
     return WindowFollowUp(*row[:12], state="being_fixed", being_fixed_by=key)
 
 
@@ -339,7 +374,7 @@ def unlink_follow_up(conn, follow_up_id, now=None):
     return WindowFollowUp(*row[:12], state=base)
 
 
-def _linked_to_ticket(conn, project_id, key):
+def _linked_to_ticket(conn, project_id, key, issue_id=None):
     rows = conn.execute(
         "SELECT f.id, f.runId, f.kind, f.fingerprint, f.settledAt,"
         f" ({_LATEST_EVENT}), ({_LATEST_LINK})"
@@ -347,23 +382,28 @@ def _linked_to_ticket(conn, project_id, key):
         " WHERE r.projectId = ? AND f.settledAt IS NOT NULL"
         " ORDER BY f.id",
         (*_SETTLED_STATES, project_id)).fetchall()
-    return [(row[0], row[1], row[2], row[3])
-            for row in rows
-            if _effective_state(row[2], row[4], row[5], row[6])[:2]
-            == ("being_fixed", key)]
+    matched = []
+    for row in rows:
+        linked_key, linked_issue_id = _link_target(row[6])
+        state = _effective_state(row[2], row[4], row[5], linked_key)[0]
+        if (state == "being_fixed"
+                and _matches_ticket(linked_key, linked_issue_id,
+                                    key, issue_id)):
+            matched.append((row[0], row[1], row[2], row[3]))
+    return matched
 
 
 def settle_linked_follow_ups(conn, run_id, now=None):
     now = _now(now)
     with _transaction(conn):
         origin = conn.execute(
-            "SELECT r.projectId, t.linearIdentifier FROM runs r"
-            " JOIN tickets t ON t.id = r.ticketId WHERE r.id = ?",
-            (run_id,)).fetchone()
+            "SELECT r.projectId, t.linearIdentifier, t.linearIssueId"
+            " FROM runs r JOIN tickets t ON t.id = r.ticketId"
+            " WHERE r.id = ?", (run_id,)).fetchone()
         if origin is None:
             return []
-        project_id, key = origin
-        linked = _linked_to_ticket(conn, project_id, key)
+        project_id, key, issue_id = origin
+        linked = _linked_to_ticket(conn, project_id, key, issue_id=issue_id)
         for follow_up_id, source_run_id, kind, fingerprint in linked:
             _record_follow_up_event(
                 conn, source_run_id, follow_up_id, kind, fingerprint,
@@ -372,10 +412,17 @@ def settle_linked_follow_ups(conn, run_id, now=None):
     return [row[0] for row in linked]
 
 
-def unlink_ticket_follow_ups(conn, project_id, key, now=None):
+def unlink_ticket_follow_ups(conn, project_id, key, now=None, *,
+                             issue_id=None):
     now = _now(now)
     with _transaction(conn):
-        linked = _linked_to_ticket(conn, project_id, key)
+        if issue_id is None:
+            row = conn.execute(
+                "SELECT linearIssueId FROM tickets WHERE projectId = ?"
+                " AND linearIdentifier = ?", (project_id, key)).fetchone()
+            if row is not None:
+                issue_id = row[0]
+        linked = _linked_to_ticket(conn, project_id, key, issue_id=issue_id)
         for follow_up_id, source_run_id, kind, fingerprint in linked:
             _record_follow_up_event(
                 conn, source_run_id, follow_up_id, kind, fingerprint,
@@ -405,7 +452,7 @@ class WindowFollowUp:
 
 def follow_ups_since(conn, since, until=None):
     rows = conn.execute(
-        f"SELECT {_WINDOW_COLUMNS}, ({_LATEST_EVENT}),"
+        f"SELECT {_WINDOW_COLUMNS}, t.projectId, ({_LATEST_EVENT}),"
         " (SELECT json_extract(e.payload, '$.by') FROM runEvents e"
         "  WHERE e.runId = f.runId AND e.kind = 'follow_up_addressed'"
         f"  AND {_PAYLOAD_ID} = f.id ORDER BY e.seq DESC LIMIT 1),"
@@ -417,10 +464,12 @@ def follow_ups_since(conn, since, until=None):
         (*_SETTLED_STATES, since, until, until, until)).fetchall()
     result = []
     for row in rows:
+        linked_key, linked_issue_id = _link_target(row[15])
+        resolved = _current_key(conn, row[12], linked_key, linked_issue_id)
         state, being_fixed_by, _ = _effective_state(
-            row[3], row[8], row[12], row[14])
+            row[3], row[8], row[13], resolved)
         result.append(WindowFollowUp(
             *row[:12], state=state,
-            addressed_by=row[13] if state == "addressed" else None,
+            addressed_by=row[14] if state == "addressed" else None,
             being_fixed_by=being_fixed_by))
     return result

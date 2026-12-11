@@ -23,7 +23,7 @@ from fake_agent import (  # noqa: E402
     Idle,
     no_agent_processes,
 )
-from loop_fixture import VALID_BODY, LoopFixture  # noqa: E402
+from loop_fixture import VALID_BODY, LoopFixture, StubProvider  # noqa: E402
 
 import holophyte.cli.operator  # noqa: E402
 import holophyte.loop.adjudicate  # noqa: E402
@@ -39,9 +39,12 @@ from holophyte.board.projection import release_run  # noqa: E402
 from holophyte.board.provider import LinearBoard, board_for  # noqa: E402
 from holophyte.config.project import state_dir  # noqa: E402
 from holophyte.holo import cli as holo_cli  # noqa: E402
+from holophyte.host import reconcile  # noqa: E402
 from holophyte.loop.follow_ups import capture, settle  # noqa: E402
 from holophyte.loop.runs import open_store  # noqa: E402
+from holophyte.pr.pr_status import PullStatus  # noqa: E402
 from holophyte.tickets import ticket_template  # noqa: E402
+from tests.phase_fixture import finish_run, park_run  # noqa: E402
 
 NATIVE = '[board]\nkind = "native"\nkey = "NAT"\n'
 FEATURE = "FOLLOW_UP(feature): Cache the board read @ provider.py:185"
@@ -995,6 +998,93 @@ class LinkFollowUpTests(_FollowUpCliCase):
         self.assertEqual(code, 1)
         self.assertIn("ledger", err)
         self.assertEqual(list(self.conn.iterdump()), before)
+
+    def test_reconcile_github_merge_settles_linked_follow_ups(self):
+        fix_key = self.file_ticket()
+        fix_ticket = store.read.ticket_by_identifier(self.conn, fix_key)
+        ledger_id = self.add_follow_up("guardrail", "Guard parked merge",
+                                       settle_as="ledger")
+        code, _, err = self.run_holo(
+            "finding", "link", str(ledger_id), fix_key)
+        self.assertEqual(code, 0, err)
+
+        finish_run(self.conn, self.run_id, "merged")
+        store.tickets.transition(self.conn, fix_ticket.id, "in_flight")
+        fix_run = store.claim(self.conn, self.project_id, fix_ticket.id)
+        store.set_pull_request(self.conn, fix_run, URL, "b" * 40)
+        store.tickets.transition(self.conn, fix_ticket.id,
+                                 "blocked_on_operator")
+        store.set_question(self.conn, fix_ticket.id, "merge?")
+        park_run(self.conn, fix_run, "awaiting_merge_approval",
+                 "awaiting merge approval")
+        merged_status = PullStatus(
+            merged=True, closed=True, merge_sha="c" * 40, merged_by="octocat")
+
+        with patch("holophyte.pr.pr_status.pull_status",
+                   return_value=merged_status):
+            reconcile._reconcile_pull_requests(
+                self.project, self.conn, self.project_id, self.board)
+
+        [(outcome,)] = self.read(
+            f"SELECT outcome FROM runs WHERE id = {fix_run}")
+        self.assertEqual(outcome, "merged")
+        by_id = self.follow_ups_by_id()
+        self.assertEqual((by_id[ledger_id].state,
+                          by_id[ledger_id].addressed_by,
+                          by_id[ledger_id].being_fixed_by),
+                         ("addressed", fix_key, None))
+
+    def test_renamed_linear_ticket_still_settles_and_unlinks_by_issue_id(self):
+        ledger_merge = self.add_follow_up("guardrail", "Survives key rename",
+                                          settle_as="ledger")
+        ledger_cancel = self.add_follow_up("guardrail", "Cancels after rename",
+                                           settle_as="ledger")
+        merge_ticket = store.tickets.mirror_ticket(
+            self.conn, self.project_id, linear_issue_id="lin-uuid-merge",
+            linear_identifier="OLD-2", title="fix",
+            acceptance_criteria=["Given x, then y"],
+            verification_commands=["echo ok"])
+        store.tickets.mirror_ticket(
+            self.conn, self.project_id, linear_issue_id="lin-uuid-cancel",
+            linear_identifier="OLD-3", title="drop",
+            acceptance_criteria=["Given x, then y"],
+            verification_commands=["echo ok"])
+        store.follow_ups.link_follow_up(self.conn, ledger_merge, "OLD-2")
+        store.follow_ups.link_follow_up(self.conn, ledger_cancel, "OLD-3")
+
+        store.tickets.mirror_ticket(
+            self.conn, self.project_id, linear_issue_id="lin-uuid-merge",
+            linear_identifier="NEW-2", title="fix",
+            acceptance_criteria=["Given x, then y"],
+            verification_commands=["echo ok"])
+        store.tickets.mirror_ticket(
+            self.conn, self.project_id, linear_issue_id="lin-uuid-cancel",
+            linear_identifier="NEW-3", title="drop",
+            acceptance_criteria=["Given x, then y"],
+            verification_commands=["echo ok"])
+        by_id = self.follow_ups_by_id()
+        self.assertEqual(by_id[ledger_merge].being_fixed_by, "NEW-2")
+
+        finish_run(self.conn, self.run_id, "merged")
+        store.tickets.transition(self.conn, merge_ticket, "in_flight")
+        fix_run = store.claim(self.conn, self.project_id, merge_ticket)
+        store.follow_ups.settle_linked_follow_ups(self.conn, fix_run)
+
+        provider = StubProvider()
+        provider.closed = {"NEW-3": "canceled"}
+        reconcile._reconcile_mirror(self.conn, self.project_id, provider)
+
+        by_id = self.follow_ups_by_id()
+        self.assertEqual((by_id[ledger_merge].state,
+                          by_id[ledger_merge].addressed_by,
+                          by_id[ledger_merge].being_fixed_by),
+                         ("addressed", "NEW-2", None))
+        self.assertEqual((by_id[ledger_cancel].state,
+                          by_id[ledger_cancel].being_fixed_by),
+                         ("ledger", None))
+        self.assertEqual(self.read(
+            "SELECT status FROM tickets WHERE linearIssueId = 'lin-uuid-cancel'"
+        ), [("abandoned",)])
 
 
 if __name__ == "__main__":

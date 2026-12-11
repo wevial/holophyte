@@ -694,7 +694,7 @@ PROJECT_QUERY = (
     "query($id: String!) { issue(id: $id) { identifier project { id } } }"
 )
 PROJECT_STATE_QUERY = (
-    "query($id: String!) { issue(id: $id) { identifier project { id }"
+    "query($id: String!) { issue(id: $id) { id identifier project { id }"
     " archivedAt state { type } } }"
 )
 
@@ -722,8 +722,10 @@ def issue_project_state(project_id, identifier):
         return None
     state_type = (issue.get("state") or {}).get("type")
     if issue.get("archivedAt") or state_type == "canceled":
-        return "canceled"
-    if state_type == "completed":
-        return "completed"
-    return "open"
+        state = "canceled"
+    elif state_type == "completed":
+        state = "completed"
+    else:
+        state = "open"
+    return state, issue.get("id")
 

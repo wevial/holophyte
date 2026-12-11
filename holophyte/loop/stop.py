@@ -4,6 +4,7 @@ from contextvars import ContextVar
 from dataclasses import asdict
 
 import store
+import store.follow_ups
 import store.read
 from holophyte.config.project import Project, worktree_path
 from store.schema import _transaction
@@ -112,6 +113,12 @@ def end_aborted(conn, run_id):
         store.release(conn, run_id, "abandoned", note, candidate_sha=sha)
         if trigger in ("linear_cancelled", "board_cancelled"):
             store.walk_ticket(conn, ticket_id, "abandoned")
+            row = conn.execute(
+                "SELECT projectId, linearIdentifier, linearIssueId"
+                " FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+            if row is not None:
+                store.follow_ups.unlink_ticket_follow_ups(
+                    conn, row[0], row[1], issue_id=row[2])
         else:
             store.walk_ticket(conn, ticket_id, "blocked_on_operator")
             store.set_question(conn, ticket_id, note)

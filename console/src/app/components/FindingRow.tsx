@@ -79,6 +79,7 @@ function useRowAction(action: RowAction | null, polled: string) {
   const [taken, setTaken] = useState<{ fate: RowFate; next: RowAction | null; over: string } | null>(null);
   const [mode, setMode] = useState<FollowUpMode>(null);
   const [inputText, setInputText] = useState("");
+  if (taken != null && taken.over !== polled) setTaken(null);
   const activeTaken = taken != null && taken.over === polled ? taken : null;
   const activeAction = activeTaken != null ? activeTaken.next : action;
   const busy = steer.isPending || filing;
