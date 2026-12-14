@@ -308,7 +308,7 @@ def address_finding_action(project, body, *, prepare=None):
 def _link_origin(conn, follow_up_id, key, team, linear_project):
     return _check_linkable(
         conn, follow_up_id, key, verified_team=team,
-        verified_project=linear_project)[3]
+        verified_project=linear_project, check_ticket=team is None)[3]
 
 
 def link_finding_action(project, body, *, prepare=None):

@@ -312,7 +312,8 @@ def _closed_mirror_state(status, column, live_verified, merged_run=False):
 
 
 def _check_linkable(conn, follow_up_id, key, *, verified_team=None,
-                    verified_project=None, ticket_issue_id=None):
+                    verified_project=None, ticket_issue_id=None,
+                    check_ticket=True):
     row, state, _, _, team, origin_issue_id, finding_project = (
         _fetch_follow_up(conn, follow_up_id))
     if state not in _LINKABLE_STATES:
@@ -325,6 +326,8 @@ def _check_linkable(conn, follow_up_id, key, *, verified_team=None,
             and verified_project != finding_project):
         raise ValueError(f"{key!r} is not a ticket of this project")
     origin = ((origin_issue_id, row[2]) if finding_project is None else None)
+    if not check_ticket:
+        return row, ticket_issue_id, None, origin
     ticket = conn.execute(
         "SELECT t.status, t.boardColumn, t.linearIssueId, t.linearIdentifier,"
         " EXISTS (SELECT 1 FROM runs r WHERE r.ticketId = t.id"
@@ -335,11 +338,11 @@ def _check_linkable(conn, follow_up_id, key, *, verified_team=None,
         "              OR (r.id = t.lastRunId AND r.endedAt IS NULL"
         "                  AND r.phase = 'blocked_on_operator'"
         "                  AND r.parkKind IS NOT 'contradiction')))"
-        " FROM tickets t WHERE t.projectId = ? AND (t.linearIdentifier = ?"
-        " OR (? IS NOT NULL AND t.linearIssueId = ?))"
-        " ORDER BY (t.linearIssueId IS ?) DESC",
-        (row[13], key, ticket_issue_id, ticket_issue_id,
-         ticket_issue_id)).fetchone()
+        " FROM tickets t WHERE t.projectId = ?"
+        " AND ((? IS NOT NULL AND t.linearIssueId = ?)"
+        "      OR (? IS NULL AND t.linearIdentifier = ?))",
+        (row[13], ticket_issue_id, ticket_issue_id,
+         ticket_issue_id, key)).fetchone()
     if ticket is None:
         if verified_team is None:
             raise ValueError(f"{key!r} is not a ticket of this project")

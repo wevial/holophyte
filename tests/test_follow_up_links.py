@@ -122,6 +122,23 @@ class FollowUpLinkBoundaryTests(_FollowUpCliCase):
         self.assertEqual(raised.exception.state, "merged")
         self.assertEqual(list(self.conn.iterdump()), before)
 
+    def test_unmirrored_verified_issue_ignores_stale_merged_mirror_with_same_key(self):
+        self.mirror_ticket("lin-stale-merged", "KO-57", status="merged")
+        ledger_id = self.add_follow_up("guardrail", "Unmirrored verified open",
+                                       settle_as="ledger")
+
+        store.follow_ups.link_follow_up(
+            self.conn, ledger_id, "KO-57",
+            verified_team="native:NAT", ticket_issue_id="lin-real-open")
+
+        row = self.follow_ups_by_id()[ledger_id]
+        self.assertEqual((row.state, row.being_fixed_by),
+                         ("being_fixed", "KO-57"))
+        [ev] = [e for e in events(self.conn, self.run_id, "follow_up_linked")
+                if e["id"] == ledger_id]
+        self.assertEqual(ev["issue_id"], "lin-real-open")
+        self.assertNotIn("stale_key", ev)
+
 
 if __name__ == "__main__":
     unittest.main()
