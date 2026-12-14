@@ -1,3 +1,4 @@
+import contextlib
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -82,9 +83,17 @@ def _run_after(project, conn, run_id, provider, task_id, merge_sha, commands):
             if not block_ticket(conn, ticket_id, provider, why):
                 print(f"[holo2] {task_id} could not be moved to"
                       " blocked_on_operator; parking the run anyway")
-            with store.transaction(conn):
-                store.park(conn, run_id, "blocked_on_operator", why)
+            store.park(conn, run_id, "blocked_on_operator", why)
+            try:
                 store.follow_ups.settle_linked_follow_ups(conn, run_id)
+            except Exception as e:
+                print(f"[holo2] linked follow-ups of run {run_id}"
+                      f" not settled: {e}")
+                with contextlib.suppress(Exception):
+                    store.record_event(
+                        conn, run_id, "follow_up_settle_failed",
+                        f"linked follow-ups not settled: {e}",
+                        level="detail")
         print(f"[holo2] parked after merge {merge_sha[:12]}: {why}")
         ledger(conn, run_id, task_id, "note",
                f"MERGED to main at {merge_sha}, then {why}\nThe merge stands;"

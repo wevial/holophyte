@@ -217,10 +217,32 @@ def _linear_project_id(target):
     return None if settings is None else settings.project_id
 
 
-def settle_row(target, conn, row, origin, board_of, note):
+def _project_id_resolver(target):
+    resolved = False
+    value = None
+    error = None
+
+    def resolve(*, strict=True):
+        nonlocal resolved, value, error
+        if not resolved:
+            resolved = True
+            try:
+                value = _linear_project_id(target)
+            except (Exception, SystemExit) as exc:
+                error = exc
+        if error is not None and strict:
+            raise error
+        return value
+
+    return resolve
+
+
+def settle_row(target, conn, row, origin, board_of, note, project_id_of=None):
     if row.kind == "guardrail":
+        project_id = (_linear_project_id(target) if project_id_of is None
+                      else project_id_of())
         store.follow_ups.settle_ledger(
-            conn, row.id, linear_project_id=_linear_project_id(target))
+            conn, row.id, linear_project_id=project_id)
         return
     found = store.stories.story(conn, row.ticketId)
     if (found is not None and found.ticketId != row.ticketId
@@ -280,7 +302,7 @@ def settle(target, conn, run_id):
     try:
         with _filing_turn(target):
             _settle_rows(target, conn, run_id)
-    except Exception as e:
+    except (Exception, SystemExit) as e:
         print(f"[holo2] follow-ups of run {run_id} not settled: {e}")
         with contextlib.suppress(Exception):
             store.record_event(conn, run_id, "follow_up_settle_failed",
@@ -304,28 +326,30 @@ def _settled_key(conn, row_id):
         (row_id,)).fetchone()[0]
 
 
-def _settle_one(target, conn, row, origin, board_of, note=None):
+def _settle_one(target, conn, row, origin, board_of, project_id_of, note=None):
     try:
-        settle_row(target, conn, row, origin, board_of, note)
-    except Exception as e:
+        settle_row(target, conn, row, origin, board_of, note,
+                   project_id_of=project_id_of)
+    except (Exception, SystemExit) as e:
         print(f"[holo2] follow-up {row.id} not filed: {e}")
         store.follow_ups.settle_unfiled(
             conn, row.id, f"{type(e).__name__}: {e}",
-            linear_project_id=_linear_project_id(target))
+            linear_project_id=project_id_of(strict=False))
 
 
 def _settle_rows(target, conn, run_id):
     origin = _origin(conn, run_id)
     board_of = functools.cache(lambda: _board(target))
+    project_id_of = _project_id_resolver(target)
     rows = store.follow_ups.pending_follow_ups(conn, run_id)
     for *others, newest in _same_line_groups(rows):
         note = ("Also raised at this line:\n" + "\n".join(
             f"- {row.text}" for row in others)) if others else None
-        _settle_one(target, conn, newest, origin, board_of, note)
+        _settle_one(target, conn, newest, origin, board_of, project_id_of, note)
         key = _settled_key(conn, newest.id) if others else None
         for row in others:
             if key:
                 store.follow_ups.settle_duplicate(conn, row.id, key,
                                                   of="same-line follow-up")
             else:
-                _settle_one(target, conn, row, origin, board_of)
+                _settle_one(target, conn, row, origin, board_of, project_id_of)

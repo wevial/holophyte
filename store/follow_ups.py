@@ -336,8 +336,10 @@ def _check_linkable(conn, follow_up_id, key, *, verified_team=None,
         "                  AND r.phase = 'blocked_on_operator'"
         "                  AND r.parkKind IS NOT 'contradiction')))"
         " FROM tickets t WHERE t.projectId = ? AND (t.linearIdentifier = ?"
-        " OR (? IS NOT NULL AND t.linearIssueId = ?))",
-        (row[13], key, ticket_issue_id, ticket_issue_id)).fetchone()
+        " OR (? IS NOT NULL AND t.linearIssueId = ?))"
+        " ORDER BY (t.linearIssueId IS ?) DESC",
+        (row[13], key, ticket_issue_id, ticket_issue_id,
+         ticket_issue_id)).fetchone()
     if ticket is None:
         if verified_team is None:
             raise ValueError(f"{key!r} is not a ticket of this project")

@@ -34,7 +34,7 @@ import store.board  # noqa: E402
 import store.follow_ups  # noqa: E402
 import store.tickets  # noqa: E402
 from holophyte.agents.fix_session import fix_turn  # noqa: E402
-from holophyte.board import board_sync, linear_provider  # noqa: E402
+from holophyte.board import linear_provider  # noqa: E402
 from holophyte.board.native_board import NativeBoard  # noqa: E402
 from holophyte.board.projection import release_run  # noqa: E402
 from holophyte.board.provider import LinearBoard, board_for  # noqa: E402
@@ -1186,28 +1186,41 @@ class LinkFollowUpTests(_FollowUpCliCase):
             '[board]\nproject_id = "proj-1"\nteam = "native:NAT"\n'
             'mode = "store"\n')
         self.project._config = None
+        finish_run(self.conn, self.run_id, "merged")
         store.hold(self.conn, self.project_id, "operator hold")
         moved_id = self.mirror_open("lin-77", "OLD-77", "moved issue")
         ledger_id = self.add_follow_up("guardrail", "Survives held key move",
                                        settle_as="ledger")
         store.follow_ups.link_follow_up(self.conn, ledger_id, "OLD-77")
+        looked_up = []
 
         def fake_gql(query, variables=None):
-            return {"issues": {
-                "pageInfo": {"hasNextPage": False, "endCursor": None},
-                "nodes": [],
-            }}
+            variables = variables or {}
+            if "numbers" in variables:
+                return {"issues": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [],
+                }}
+            if variables.get("id") == "lin-77":
+                looked_up.append("lin-77")
+                return {"issue": {
+                    "id": "lin-77", "identifier": "NEW-77",
+                    "project": {"id": "proj-1"}, "archivedAt": None,
+                    "state": {"type": "started"},
+                }}
+            return {"issue": None}
 
         board = LinearBoard("proj-1", "native:NAT", store_mode=True)
-        asked = {}
+        memory = supervisor.fresh_memory()
         with patch.object(linear_provider, "_gql", fake_gql):
-            board_sync.observe_board(
-                self.project, self.conn, self.project_id, board,
-                1000, io.StringIO(), asked, 60_000)
-            board_sync.observe_board(
-                self.project, self.conn, self.project_id, board,
-                61_000, io.StringIO(), asked, 60_000)
+            supervisor.reconcile_parked_pull_requests(
+                self.project, self.conn, 1_000, provider=board,
+                out=io.StringIO(), memory=memory)
+            supervisor.reconcile_parked_pull_requests(
+                self.project, self.conn, 601_000, provider=board,
+                out=io.StringIO(), memory=memory)
 
+        self.assertGreaterEqual(len(looked_up), 2)
         self.assertEqual(self.read(
             f"SELECT status FROM tickets WHERE id = {moved_id}"
         ), [("abandoned",)])
@@ -1448,13 +1461,13 @@ class LinkFollowUpTests(_FollowUpCliCase):
         store.tickets.transition(self.conn, unlinked_id, "in_flight")
         unlinked_run = store.claim(
             self.conn, self.project_id, unlinked_id, now=13_000)
-        with (patch.object(board, "states",
-                           side_effect=AssertionError("unlinked queried states")),
+        with (patch.object(board, "states") as states,
               patch("holophyte.loop.merge_gate.merge_drift",
                     return_value=((), None))):
             merge_gate._check_contract_at_gate(
                 self.conn, unlinked_run, board, "KO-93", "lin-93",
                 "holo/ko-93", "a" * 40)
+        states.assert_not_called()
         self.assertEqual(self.read(
             f"SELECT outcome FROM runs WHERE id = {unlinked_run}"), [(None,)])
 
