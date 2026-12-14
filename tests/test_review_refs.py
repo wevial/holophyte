@@ -113,6 +113,18 @@ class ReviewRefsTests(unittest.TestCase):
                         "parked": MergeParked("parked"),
                         "killed": KeyboardInterrupt(),
                     }[outcome]
+                stack.enter_context(
+                    patch.object(
+                        dispatch.store,
+                        "transaction",
+                        side_effect=lambda conn: contextlib.nullcontext(),
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        dispatch.store.follow_ups, "settle_linked_follow_ups"
+                    )
+                )
                 for name in (
                     "release_run",
                     "mirror_status",
