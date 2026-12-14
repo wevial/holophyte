@@ -210,6 +210,7 @@ class OpenTicket:
     priority: int | None = None
     labels: tuple[str, ...] = ()
     revision: int = 0
+    linearIssueId: str | None = None
 
 
 def open_tickets(conn, project_id=None):
@@ -233,7 +234,8 @@ def open_tickets(conn, project_id=None):
                                      if dep not in closed),
                        mirroredAt=row[9], ticketUrl=row[10],
                        boardColumn=row[11], priority=row[12],
-                       labels=tuple(json.loads(row[13])), revision=row[14])
+                       labels=tuple(json.loads(row[13])), revision=row[14],
+                       linearIssueId=row[1])
             for row in rows]
 
 

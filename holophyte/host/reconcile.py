@@ -75,18 +75,23 @@ def _reconcile_mirror(conn, project, provider, target=None):
     open_tickets = store.read.open_tickets(conn, project)
     parked, tickets = _partition_reconcile_tickets(conn, open_tickets)
     links = store.follow_ups.linked_tickets(conn, project)
-    use_linear_states = isinstance(provider, LinearBoard)
-    ask = list(dict.fromkeys([
-        *(t.linearIdentifier for t in parked),
-        *(t.linearIdentifier for t in tickets),
-        *([] if use_linear_states else [key for key, _ in links]),
-    ]))
-    closed = _ask_closed_identifiers(provider, ask) if ask else {}
-    canceled_links = _canceled_links(
-        provider, links, closed, use_linear_states)
-    if closed is not None and canceled_links:
-        _mark_canceled_mirrors(conn, project, open_tickets, canceled_links,
-                               closed)
+    if isinstance(provider, LinearBoard):
+        closed, canceled_links = _linear_reconcile_states(
+            provider, open_tickets, parked, tickets, links)
+    else:
+        ask = list(dict.fromkeys([
+            *(t.linearIdentifier for t in parked),
+            *(t.linearIdentifier for t in tickets),
+            *(key for key, _ in links),
+        ]))
+        by_key = _ask_closed_identifiers(provider, ask) if ask else {}
+        closed = (None if by_key is None else {
+            t.id: (by_key[t.linearIdentifier], t.linearIssueId)
+            for t in (*parked, *tickets) if t.linearIdentifier in by_key
+        })
+        canceled_links = _canceled_links(provider, links, by_key, False)
+        if closed is not None and canceled_links:
+            _mark_canceled_mirrors(open_tickets, canceled_links, closed)
     _reconcile_parked(target, conn, provider, parked, closed)
     if closed is not None:
         _reconcile_unparked(target, conn, project, tickets, closed)
@@ -133,14 +138,72 @@ def _ask_closed_identifiers(provider, identifiers):
         return None
 
 
+def _ask_linear_states(provider, identifiers):
+    deadline.check("the board's closed identifiers")
+    try:
+        return provider.states(identifiers)
+    except Exception as e:
+        print(f"[holo2] reconcile skipped: the board could not be asked which"
+              f" mirrored tickets it has closed ({e})")
+        return None
+
+
+def _issue_state_cached(provider, issue_id, key, cache):
+    if issue_id not in cache:
+        try:
+            cache[issue_id] = provider.issue_state(issue_id)
+        except Exception as e:
+            print(f"[holo2] linked finding reconcile skipped {key}: {e}")
+            return None
+    return cache[issue_id]
+
+
+def _linear_ticket_state(provider, answers, ticket, cache):
+    answer = answers.get(ticket.linearIdentifier) or {}
+    state = answer.get("state")
+    if state not in RECONCILED_STATUS:
+        return None
+    if ticket.linearIssueId is None or answer.get("id") == ticket.linearIssueId:
+        return state
+    resolved = _issue_state_cached(
+        provider, ticket.linearIssueId, ticket.linearIdentifier, cache)
+    return resolved if resolved in RECONCILED_STATUS else None
+
+
+def _linear_reconcile_states(provider, open_tickets, parked, tickets, links):
+    ask = list(dict.fromkeys([
+        *(t.linearIdentifier for t in parked),
+        *(t.linearIdentifier for t in tickets),
+        *(key for key, _ in links),
+    ]))
+    if not ask:
+        return {}, []
+    answers = _ask_linear_states(provider, ask)
+    if answers is None:
+        return None, []
+    cache = {}
+    closed = {}
+    for ticket in (*parked, *tickets):
+        state = _linear_ticket_state(provider, answers, ticket, cache)
+        if state is not None:
+            closed[ticket.id] = (state, ticket.linearIssueId)
+    canceled_links = _linear_canceled_from_answers(
+        provider, links, answers, cache)
+    if canceled_links:
+        _mark_canceled_mirrors(open_tickets, canceled_links, closed)
+    return closed, canceled_links
+
+
 def _reconcile_parked(target, conn, provider, parked, closed):
+    verified_board = isinstance(provider, LinearBoard)
     for ticket in parked:
         deadline.check(f"{ticket.linearIdentifier}'s cancel check")
-        canceled = bool(
-            closed is not None
-            and closed.get(ticket.linearIdentifier) == "canceled")
+        entry = None if closed is None else closed.get(ticket.id)
+        canceled = bool(entry is not None and entry[0] == "canceled")
+        issue_id = entry[1] if canceled else None
         if _close_canceled(target, conn, provider, ticket.id,
-                           canceled=canceled):
+                           canceled=canceled, issue_id=issue_id,
+                           verified=verified_board and issue_id is not None):
             continue
         # Only GitHub's answer carries the merge sha the parked run closes with.
         print(f"[holo2] reconcile left {ticket.linearIdentifier} to its"
@@ -149,7 +212,10 @@ def _reconcile_parked(target, conn, provider, parked, closed):
 
 def _reconcile_unparked(target, conn, project, tickets, closed):
     for ticket in tickets:
-        state = closed.get(ticket.linearIdentifier)
+        entry = closed.get(ticket.id)
+        if entry is None:
+            continue
+        state, issue_id = entry
         if state not in RECONCILED_STATUS or story_claim.held_open(
                 conn, ticket.id, ticket.linearIdentifier, state):
             continue
@@ -160,7 +226,8 @@ def _reconcile_unparked(target, conn, project, tickets, closed):
             # Re-read under the lock: the row may have moved while the board was asked.
             now = store.read.ticket_by_id(conn, ticket.id)
             if now is None or now.status != ticket.status \
-                    or now.activeRunId is not None:
+                    or now.activeRunId is not None \
+                    or (issue_id is not None and now.linearIssueId != issue_id):
                 print(f"[holo2] reconcile left {ticket.linearIdentifier}"
                       f" alone: it moved while the board was asked")
                 continue
@@ -174,7 +241,8 @@ def _reconcile_unparked(target, conn, project, tickets, closed):
             else:
                 line += "; no run to record the intervention against"
             _close_mirror_ticket(conn, project, ticket.id,
-                                 ticket.linearIdentifier, now.linearIssueId,
+                                 ticket.linearIdentifier,
+                                 issue_id or now.linearIssueId,
                                  to_status)
         print(line)
         if to_status == "abandoned" and target is not None:
@@ -192,6 +260,19 @@ def _canceled_links(provider, links, closed, use_linear_states):
             if closed.get(key) == "canceled"]
 
 
+def _linear_canceled_from_answers(provider, links, answers, cache):
+    canceled = []
+    for key, issue_id in links:
+        answer = answers.get(key) or {}
+        state = answer.get("state")
+        if issue_id is not None and (
+                state == GONE or answer.get("id") != issue_id):
+            state = _issue_state_cached(provider, issue_id, key, cache)
+        if state == "canceled":
+            canceled.append((key, issue_id))
+    return canceled
+
+
 def _linear_canceled_links(provider, links):
     deadline.check("the board's linked ticket states")
     try:
@@ -200,36 +281,19 @@ def _linear_canceled_links(provider, links):
         print(f"[holo2] linked finding reconcile skipped: the board could not"
               f" be asked linked ticket states ({e})")
         return []
-    canceled = []
-    for key, issue_id in links:
-        answer = answers.get(key) or {}
-        state = answer.get("state")
-        if issue_id is not None and (
-                state == GONE or answer.get("id") != issue_id):
-            try:
-                state = provider.issue_state(issue_id)
-            except Exception as e:
-                print(f"[holo2] linked finding reconcile skipped {key}: {e}")
-                continue
-        if state == "canceled":
-            canceled.append((key, issue_id))
-    return canceled
+    return _linear_canceled_from_answers(provider, links, answers, {})
 
 
-def _mark_canceled_mirrors(conn, project, open_tickets, canceled_links, closed):
+def _mark_canceled_mirrors(open_tickets, canceled_links, closed):
     by_key = {key for key, issue_id in canceled_links if issue_id is None}
-    by_issue = [issue_id for _, issue_id in canceled_links
-                if issue_id is not None]
-    if by_issue:
-        marks = ", ".join("?" * len(by_issue))
-        by_key.update(
-            identifier for (identifier,) in conn.execute(
-                f"SELECT linearIdentifier FROM tickets WHERE projectId = ?"
-                f" AND activeRunId IS NULL AND linearIssueId IN ({marks})",
-                (project, *by_issue)))
+    by_issue = {issue_id for _, issue_id in canceled_links
+                if issue_id is not None}
     for ticket in open_tickets:
-        if ticket.activeRunId is None and ticket.linearIdentifier in by_key:
-            closed[ticket.linearIdentifier] = "canceled"
+        if ticket.activeRunId is not None:
+            continue
+        if (ticket.linearIssueId in by_issue
+                or ticket.linearIdentifier in by_key):
+            closed[ticket.id] = ("canceled", ticket.linearIssueId)
 
 
 def _project_target(target, conn, project):
@@ -293,6 +357,8 @@ def _apply_canceled_links(target, conn, project, provider, canceled_links, *,
             continue
         ticket_id, status, active_run_id, mirror_issue_id = row
         resolved_issue = issue_id or mirror_issue_id
+        if status == "merged":
+            continue
         if active_run_id is not None:
             if not _active_pr_allows_cancel(
                     target, conn, project, key, active_run_id):
@@ -305,7 +371,10 @@ def _apply_canceled_links(target, conn, project, provider, canceled_links, *,
               and _parked_pull_request(conn, ticket_id) is not None):
             if handle_parked:
                 _close_canceled(
-                    target, conn, provider, ticket_id, canceled=True)
+                    target, conn, provider, ticket_id, canceled=True,
+                    issue_id=resolved_issue,
+                    verified=(isinstance(provider, LinearBoard)
+                              and resolved_issue is not None))
         else:
             store.follow_ups.unlink_ticket_follow_ups(
                 conn, project, key, issue_id=resolved_issue)
@@ -327,26 +396,36 @@ def _end_contradiction_park(conn, ticket, state):
                       f"Linear holds {ticket.linearIdentifier} {state}")
 
 
-def _parked_is_canceled(ticket, canceled, seen_state):
+def _parked_is_canceled(ticket, canceled, seen_state, issue_id=None, *,
+                        verified=False):
     if ticket is None:
+        return False
+    if issue_id is not None and ticket.linearIssueId != issue_id:
         return False
     if ticket.boardState == "Canceled":
         return True
-    return bool(canceled and ticket.boardState is not None
-                and ticket.boardState == seen_state)
+    if not canceled:
+        return False
+    return (ticket.boardState == seen_state
+            if verified
+            else ticket.boardState is not None
+            and ticket.boardState == seen_state)
 
 
-def _close_canceled(target, conn, provider, ticket_id, *, canceled=False):
+def _close_canceled(target, conn, provider, ticket_id, *, canceled=False,
+                    issue_id=None, verified=False):
     before = store.read.ticket_by_id(conn, ticket_id)
     seen_state = None if before is None else before.boardState
     # Asked again first: a merge since this pass's read must land with its sha.
     verdict = _ask_before_cancel(
-        target, conn, provider, ticket_id, canceled=canceled)
+        target, conn, provider, ticket_id, canceled=canceled,
+        verified=verified)
     if verdict != "cancel":
         return verdict == "landed"
     with store.transaction(conn):
         ticket = store.read.ticket_by_id(conn, ticket_id)
-        if not _parked_is_canceled(ticket, canceled, seen_state) \
+        if not _parked_is_canceled(ticket, canceled, seen_state, issue_id,
+                                   verified=verified) \
                 or ticket.status != "blocked_on_operator" \
                 or ticket.activeRunId is not None:
             return False
@@ -372,7 +451,7 @@ def _close_canceled(target, conn, provider, ticket_id, *, canceled=False):
             "SELECT projectId FROM tickets WHERE id = ?",
             (ticket_id,)).fetchone()
         _close_mirror_ticket(conn, project_id, ticket_id, identifier,
-                             ticket.linearIssueId, "abandoned")
+                             issue_id or ticket.linearIssueId, "abandoned")
     if parked:
         if target is not None:
             from holophyte.board.projection import release_lease_label
@@ -385,12 +464,14 @@ def _close_canceled(target, conn, provider, ticket_id, *, canceled=False):
     return True
 
 
-def _ask_before_cancel(target, conn, provider, ticket_id, *, canceled=False):
+def _ask_before_cancel(target, conn, provider, ticket_id, *, canceled=False,
+                       verified=False):
     ticket = next((t for t in store.read.blocked_tickets(conn)
                    if t.id == ticket_id), None)
     if (ticket is None
             or not (ticket.boardState == "Canceled"
-                    or (canceled and ticket.boardState is not None))
+                    or (canceled and (verified
+                                      or ticket.boardState is not None)))
             or _parked_phase(conn, ticket.runId) is None):
         return "cancel"
     pull = pr_status.parse_pr_url(ticket.prUrl)
