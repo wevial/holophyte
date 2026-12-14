@@ -4,6 +4,8 @@ Run: python3 -m unittest discover -s tests -p 'test_follow_up_links.py' -v
 """
 from __future__ import annotations
 
+import io
+import sqlite3
 import sys
 import unittest
 from pathlib import Path
@@ -13,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fake_agent import APPROVE, Commit  # noqa: E402
 from test_follow_ups import NATIVE, _FollowUpCliCase, events  # noqa: E402
 
+import holophyte.host.supervisor as supervisor  # noqa: E402
 import holophyte.loop.follow_ups as loop_follow_ups  # noqa: E402
 import store  # noqa: E402
 import store.follow_ups  # noqa: E402
@@ -65,30 +68,82 @@ class FollowUpLinkBoundaryTests(_FollowUpCliCase):
 
     def test_after_hook_settlement_failure_keeps_merged_run_parked(self):
         fix_key = self.file_ticket()
+        contradiction_key = self.file_ticket()
+        contradiction_ticket = store.read.ticket_by_identifier(
+            self.conn, contradiction_key)
+        store.tickets.transition(self.conn, contradiction_ticket.id, "in_flight")
+        contradiction_run = store.claim(
+            self.conn, self.project_id, contradiction_ticket.id)
+        store.set_phase(self.conn, contradiction_run, "working")
+        store.tickets.transition(
+            self.conn, contradiction_ticket.id, "blocked_on_operator")
+        store.park(self.conn, contradiction_run, "blocked_on_operator",
+                   "criteria conflict", park_kind="contradiction")
         ledger_id = self.add_follow_up("guardrail", "After-hook settle error",
                                        settle_as="ledger")
+        contradiction_ledger = self.add_follow_up(
+            "guardrail", "Contradiction park stays linked", settle_as="ledger")
         store.follow_ups.link_follow_up(self.conn, ledger_id, fix_key)
+        store.follow_ups.link_follow_up(
+            self.conn, contradiction_ledger, contradiction_key)
         self.project.config_path.write_text(
             NATIVE + '[merge]\nafter = ["false"]\n')
         self.project._config = None
         before_main = self.git("rev-parse", "main")
 
+        real_settle = store.follow_ups.settle_linked_follow_ups
+        attempts = 0
+
+        def fail_twice(conn, run_id, *args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts <= 2:
+                raise sqlite3.OperationalError("database is locked")
+            return real_settle(conn, run_id, *args, **kwargs)
+
         with patch.object(store.follow_ups, "settle_linked_follow_ups",
-                          side_effect=RuntimeError("settlement failed")):
+                          side_effect=fail_twice):
             out = self.run_loop(Commit("land before settle error"), APPROVE,
                                 board=self.board)
+            self.assertNotEqual(self.git("rev-parse", "main"), before_main, out)
+            [(fix_run, status, phase, outcome)] = self.read(
+                "SELECT r.id, t.status, r.phase, r.outcome FROM tickets t"
+                " JOIN runs r ON r.id = t.lastRunId"
+                f" WHERE t.linearIdentifier = '{fix_key}'")
+            self.assertEqual((status, phase, outcome),
+                             ("blocked_on_operator", "blocked_on_operator",
+                              None))
+            self.assertEqual(self.read(
+                f"SELECT kind FROM runEvents WHERE runId = {fix_run}"
+                " AND kind IN ('crash', 'follow_up_settle_failed')"),
+                [("follow_up_settle_failed",)])
+            self.assertEqual(
+                self.follow_ups_by_id()[ledger_id].state, "being_fixed")
 
-        self.assertNotEqual(self.git("rev-parse", "main"), before_main, out)
-        [(fix_run, status, phase, outcome)] = self.read(
-            "SELECT r.id, t.status, r.phase, r.outcome FROM tickets t"
-            " JOIN runs r ON r.id = t.lastRunId"
-            f" WHERE t.linearIdentifier = '{fix_key}'")
-        self.assertEqual((status, phase, outcome),
-                         ("blocked_on_operator", "blocked_on_operator", None))
-        self.assertEqual(self.read(
-            f"SELECT kind FROM runEvents WHERE runId = {fix_run}"
-            " AND kind IN ('crash', 'follow_up_settle_failed')"),
-            [("follow_up_settle_failed",)])
+            supervisor.supervise_pass(
+                self.project, 1234, 1_000, now=2_000, out=io.StringIO())
+            self.assertEqual(
+                self.follow_ups_by_id()[ledger_id].state, "being_fixed")
+
+            supervisor.supervise_pass(
+                self.project, 1234, 1_000, now=3_000, out=io.StringIO())
+            supervisor.supervise_pass(
+                self.project, 1234, 1_000, now=4_000, out=io.StringIO())
+
+        self.assertEqual(attempts, 3)
+        by_id = self.follow_ups_by_id()
+        self.assertEqual((by_id[ledger_id].state,
+                          by_id[ledger_id].addressed_by,
+                          by_id[ledger_id].being_fixed_by),
+                         ("addressed", fix_key, None))
+        self.assertEqual((by_id[contradiction_ledger].state,
+                          by_id[contradiction_ledger].being_fixed_by),
+                         ("being_fixed", contradiction_key))
+        self.assertEqual(
+            len([e for e in events(self.conn, self.run_id,
+                                   "follow_up_addressed")
+                 if e["id"] == ledger_id]),
+            1)
 
     def test_duplicate_identifier_prefers_verified_issue_id_row(self):
         self.mirror_ticket("lin-stale-merged", "KO-55", status="merged")

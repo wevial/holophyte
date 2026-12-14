@@ -455,6 +455,17 @@ def reconcile_board_closes(conn, project, provider, target, now, out,
             asked[project] = previous
 
 
+def reconcile_merged_links(conn, project, out):
+    from holophyte.host.reconcile import _settle_merged_park_links
+
+    try:
+        with contextlib.redirect_stdout(out):
+            _settle_merged_park_links(conn, project)
+    except Exception as e:
+        print(f"[holo2] merged-park linked follow-ups could not be settled"
+              f" ({e}); a later pass tries again", file=out)
+
+
 def reconcile_linked_cancellations(conn, project, provider, target, now, out,
                                    board_ask_ms, asked):
     from holophyte.host.reconcile import _reconcile_linked_cancellations
@@ -497,6 +508,7 @@ def reconcile_parked_pull_requests(target, conn, now, provider=None, out=None,
     for project, admission in conn.execute(
             "SELECT id, admission FROM projects"
             " WHERE admission IN ('enabled', 'held') ORDER BY id"):
+        reconcile_merged_links(conn, project, out)
         if provider is not None and not linear_budget_low(now, out):
             observe_board(target, conn, project, provider, now, out,
                           memory.states_asked, knobs.board_ask_ms)

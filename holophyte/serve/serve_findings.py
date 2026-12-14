@@ -253,26 +253,41 @@ def _finding_error(follow_up_id, error):
     return 400, {"error": str(error)}
 
 
+def _preflight_call(path, follow_up_id, check):
+    conn = _open_preflight(path)
+    try:
+        return check(conn), None
+    except (FollowUpNotFound, AddressRefused, ValueError) as failed:
+        return None, _finding_error(follow_up_id, failed)
+    finally:
+        conn.close()
+
+
 def _run_finding_action(project, follow_up_id, preflight, apply, detail, *,
-                        board_check=None, prepare=None):
+                        board_check=None, post_board_check=None, prepare=None):
     if not project.store_path.exists():
         return 503, no_store(project)
     board = board_for(project) if board_check is not None else None
     live_board = isinstance(board, LinearBoard)
     team = board.team if live_board else None
     linear_project = board.project_id if live_board else None
-    conn = _open_preflight(project.store_path)
-    try:
-        checked = preflight(conn, team, linear_project)
-    except (FollowUpNotFound, AddressRefused, ValueError) as failed:
-        return _finding_error(follow_up_id, failed)
-    finally:
-        conn.close()
+    checked, failure = _preflight_call(
+        project.store_path, follow_up_id,
+        lambda conn: preflight(conn, team, linear_project))
+    if failure is not None:
+        return failure
     issue_id = None
     if live_board:
         failure, issue_id = board_check(project, board, checked)
         if failure is not None:
             return failure
+        if post_board_check is not None:
+            _, failure = _preflight_call(
+                project.store_path, follow_up_id,
+                lambda conn: post_board_check(
+                    conn, team, linear_project, issue_id))
+            if failure is not None:
+                return failure
     conn = open_store(project if prepare is None else prepare())
     try:
         row = apply(conn, team, linear_project, issue_id)
@@ -329,6 +344,10 @@ def link_finding_action(project, body, *, prepare=None):
         lambda row: f"follow-up {row.id} linked to {row.being_fixed_by}",
         board_check=lambda p, b, origin: _verify_on_board(
             p, b, key, open_only=True, origin=origin),
+        post_board_check=lambda conn, team, linear_project, issue_id: (
+            _check_linkable(
+                conn, follow_up_id, key, verified_team=team,
+                verified_project=linear_project, ticket_issue_id=issue_id)),
         prepare=prepare)
 
 

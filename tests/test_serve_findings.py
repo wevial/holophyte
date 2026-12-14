@@ -838,6 +838,43 @@ class FindingsLinkActionTests(_FindingsActionCase):
         self.assertEqual((body["state"], body["being_fixed_by"]),
                          ("being_fixed", "KO-77"))
 
+    def test_post_link_refuses_locally_merged_linear_issue_without_migrating(self):
+        rows = self.seed_follow_ups()
+        merged_id = store.tickets.mirror_ticket(
+            self.conn, self.project_id, linear_issue_id="lin-77",
+            linear_identifier="KO-77", title="locally merged issue",
+            acceptance_criteria=["Given x, then y"],
+            verification_commands=["echo ok"], time_box_ms=25 * MIN)
+        store.tickets.transition(self.conn, merged_id, "in_flight")
+        store.tickets.transition(self.conn, merged_id, "merged")
+        self.conn.execute("PRAGMA user_version = 74")
+        self.conn.commit()
+        (migrates_before,) = self.conn.execute(
+            "SELECT COUNT(*) FROM interventions WHERE action = 'migrate'"
+        ).fetchone()
+        before = list(self.conn.iterdump())
+        self.start_with_actions('[board]\nproject_id = "proj-1"\nteam = "team-1"\n')
+        issues = {
+            "issue-1": {"id": "issue-1", "identifier": "KO-1",
+                        "project": {"id": "proj-1"}},
+            "KO-77": {"id": "lin-77", "identifier": "KO-77",
+                      "project": {"id": "proj-1"}, "archivedAt": None,
+                      "state": {"type": "started"}},
+        }
+
+        with patch.object(linear_provider, "_gql", self.linear_gql(issues)):
+            code, _, body = self.post_link(
+                {"id": rows["ledger"], "key": "KO-77"})
+
+        self.assertEqual(code, 409)
+        self.assertEqual(body["state"], "merged")
+        self.assertEqual(
+            self.conn.execute("PRAGMA user_version").fetchone(), (74,))
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM interventions WHERE action = 'migrate'"
+        ).fetchone(), (migrates_before,))
+        self.assertEqual(list(self.conn.iterdump()), before)
+
 
 if __name__ == "__main__":
     unittest.main()

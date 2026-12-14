@@ -28,16 +28,44 @@ RECONCILE_TRIGGER = {"completed": "linear_completed",
                      "canceled": "linear_cancelled"}
 
 
+def _settle_merged_park_links(conn, project):
+    links = store.follow_ups.linked_tickets(conn, project)
+    if not links:
+        return []
+    parked = conn.execute(
+        "SELECT r.id, t.linearIdentifier, t.linearIssueId"
+        " FROM tickets t JOIN runs r ON r.id = t.lastRunId"
+        " WHERE t.projectId = ? AND r.endedAt IS NULL"
+        " AND r.phase = 'blocked_on_operator'"
+        " AND r.parkKind IS NOT 'contradiction'"
+        " ORDER BY r.id",
+        (project,)).fetchall()
+    settled = []
+    for run_id, key, issue_id in parked:
+        if not any(store.follow_ups._matches_ticket(
+                linked_key, linked_issue_id, key, issue_id)
+                for linked_key, linked_issue_id in links):
+            continue
+        done = store.follow_ups.settle_linked_follow_ups(conn, run_id)
+        if done:
+            print(f"[holo2] settled {len(done)} linked follow-up(s) for"
+                  f" merged-parked {key} (run {run_id})")
+            settled.extend(done)
+    return settled
+
+
 def _reconcile_at_startup(target, conn, project, provider):
     from holophyte.admission import held_line
     if held_line(conn, project):
         return
+    _settle_merged_park_links(conn, project)
     # GitHub first: a board Done must not walk a merged ticket past its parked run.
     _reconcile_pull_requests(target, conn, project, provider)
     _reconcile_mirror(conn, project, provider, target)
 
 
 def _reconcile_mirror(conn, project, provider, target=None):
+    _settle_merged_park_links(conn, project)
     refresh_board_states(conn, project, provider)
     open_tickets = store.read.open_tickets(conn, project)
     parked, tickets = _partition_reconcile_tickets(conn, open_tickets)
@@ -62,6 +90,7 @@ def _reconcile_mirror(conn, project, provider, target=None):
 
 
 def _reconcile_linked_cancellations(conn, project, provider, target=None):
+    _settle_merged_park_links(conn, project)
     links = store.follow_ups.linked_tickets(conn, project)
     if not links:
         return
