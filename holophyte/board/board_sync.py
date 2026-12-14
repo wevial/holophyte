@@ -84,10 +84,11 @@ def _verified_answer(board, ticket, answers, out):
     return answer
 
 
-def _pr_allows_cancel(target, conn, project, key, run_id, out):
+def _pr_allows_cancel(target, conn, project, board, key, run_id, out):
     from holophyte.host.reconcile import _active_pr_allows_cancel
     with contextlib.redirect_stdout(out):
-        return _active_pr_allows_cancel(target, conn, project, key, run_id)
+        return _active_pr_allows_cancel(
+            target, conn, project, key, run_id, provider=board)
 
 
 def _apply(target, conn, project, board, tickets, answers, now, out, ask_ms):
@@ -97,9 +98,11 @@ def _apply(target, conn, project, board, tickets, answers, now, out, ask_ms):
         if answer is None:
             continue
         send, run = _record(conn, ticket, answer, now, out, ask_ms)
-        if run is not None and _pr_allows_cancel(
-                target, conn, project, ticket.linearIdentifier, run, out):
-            _abort_canceled(target, conn, board, ticket, run, out)
+        if run is not None:
+            if _pr_allows_cancel(
+                    target, conn, project, board,
+                    ticket.linearIdentifier, run, out):
+                _abort_canceled(target, conn, board, ticket, run, out)
             send = _rederive(conn, ticket.id, answer, now)
         if send is not None:
             sends.append((ticket.id, ticket.linearIdentifier, *send))

@@ -14,52 +14,28 @@ from holophyte.board.projection import (
     refresh_board_states,
     release_lease_label,
 )
-from holophyte.board.provider import GONE, LinearBoard
+from holophyte.board.provider import LinearBoard
 from holophyte.config.config_tables import merge_config
 from holophyte.config.project import worktree_path
 from holophyte.host import ci_wake
+from holophyte.host.reconcile_links import (
+    RECONCILED_STATUS,
+    _canceled_links,
+    _linear_canceled_links,
+    _linear_reconcile_states,
+    _mark_canceled_mirrors,
+    _native_canceled_links,
+    _native_reconcile_states,
+    _settle_merged_links,
+    _ticket_merged_or_active,
+)
 from holophyte.pr import pr_activity, pr_status
 from holophyte.revert.close import close_reverted
 from holophyte.review.findings import refresh_findings
 from holophyte.story import story_claim
 
-RECONCILED_STATUS = {"completed": "merged", "canceled": "abandoned"}
 RECONCILE_TRIGGER = {"completed": "linear_completed",
                      "canceled": "linear_cancelled"}
-
-
-_MERGED_RUN_SQL = (
-    "(r.outcome = 'merged'"
-    " AND NOT EXISTS (SELECT 1 FROM runEvents e"
-    "                 WHERE e.runId = r.id AND e.kind = 'reverted'))"
-    " OR (r.id = t.lastRunId AND r.endedAt IS NULL"
-    "     AND r.phase = 'blocked_on_operator'"
-    "     AND r.parkKind IS NOT 'contradiction')"
-)
-
-
-def _settle_merged_links(conn, project):
-    links = store.follow_ups.linked_tickets(conn, project)
-    if not links:
-        return []
-    merged = conn.execute(
-        "SELECT MAX(r.id), t.linearIdentifier, t.linearIssueId"
-        " FROM tickets t JOIN runs r ON r.ticketId = t.id"
-        f" WHERE t.projectId = ? AND ({_MERGED_RUN_SQL})"
-        " GROUP BY t.id ORDER BY MAX(r.id)",
-        (project,)).fetchall()
-    settled = []
-    for run_id, key, issue_id in merged:
-        if not any(store.follow_ups._matches_ticket(
-                linked_key, linked_issue_id, key, issue_id)
-                for linked_key, linked_issue_id in links):
-            continue
-        done = store.follow_ups.settle_linked_follow_ups(conn, run_id)
-        if done:
-            print(f"[holo2] settled {len(done)} linked follow-up(s) for"
-                  f" merged {key} (run {run_id})")
-            settled.extend(done)
-    return settled
 
 
 def _reconcile_at_startup(target, conn, project, provider):
@@ -145,62 +121,6 @@ def _ask_closed_identifiers(provider, identifiers):
         return None
 
 
-def _ask_linear_states(provider, identifiers):
-    deadline.check("the board's closed identifiers")
-    try:
-        return provider.states(identifiers)
-    except Exception as e:
-        print(f"[holo2] reconcile skipped: the board could not be asked which"
-              f" mirrored tickets it has closed ({e})")
-        return None
-
-
-def _issue_state_cached(provider, issue_id, key, cache):
-    if issue_id not in cache:
-        try:
-            cache[issue_id] = provider.issue_state(issue_id)
-        except Exception as e:
-            print(f"[holo2] linked finding reconcile skipped {key}: {e}")
-            return None
-    return cache[issue_id]
-
-
-def _linear_ticket_state(provider, answers, ticket, cache):
-    answer = answers.get(ticket.linearIdentifier) or {}
-    state = answer.get("state")
-    if state not in RECONCILED_STATUS:
-        return None
-    if ticket.linearIssueId is None or answer.get("id") == ticket.linearIssueId:
-        return state
-    resolved = _issue_state_cached(
-        provider, ticket.linearIssueId, ticket.linearIdentifier, cache)
-    return resolved if resolved in RECONCILED_STATUS else None
-
-
-def _linear_reconcile_states(provider, open_tickets, parked, tickets, links):
-    ask = list(dict.fromkeys([
-        *(t.linearIdentifier for t in parked),
-        *(t.linearIdentifier for t in tickets),
-        *(key for key, _ in links),
-    ]))
-    if not ask:
-        return {}, []
-    answers = _ask_linear_states(provider, ask)
-    if answers is None:
-        return None, []
-    cache = {}
-    closed = {}
-    for ticket in (*parked, *tickets):
-        state = _linear_ticket_state(provider, answers, ticket, cache)
-        if state is not None:
-            closed[ticket.id] = (state, ticket.linearIssueId)
-    canceled_links = _linear_canceled_from_answers(
-        provider, links, answers, cache)
-    if canceled_links:
-        _mark_canceled_mirrors(open_tickets, canceled_links, closed)
-    return closed, canceled_links
-
-
 def _verified_board(provider):
     return (isinstance(provider, LinearBoard)
             or getattr(provider, "native", False) is True)
@@ -263,86 +183,6 @@ def _reconcile_unparked(target, conn, project, tickets, closed):
             _retire_abandoned(target, conn, now)
 
 
-def _canceled_links(links, closed):
-    if not links or closed is None:
-        return []
-    return [(key, issue_id) for key, issue_id in links
-            if closed.get(key) == "canceled"]
-
-
-def _native_ticket_state(conn, ticket_id):
-    row = conn.execute(
-        "SELECT status, boardColumn FROM tickets WHERE id = ?",
-        (ticket_id,)).fetchone()
-    if row is None:
-        return None
-    if row[0] == "merged":
-        return "completed"
-    return "canceled" if row[1] == "canceled" else None
-
-
-def _native_canceled_links(conn, project, links):
-    canceled = []
-    for key, issue_id in links:
-        row = conn.execute(
-            "SELECT status, boardColumn FROM tickets WHERE projectId = ?"
-            " AND ((? IS NOT NULL AND linearIssueId = ?)"
-            "      OR (? IS NULL AND linearIdentifier = ?))",
-            (project, issue_id, issue_id, issue_id, key)).fetchone()
-        if row is not None and row[0] != "merged" and row[1] == "canceled":
-            canceled.append((key, issue_id))
-    return canceled
-
-
-def _native_reconcile_states(conn, project, open_tickets, parked, tickets,
-                             links):
-    closed = {}
-    for ticket in (*parked, *tickets):
-        state = _native_ticket_state(conn, ticket.id)
-        if state is not None:
-            closed[ticket.id] = (state, ticket.linearIssueId)
-    canceled_links = _native_canceled_links(conn, project, links)
-    if canceled_links:
-        _mark_canceled_mirrors(open_tickets, canceled_links, closed)
-    return closed, canceled_links
-
-
-def _linear_canceled_from_answers(provider, links, answers, cache):
-    canceled = []
-    for key, issue_id in links:
-        answer = answers.get(key) or {}
-        state = answer.get("state")
-        if issue_id is not None and (
-                state == GONE or answer.get("id") != issue_id):
-            state = _issue_state_cached(provider, issue_id, key, cache)
-        if state == "canceled":
-            canceled.append((key, issue_id))
-    return canceled
-
-
-def _linear_canceled_links(provider, links):
-    deadline.check("the board's linked ticket states")
-    try:
-        answers = provider.states([key for key, _ in links])
-    except Exception as e:
-        print(f"[holo2] linked finding reconcile skipped: the board could not"
-              f" be asked linked ticket states ({e})")
-        return []
-    return _linear_canceled_from_answers(provider, links, answers, {})
-
-
-def _mark_canceled_mirrors(open_tickets, canceled_links, closed):
-    by_key = {key for key, issue_id in canceled_links if issue_id is None}
-    by_issue = {issue_id for _, issue_id in canceled_links
-                if issue_id is not None}
-    for ticket in open_tickets:
-        if ticket.activeRunId is not None:
-            continue
-        if (ticket.linearIssueId in by_issue
-                or ticket.linearIdentifier in by_key):
-            closed[ticket.id] = ("canceled", ticket.linearIssueId)
-
-
 def _project_target(target, conn, project):
     if target is not None:
         return target
@@ -352,7 +192,8 @@ def _project_target(target, conn, project):
     return None if repo is None else Project.locate(repo[0])
 
 
-def _active_pr_allows_cancel(target, conn, project, key, run_id):
+def _active_pr_allows_cancel(target, conn, project, key, run_id,
+                             provider=None):
     row = conn.execute("SELECT prUrl FROM runs WHERE id = ?",
                        (run_id,)).fetchone()
     pull = None if row is None or not row[0] else pr_status.parse_pr_url(row[0])
@@ -369,7 +210,13 @@ def _active_pr_allows_cancel(target, conn, project, key, run_id):
               f" ({e}); active run {run_id} stays running")
         return False
     GITHUB_BUDGET.remember(status)
-    return not status.merged
+    if status.merged:
+        _land_active_github_merge(
+            target, conn, provider, key, run_id, pull, status)
+        return False
+    now_row = conn.execute("SELECT prUrl FROM runs WHERE id = ?",
+                           (run_id,)).fetchone()
+    return now_row is not None and now_row[0] == pull.url
 
 
 def _abort_canceled_link(target, conn, project, provider, key, run_id):
@@ -386,15 +233,6 @@ def _abort_canceled_link(target, conn, project, provider, key, run_id):
     except ValueError as refused:
         print(f"[holo2] run {run_id} could not be aborted: {note}"
               f" ({refused})")
-
-
-def _ticket_merged_or_active(conn, ticket_id):
-    return conn.execute(
-        "SELECT 1 FROM tickets t WHERE t.id = ?"
-        " AND (t.status = 'merged' OR t.activeRunId IS NOT NULL"
-        f"      OR EXISTS (SELECT 1 FROM runs r WHERE r.ticketId = t.id"
-        f"                 AND ({_MERGED_RUN_SQL})))",
-        (ticket_id,)).fetchone() is not None
 
 
 def _apply_canceled_links(target, conn, project, provider, canceled_links, *,
@@ -417,7 +255,8 @@ def _apply_canceled_links(target, conn, project, provider, canceled_links, *,
             continue
         if active_run_id is not None:
             if not _active_pr_allows_cancel(
-                    target, conn, project, key, active_run_id):
+                    target, conn, project, key, active_run_id,
+                    provider=provider):
                 continue
             _abort_canceled_link(
                 target, conn, project, provider, key, active_run_id)
@@ -466,60 +305,85 @@ def _parked_is_canceled(ticket, canceled, seen_state, issue_id=None, *,
             and ticket.boardState == seen_state)
 
 
+def _cancel_target_moved(checked, run_id, url, parked):
+    if checked:
+        return [run_id, url] != checked
+    return parked and pr_status.parse_pr_url(url) is not None
+
+
+def _commit_canceled_parked(conn, ticket_id, ticket, canceled, seen_state,
+                            issue_id, verified, checked):
+    if (not _parked_is_canceled(ticket, canceled, seen_state, issue_id,
+                                verified=verified)
+            or ticket.status != "blocked_on_operator"
+            or ticket.activeRunId is not None):
+        return "stop", None
+    identifier, run_id = ticket.linearIdentifier, ticket.lastRunId
+    url = _parked_pull_request(conn, ticket_id)
+    parked = _parked_phase(conn, run_id) is not None
+    if _cancel_target_moved(checked, run_id, url, parked):
+        return "retry", None
+    if parked:
+        store.record_intervention(
+            conn, run_id, "close_out",
+            f"{identifier} canceled on the board; run {run_id} ended"
+            f" abandoned and {url} left open",
+            source="supervisor", trigger="linear_cancelled")
+        store.release(conn, run_id, "abandoned",
+                      f"canceled on the board; pull request {url} left"
+                      " open")
+    else:
+        store.record_intervention(
+            conn, run_id, "reconcile",
+            f"Linear holds {identifier} canceled; mirror walked"
+            " blocked_on_operator -> abandoned",
+            source="supervisor", trigger="linear_cancelled")
+    (project_id,) = conn.execute(
+        "SELECT projectId FROM tickets WHERE id = ?",
+        (ticket_id,)).fetchone()
+    _close_mirror_ticket(conn, project_id, ticket_id, identifier,
+                         issue_id or ticket.linearIssueId, "abandoned")
+    return "closed", (identifier, run_id, url, parked)
+
+
 def _close_canceled(target, conn, provider, ticket_id, *, canceled=False,
                     issue_id=None, verified=False):
-    before = store.read.ticket_by_id(conn, ticket_id)
-    seen_state = None if before is None else before.boardState
-    # Asked again first: a merge since this pass's read must land with its sha.
-    verdict = _ask_before_cancel(
-        target, conn, provider, ticket_id, canceled=canceled,
-        verified=verified)
-    if verdict != "cancel":
-        return verdict == "landed"
-    with store.transaction(conn):
-        ticket = store.read.ticket_by_id(conn, ticket_id)
-        if not _parked_is_canceled(ticket, canceled, seen_state, issue_id,
-                                   verified=verified) \
-                or ticket.status != "blocked_on_operator" \
-                or ticket.activeRunId is not None:
+    for _ in range(3):
+        before = store.read.ticket_by_id(conn, ticket_id)
+        seen_state = None if before is None else before.boardState
+        checked = []
+        # Asked again first: a merge since this pass's read must land with its sha.
+        verdict = _ask_before_cancel(
+            target, conn, provider, ticket_id, canceled=canceled,
+            verified=verified, checked=checked)
+        if verdict == "retry":
+            continue
+        if verdict != "cancel":
+            return verdict == "landed"
+        with store.transaction(conn):
+            ticket = store.read.ticket_by_id(conn, ticket_id)
+            outcome, closed = _commit_canceled_parked(
+                conn, ticket_id, ticket, canceled, seen_state, issue_id,
+                verified, checked)
+        if outcome == "retry":
+            continue
+        if outcome != "closed":
             return False
-        identifier, run_id = ticket.linearIdentifier, ticket.lastRunId
-        url = _parked_pull_request(conn, ticket_id)
-        parked = _parked_phase(conn, run_id) is not None
+        identifier, run_id, url, parked = closed
         if parked:
-            store.record_intervention(
-                conn, run_id, "close_out",
-                f"{identifier} canceled on the board; run {run_id} ended"
-                f" abandoned and {url} left open",
-                source="supervisor", trigger="linear_cancelled")
-            store.release(conn, run_id, "abandoned",
-                          f"canceled on the board; pull request {url} left"
-                          " open")
+            if target is not None:
+                release_lease_label(target, conn, ticket_id, provider, run_id)
+            print(f"[holo2] reconciled {identifier}: canceled on the board;"
+                  f" run {run_id} ended abandoned, {url} left open on GitHub")
         else:
-            store.record_intervention(
-                conn, run_id, "reconcile",
-                f"Linear holds {identifier} canceled; mirror walked"
-                " blocked_on_operator -> abandoned",
-                source="supervisor", trigger="linear_cancelled")
-        (project_id,) = conn.execute(
-            "SELECT projectId FROM tickets WHERE id = ?",
-            (ticket_id,)).fetchone()
-        _close_mirror_ticket(conn, project_id, ticket_id, identifier,
-                             issue_id or ticket.linearIssueId, "abandoned")
-    if parked:
-        if target is not None:
-            from holophyte.board.projection import release_lease_label
-            release_lease_label(target, conn, ticket_id, provider, run_id)
-        print(f"[holo2] reconciled {identifier}: canceled on the board; run"
-              f" {run_id} ended abandoned, {url} left open on GitHub")
-    else:
-        print(f"[holo2] reconciled {identifier}: blocked_on_operator ->"
-              " abandoned (canceled on the board)")
-    return True
+            print(f"[holo2] reconciled {identifier}: blocked_on_operator ->"
+                  " abandoned (canceled on the board)")
+        return True
+    return False
 
 
 def _ask_before_cancel(target, conn, provider, ticket_id, *, canceled=False,
-                       verified=False):
+                       verified=False, checked=None):
     ticket = next((t for t in store.read.blocked_tickets(conn)
                    if t.id == ticket_id), None)
     if (ticket is None
@@ -531,6 +395,8 @@ def _ask_before_cancel(target, conn, provider, ticket_id, *, canceled=False,
     pull = pr_status.parse_pr_url(ticket.prUrl)
     if pull is None:
         return "cancel"
+    if checked is not None:
+        checked[:] = [ticket.runId, pull.url]
     if target is None or _budget_low():
         return "wait"
     try:
@@ -541,8 +407,10 @@ def _ask_before_cancel(target, conn, provider, ticket_id, *, canceled=False,
         return "wait"
     GITHUB_BUDGET.remember(status)
     if status.merged:
-        _land_github_merge(target, conn, provider, ticket, pull, status)
-        return "landed"
+        return ("landed"
+                if _land_github_merge(target, conn, provider, ticket, pull,
+                                      status)
+                else "retry")
     if status.closed:
         _note_closed_pr(target, conn, provider, ticket, pull, status)
     return "cancel"
@@ -886,7 +754,7 @@ def _rebabysit(conn, ticket, pull, status, poll_ms, reason=None,
 
 
 def _parked_phase(conn, run_id):
-    row = conn.execute("SELECT branch, phase FROM runs WHERE id = ?",
+    row = conn.execute("SELECT branch, phase, prUrl FROM runs WHERE id = ?",
                        (run_id,)).fetchone()
     if row is None or row[1] != "awaiting_merge_approval":
         return None
@@ -901,6 +769,94 @@ def _parked_pull_request(conn, ticket_id):
     return None if row is None else row[0]
 
 
+def _finish_github_merge(target, conn, provider, ticket_id, identifier, run_id,
+                         branch, pull, status, *, active=False):
+    who = status.merged_by or "someone"
+    sha = status.merge_sha
+    short = sha[:12] if sha else "an unrecorded sha"
+    mirror_push(conn, ticket_id, provider)
+    close_reverted(conn, run_id, provider)
+    if active:
+        release_lease_label(target, conn, ticket_id, provider, run_id)
+    else:
+        from holophyte.babysit.queue_eject import unlabel_ended_run
+        unlabel_ended_run(target, conn, run_id)
+    cleanup = "no local branch recorded"
+    if branch:
+        from holophyte.loop.stop import worker_gone
+        if not active or worker_gone(conn, run_id):
+            from holophyte.loop.task_worktree import retire_merged_worktree
+            kept = retire_merged_worktree(
+                target, conn, run_id, identifier, branch)
+            cleanup = (f"branch {branch} kept locally: {kept}" if kept
+                       else f"branch {branch} deleted locally")
+        else:
+            cleanup = f"branch {branch} kept locally while worker exits"
+    ledger(conn, run_id, identifier, "merge",
+           f"MERGED through {pull.url} as {sha} by {who} on GitHub ({cleanup};"
+           " local main not moved).", provider)
+    refresh_findings(target, conn)
+    print(f"[holo2] {identifier}: {pull.url} was merged on GitHub by {who}"
+          f" as {short}; run {run_id} closed out as merged")
+
+
+def _walk_phase_for_merge(conn, run_id, phase):
+    if "done" in store.RUN_PHASE_TRANSITIONS.get(phase, ()):
+        return
+    frontier, seen = [(phase, ())], {phase}
+    while frontier:
+        cur, path = frontier.pop(0)
+        for nxt in sorted(store.RUN_PHASE_TRANSITIONS.get(cur, ())):
+            if nxt in ("failed", "killed", "rejected", "paused"):
+                continue
+            if nxt == "done":
+                for step in path:
+                    store.set_phase(conn, run_id, step,
+                                    "closing out GitHub-merged pull request")
+                return
+            if nxt not in seen:
+                seen.add(nxt)
+                frontier.append((nxt, (*path, nxt)))
+
+
+def _land_active_github_merge(target, conn, provider, key, run_id, pull,
+                              status):
+    who = status.merged_by or "someone"
+    sha = status.merge_sha
+    short = sha[:12] if sha else "an unrecorded sha"
+    with store.transaction(conn):
+        row = conn.execute(
+            "SELECT ticketId, branch, prUrl, endedAt, phase FROM runs"
+            " WHERE id = ?", (run_id,)).fetchone()
+        if row is None or row[3] is not None or row[2] != pull.url:
+            return False
+        ticket_id, branch, _, _, phase = row
+        now = store.read.ticket_by_id(conn, ticket_id)
+        was_parked = (now is not None and now.activeRunId is None
+                      and now.lastRunId == run_id
+                      and now.status == "blocked_on_operator"
+                      and phase == "awaiting_merge_approval")
+        if (now is None or now.status in ("merged", "abandoned")
+                or (now.activeRunId != run_id and not was_parked)):
+            print(f"[holo2] {key}: {pull.url} is merged on GitHub but"
+                  " the ticket moved while it was asked; left alone")
+            return False
+        identifier = now.linearIdentifier
+        store.record_pr_seen(conn, run_id, _seen(status))
+        store.record_intervention(
+            conn, run_id, "close_out",
+            f"{pull.url} merged on GitHub by {who} as {short}; the run is"
+            " closed out as merged", source="supervisor", trigger="manual")
+        _walk_phase_for_merge(conn, run_id, phase)
+        store.release(conn, run_id, "merged", merge_sha=sha)
+        store.set_question(conn, ticket_id, None)
+        store.tickets.walk_ticket(conn, ticket_id, "merged")
+        store.follow_ups.settle_linked_follow_ups(conn, run_id)
+    _finish_github_merge(target, conn, provider, ticket_id, identifier, run_id,
+                         branch, pull, status, active=not was_parked)
+    return True
+
+
 def _land_github_merge(target, conn, provider, ticket, pull, status):
     identifier, run_id = ticket.linearIdentifier, ticket.runId
     who = status.merged_by or "someone"
@@ -911,10 +867,10 @@ def _land_github_merge(target, conn, provider, ticket, pull, status):
         parked = _parked_phase(conn, run_id)
         if now is None or now.status != "blocked_on_operator" \
                 or now.activeRunId is not None or now.lastRunId != run_id \
-                or parked is None:
+                or parked is None or parked[2] != pull.url:
             print(f"[holo2] {identifier}: {pull.url} is merged on GitHub but"
                   " the ticket moved while it was asked; left alone")
-            return
+            return False
         store.record_pr_seen(conn, run_id, _seen(status))
         branch = parked[0]
         store.record_intervention(
@@ -926,38 +882,25 @@ def _land_github_merge(target, conn, provider, ticket, pull, status):
         store.set_question(conn, ticket.id, None)
         store.tickets.walk_ticket(conn, ticket.id, "merged")
         store.follow_ups.settle_linked_follow_ups(conn, run_id)
-    mirror_push(conn, ticket.id, provider)
-    close_reverted(conn, run_id, provider)
-    from holophyte.babysit.queue_eject import unlabel_ended_run
-    unlabel_ended_run(target, conn, run_id)
-    cleanup = "no local branch recorded"
-    if branch:
-        from holophyte.loop.task_worktree import retire_merged_worktree
-        kept = retire_merged_worktree(target, conn, run_id, identifier, branch)
-        cleanup = (f"branch {branch} kept locally: {kept}" if kept
-                   else f"branch {branch} deleted locally")
-    ledger(conn, run_id, identifier, "merge",
-           f"MERGED through {pull.url} as {sha} by {who} on GitHub ({cleanup};"
-           " local main not moved).", provider)
-    refresh_findings(target, conn)
-    print(f"[holo2] {identifier}: {pull.url} was merged on GitHub by {who}"
-          f" as {short}; run {run_id} closed out as merged")
+    _finish_github_merge(target, conn, provider, ticket.id, identifier, run_id,
+                         branch, pull, status)
+    return True
 
 
 def _note_closed_pr(target, conn, provider, ticket, pull, status):
     with store.transaction(conn):
         current = store.read.ticket_by_id(conn, ticket.id)
+        parked = _parked_phase(conn, ticket.runId)
         if current is None or current.status != "blocked_on_operator" \
                 or current.lastRunId != ticket.runId \
                 or current.activeRunId is not None \
-                or _parked_phase(conn, ticket.runId) is None:
+                or parked is None or parked[2] != pull.url:
             return
         branch, sha = conn.execute(
             "SELECT branch, candidateSha FROM runs WHERE id = ?",
             (ticket.runId,)).fetchone()
         store.record_pr_seen(conn, ticket.runId, _seen(status))
         _reject_pr(conn, ticket.runId, pull, status.closed_by, branch, sha)
-    from holophyte.board.projection import release_lease_label
     release_lease_label(target, conn, ticket.id, provider, ticket.runId)
 
 

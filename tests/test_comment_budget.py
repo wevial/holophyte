@@ -167,6 +167,7 @@ PINNED = {
     "holophyte/host/ci_wake.py": 0,
     "holophyte/host/host_health.py": 4,
     "holophyte/host/reconcile.py": 13,
+    "holophyte/host/reconcile_links.py": 0,
     "holophyte/host/registry.py": 8,
     "holophyte/host/startup.py": 0,
     "holophyte/host/supervisor.py": 19,

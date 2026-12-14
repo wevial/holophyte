@@ -584,16 +584,31 @@ def _gate_checks(project, conn, run_id, provider, task_id, branch, wt,
                       f"; {summary}")
 
 
+def _native_run_state(conn, run_id):
+    row = conn.execute(
+        "SELECT t.status, t.boardColumn FROM runs r"
+        " JOIN tickets t ON t.id = r.ticketId WHERE r.id = ?",
+        (run_id,)).fetchone()
+    if row is None:
+        return None
+    if row[0] == "merged":
+        return "completed"
+    return "canceled" if row[1] == "canceled" else "open"
+
+
 def _end_if_canceled(conn, run_id, provider, task_id, issue_id=None):
     """A raise or any answer but canceled is no evidence; the gate goes on."""
     if conn is None or run_id is None:
         return
     try:
-        answer = provider.states([task_id]).get(task_id)
-        state = answer["state"] if answer else None
-        if (issue_id is not None and isinstance(provider, LinearBoard)
-                and (state == GONE or (answer or {}).get("id") != issue_id)):
-            state = provider.issue_state(issue_id)
+        if getattr(provider, "native", False) is True:
+            state = _native_run_state(conn, run_id)
+        else:
+            answer = provider.states([task_id]).get(task_id)
+            state = answer["state"] if answer else None
+            if (issue_id is not None and isinstance(provider, LinearBoard)
+                    and (state == GONE or (answer or {}).get("id") != issue_id)):
+                state = provider.issue_state(issue_id)
     except Exception as e:  # noqa: BLE001 - no evidence, never the gate
         warn_on_run(conn, run_id, f"could not ask the board whether {task_id}"
                                   f" was canceled ({e}); the gate goes on")

@@ -1409,22 +1409,32 @@ class LinkFollowUpTests(_FollowUpCliCase):
                 self.project, self.conn, 11_000, provider=board,
                 out=io.StringIO(), memory=supervisor.fresh_memory())
         self.assertFalse(abort_requested(self.conn, fix_run))
+        self.assertEqual(self.read(
+            f"SELECT outcome, mergeSha FROM runs WHERE id = {fix_run}"),
+            [("merged", "f" * 40)])
         row = self.follow_ups_by_id()[ledger_id]
-        self.assertEqual((row.state, row.being_fixed_by),
-                         ("being_fixed", "KO-94"))
+        self.assertEqual((row.state, row.addressed_by, row.being_fixed_by),
+                         ("addressed", "KO-94", None))
 
+        open_id = self.mirror_open("lin-940", "KO-940", "open active pr")
+        open_ledger = self.add_follow_up("guardrail", "Open PR cancels",
+                                         settle_as="ledger")
+        store.follow_ups.link_follow_up(self.conn, open_ledger, "KO-940")
+        store.tickets.transition(self.conn, open_id, "in_flight")
+        open_run = store.claim(self.conn, self.project_id, open_id, now=11_500)
+        store.set_pull_request(self.conn, open_run, URL, "c" * 40)
         still_open = PullStatus(merged=False, closed=False)
         with (patch.object(linear_provider, "_gql",
-                           self.canceled_gql("KO-94", "lin-94")),
+                           self.canceled_gql("KO-940", "lin-940")),
               patch("holophyte.pr.pr_status.pull_status",
                     return_value=still_open)):
             supervisor.reconcile_parked_pull_requests(
                 self.project, self.conn, 12_000, provider=board,
                 out=io.StringIO(), memory=supervisor.fresh_memory())
-        self.assertTrue(abort_requested(self.conn, fix_run))
+        self.assertTrue(abort_requested(self.conn, open_run))
         with self.assertRaises(Aborted):
-            stop_if_requested(self.conn, fix_run, "working")
-        row = self.follow_ups_by_id()[ledger_id]
+            stop_if_requested(self.conn, open_run, "working")
+        row = self.follow_ups_by_id()[open_ledger]
         self.assertEqual((row.state, row.being_fixed_by), ("ledger", None))
 
     def test_active_mirror_mode_run_canceled_aborts_and_unlinks_finding(self):
