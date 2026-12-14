@@ -602,8 +602,7 @@ def states(identifiers, label=None):
         column = _column(state.get("type"), node.get("archivedAt"),
                          label_names(node), label)
         entry = {
-            "state": {None: "completed", "canceled": "canceled"}.get(
-                column, "open"),
+            "state": _issue_lifecycle(node),
             "name": state.get("name"), "column": column}
         if node.get("id") is not None:
             entry["id"] = node["id"]
@@ -716,10 +715,10 @@ def _lookup_issue(query, ref):
 
 def _issue_lifecycle(issue):
     state_type = (issue.get("state") or {}).get("type")
-    if issue.get("archivedAt") or state_type == "canceled":
-        return "canceled"
     if state_type == "completed":
         return "completed"
+    if state_type == "canceled" or issue.get("archivedAt"):
+        return "canceled"
     return "open"
 
 

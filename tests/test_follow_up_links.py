@@ -16,6 +16,7 @@ from fake_agent import APPROVE, Commit  # noqa: E402
 from phase_fixture import advance_phase, finish_run, park_run  # noqa: E402
 from test_follow_ups import NATIVE, URL, _FollowUpCliCase, events  # noqa: E402
 
+import holophyte.board.board_sync as board_sync  # noqa: E402
 import holophyte.board.linear_provider as linear_provider  # noqa: E402
 import holophyte.host.reconcile as reconcile  # noqa: E402
 import holophyte.host.supervisor as supervisor  # noqa: E402
@@ -25,6 +26,7 @@ import holophyte.loop.merge_gate as merge_gate  # noqa: E402
 import store  # noqa: E402
 import store.follow_ups  # noqa: E402
 import store.tickets  # noqa: E402
+from holophyte.board.projection import release_run  # noqa: E402
 from holophyte.board.provider import LinearBoard  # noqa: E402
 from holophyte.config.config_tables import board_config  # noqa: E402
 from holophyte.loop.follow_ups import settle  # noqa: E402
@@ -632,6 +634,286 @@ class FollowUpLinkBoundaryTests(_FollowUpCliCase):
             [("abandoned",)])
         row = self.follow_ups_by_id()[ledger_id]
         self.assertEqual((row.state, row.being_fixed_by), ("ledger", None))
+
+    def test_active_cancel_refused_after_merge_during_pr_read_preserves_link(
+            self):
+        self.project.config_path.write_text(
+            '[board]\nproject_id = "proj-1"\nteam = "native:NAT"\n')
+        self.project._config = None
+        finish_run(self.conn, self.run_id, "merged")
+
+        fix_id = self.mirror_ticket("lin-97", "KO-97")
+        ledger_id = self.add_follow_up(
+            "guardrail", "Merge during PR read keeps link", settle_as="ledger")
+        store.follow_ups.link_follow_up(
+            self.conn, ledger_id, "KO-97",
+            verified_team="native:NAT", ticket_issue_id="lin-97")
+        store.tickets.transition(self.conn, fix_id, "in_flight")
+        fix_run = store.claim(self.conn, self.project_id, fix_id, now=10_000)
+        advance_phase(self.conn, fix_run, "merging")
+        store.set_pull_request(self.conn, fix_run, URL, "b" * 40)
+
+        def merge_during_pr_read(*_args, **_kwargs):
+            release_run(self.conn, fix_run, True, merge_sha="f" * 40)
+            return PullStatus(merged=False, closed=False)
+
+        def canceled_gql(query, variables=None):
+            return {"issues": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [{"id": "lin-97", "identifier": "KO-97",
+                           "archivedAt": None,
+                           "state": {"type": "canceled", "name": "Canceled"},
+                           "labels": {"nodes": []}}],
+            }}
+
+        board = LinearBoard("proj-1", "native:NAT")
+        with (patch.object(linear_provider, "_gql", canceled_gql),
+              patch("holophyte.pr.pr_status.pull_status",
+                    side_effect=merge_during_pr_read)):
+            reconcile._reconcile_linked_cancellations(
+                self.conn, self.project_id, board, self.project)
+
+        before_settle = self.follow_ups_by_id()[ledger_id]
+        self.assertEqual((before_settle.state, before_settle.being_fixed_by),
+                         ("being_fixed", "KO-97"))
+
+        store.follow_ups.settle_linked_follow_ups(self.conn, fix_run)
+        after_settle = self.follow_ups_by_id()[ledger_id]
+        self.assertEqual((after_settle.state,
+                          after_settle.addressed_by,
+                          after_settle.being_fixed_by),
+                         ("addressed", "KO-97", None))
+
+    def test_parked_cached_canceled_does_not_override_open_uuid_answer(self):
+        self.project.config_path.write_text(
+            '[board]\nproject_id = "proj-1"\nteam = "native:NAT"\n')
+        self.project._config = None
+        finish_run(self.conn, self.run_id, "merged")
+
+        parked_ticket = self.mirror_ticket("lin-open-74", "KO-74")
+        store.set_board_state(self.conn, parked_ticket, "Canceled")
+        store.tickets.transition(self.conn, parked_ticket, "in_flight")
+        parked_run = store.claim(
+            self.conn, self.project_id, parked_ticket, now=10_000)
+        store.set_pull_request(self.conn, parked_run, URL, "b" * 40)
+        store.tickets.transition(
+            self.conn, parked_ticket, "blocked_on_operator")
+        store.set_question(self.conn, parked_ticket, "merge?")
+        park_run(self.conn, parked_run, "awaiting_merge_approval", "merge?")
+
+        ledger_id = self.add_follow_up(
+            "guardrail", "Cached Canceled vs fresh open", settle_as="ledger")
+        store.follow_ups.link_follow_up(
+            self.conn, ledger_id, "KO-74",
+            verified_team="native:NAT", ticket_issue_id="lin-open-74")
+
+        by_ref = {
+            "KO-74": {"id": "lin-other-canceled-74", "identifier": "KO-74",
+                      "title": "other 74", "description": "", "estimate": 20,
+                      "archivedAt": None,
+                      "state": {"type": "canceled", "name": "Canceled"},
+                      "labels": {"nodes": []},
+                      "inverseRelations": {"nodes": []}},
+            "lin-open-74": {"id": "lin-open-74", "identifier": "NEW-74",
+                            "project": {"id": "proj-1"}, "archivedAt": None,
+                            "state": {"type": "started", "name": "In Progress"}},
+        }
+
+        def fake_gql(query, variables=None):
+            variables = variables or {}
+            if "numbers" in variables:
+                return {"issues": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [{"id": "lin-other-canceled-74",
+                               "identifier": "KO-74", "archivedAt": None,
+                               "state": {"type": "canceled",
+                                         "name": "Canceled"},
+                               "labels": {"nodes": []}}],
+                }}
+            return {"issue": by_ref.get(variables.get("id"))}
+
+        board = LinearBoard("proj-1", "native:NAT")
+        open_pr = PullStatus(merged=False, closed=False)
+        with (patch.object(linear_provider, "_gql", fake_gql),
+              patch("holophyte.pr.pr_status.pull_status",
+                    return_value=open_pr)):
+            reconcile._reconcile_mirror(
+                self.conn, self.project_id, board, self.project)
+
+        self.assertEqual(self.read(
+            f"SELECT status FROM tickets WHERE id = {parked_ticket}"),
+            [("blocked_on_operator",)])
+        self.assertEqual(self.read(
+            f"SELECT phase, outcome FROM runs WHERE id = {parked_run}"),
+            [("awaiting_merge_approval", None)])
+        row = self.follow_ups_by_id()[ledger_id]
+        self.assertEqual((row.state, row.being_fixed_by),
+                         ("being_fixed", "KO-74"))
+
+    def test_store_mode_gone_resolves_uuid_before_retiring_or_pausing(self):
+        self.project.config_path.write_text(
+            '[board]\nmode = "store"\nproject_id = "proj-1"\n'
+            'team = "native:NAT"\n')
+        self.project._config = None
+        finish_run(self.conn, self.run_id, "merged")
+
+        idle_id = self.mirror_ticket("lin-open-81", "OLD-81")
+        live_id = self.mirror_ticket("lin-open-82", "OLD-82")
+        deleted_id = self.mirror_ticket("lin-deleted-83", "DEL-83")
+        store.tickets.transition(self.conn, live_id, "in_flight")
+        live_run = store.claim(self.conn, self.project_id, live_id, now=10_000)
+
+        idle_ledger = self.add_follow_up(
+            "guardrail", "Renamed idle stays open", settle_as="ledger")
+        live_ledger = self.add_follow_up(
+            "guardrail", "Renamed live stays running", settle_as="ledger")
+        store.follow_ups.link_follow_up(self.conn, idle_ledger, "OLD-81")
+        store.follow_ups.link_follow_up(self.conn, live_ledger, "OLD-82")
+
+        by_uuid = {
+            "lin-open-81": {"id": "lin-open-81", "identifier": "NEW-81",
+                            "project": {"id": "proj-1"}, "archivedAt": None,
+                            "state": {"type": "started"}},
+            "lin-open-82": {"id": "lin-open-82", "identifier": "NEW-82",
+                            "project": {"id": "proj-1"}, "archivedAt": None,
+                            "state": {"type": "started"}},
+        }
+
+        def fake_gql(query, variables=None):
+            variables = variables or {}
+            if "numbers" in variables:
+                return {"issues": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [],
+                }}
+            return {"issue": by_uuid.get(variables.get("id"))}
+
+        board = LinearBoard("proj-1", "native:NAT", store_mode=True)
+        asked = {}
+        with patch.object(linear_provider, "_gql", fake_gql):
+            board_sync.observe_board(
+                self.project, self.conn, self.project_id, board,
+                1_000, io.StringIO(), asked, 10_000)
+            board_sync.observe_board(
+                self.project, self.conn, self.project_id, board,
+                12_000, io.StringIO(), asked, 10_000)
+
+        self.assertEqual(self.read(
+            f"SELECT status, goneSince FROM tickets WHERE id = {idle_id}"),
+            [("ready", None)])
+        self.assertEqual(self.read(
+            f"SELECT status, goneSince FROM tickets WHERE id = {live_id}"),
+            [("in_flight", None)])
+        self.assertEqual(self.read(
+            f"SELECT stopRequested FROM runs WHERE id = {live_run}"),
+            [(None,)])
+        self.assertEqual(self.read(
+            f"SELECT status FROM tickets WHERE id = {deleted_id}"),
+            [("abandoned",)])
+        by_id = self.follow_ups_by_id()
+        self.assertEqual((by_id[idle_ledger].state,
+                          by_id[idle_ledger].being_fixed_by),
+                         ("being_fixed", "OLD-81"))
+        self.assertEqual((by_id[live_ledger].state,
+                          by_id[live_ledger].being_fixed_by),
+                         ("being_fixed", "OLD-82"))
+
+    def test_native_board_reconcile_checks_mirror_by_stored_issue_id(self):
+        finish_run(self.conn, self.run_id, "merged")
+
+        open_id = self.mirror_ticket("lin-open-75", "KO-75")
+        canceled_same_key = self.mirror_ticket(
+            "lin-canceled-75", "KO-75", status="abandoned")
+        store.set_board_state(
+            self.conn, canceled_same_key, "Canceled", column="canceled")
+        canceled_own = self.mirror_ticket("lin-canceled-76", "KO-76")
+
+        keep_open = self.add_follow_up(
+            "guardrail", "Native keeps open UUID mirror", settle_as="ledger")
+        keep_unmirrored = self.add_follow_up(
+            "guardrail", "Native keeps unmirrored UUID", settle_as="ledger")
+        drop_canceled = self.add_follow_up(
+            "guardrail", "Native unlinks own canceled UUID", settle_as="ledger")
+        store.follow_ups.link_follow_up(
+            self.conn, keep_open, "KO-75",
+            verified_team="native:NAT", ticket_issue_id="lin-open-75")
+        store.follow_ups.link_follow_up(
+            self.conn, keep_unmirrored, "KO-75",
+            verified_team="native:NAT", ticket_issue_id="lin-unmirrored-75")
+        store.follow_ups.link_follow_up(
+            self.conn, drop_canceled, "KO-76",
+            verified_team="native:NAT", ticket_issue_id="lin-canceled-76")
+        store.set_board_state(
+            self.conn, canceled_own, "Canceled", column="canceled")
+
+        reconcile._reconcile_mirror(
+            self.conn, self.project_id, self.board, self.project)
+        reconcile._reconcile_linked_cancellations(
+            self.conn, self.project_id, self.board, self.project)
+
+        self.assertEqual(self.read(
+            f"SELECT status FROM tickets WHERE id = {open_id}"),
+            [("ready",)])
+        self.assertEqual(self.read(
+            f"SELECT status FROM tickets WHERE id = {canceled_own}"),
+            [("abandoned",)])
+        by_id = self.follow_ups_by_id()
+        self.assertEqual((by_id[keep_open].state,
+                          by_id[keep_open].being_fixed_by),
+                         ("being_fixed", "KO-75"))
+        self.assertEqual((by_id[keep_unmirrored].state,
+                          by_id[keep_unmirrored].being_fixed_by),
+                         ("being_fixed", "KO-75"))
+        self.assertEqual((by_id[drop_canceled].state,
+                          by_id[drop_canceled].being_fixed_by),
+                         ("ledger", None))
+
+    def test_renamed_archived_done_issue_classified_completed_not_canceled(
+            self):
+        self.project.config_path.write_text(
+            '[board]\nproject_id = "proj-1"\nteam = "native:NAT"\n')
+        self.project._config = None
+        finish_run(self.conn, self.run_id, "merged")
+
+        self.mirror_ticket("lin-done-79", "OLD-79")
+        ledger_id = self.add_follow_up(
+            "guardrail", "Archived Done rename keeps link", settle_as="ledger")
+        store.follow_ups.link_follow_up(
+            self.conn, ledger_id, "OLD-79",
+            verified_team="native:NAT", ticket_issue_id="lin-done-79")
+
+        done_node = {
+            "id": "lin-done-79",
+            "identifier": "NEW-79",
+            "project": {"id": "proj-1"},
+            "archivedAt": "2026-12-01T00:00:00Z",
+            "state": {"type": "completed", "name": "Done"},
+            "labels": {"nodes": []},
+        }
+
+        def fake_gql(query, variables=None):
+            variables = variables or {}
+            if "numbers" in variables:
+                nodes = [done_node] if variables.get("key") == "NEW" else []
+                return {"issues": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": nodes,
+                }}
+            if variables.get("id") == "lin-done-79":
+                return {"issue": done_node}
+            return {"issue": None}
+
+        board = LinearBoard("proj-1", "native:NAT")
+        with patch.object(linear_provider, "_gql", fake_gql):
+            self.assertEqual(board.states(["NEW-79"])["NEW-79"]["state"],
+                             "completed")
+            self.assertEqual(board.issue_state("lin-done-79"), "completed")
+            reconcile._reconcile_linked_cancellations(
+                self.conn, self.project_id, board, self.project)
+
+        row = self.follow_ups_by_id()[ledger_id]
+        self.assertEqual((row.state, row.being_fixed_by),
+                         ("being_fixed", "OLD-79"))
 
 
 if __name__ == "__main__":

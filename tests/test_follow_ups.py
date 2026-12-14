@@ -44,7 +44,11 @@ from holophyte.host import reconcile, supervisor  # noqa: E402
 from holophyte.loop import dispatch, merge_gate  # noqa: E402
 from holophyte.loop.follow_ups import capture, settle  # noqa: E402
 from holophyte.loop.runs import open_store  # noqa: E402
-from holophyte.loop.stop import Aborted, abort_requested  # noqa: E402
+from holophyte.loop.stop import (  # noqa: E402
+    Aborted,
+    abort_requested,
+    stop_if_requested,
+)
 from holophyte.pr.pr_status import PullStatus  # noqa: E402
 from holophyte.tickets import ticket_template  # noqa: E402
 from tests.phase_fixture import (  # noqa: E402
@@ -1223,8 +1227,8 @@ class LinkFollowUpTests(_FollowUpCliCase):
 
         self.assertGreaterEqual(len(looked_up), 2)
         self.assertEqual(self.read(
-            f"SELECT status FROM tickets WHERE id = {moved_id}"
-        ), [("abandoned",)])
+            f"SELECT status, goneSince FROM tickets WHERE id = {moved_id}"
+        ), [("ready", None)])
         by_id = self.follow_ups_by_id()
         self.assertEqual((by_id[ledger_id].state,
                           by_id[ledger_id].being_fixed_by),
@@ -1418,6 +1422,8 @@ class LinkFollowUpTests(_FollowUpCliCase):
                 self.project, self.conn, 12_000, provider=board,
                 out=io.StringIO(), memory=supervisor.fresh_memory())
         self.assertTrue(abort_requested(self.conn, fix_run))
+        with self.assertRaises(Aborted):
+            stop_if_requested(self.conn, fix_run, "working")
         row = self.follow_ups_by_id()[ledger_id]
         self.assertEqual((row.state, row.being_fixed_by), ("ledger", None))
 
@@ -1440,6 +1446,8 @@ class LinkFollowUpTests(_FollowUpCliCase):
                 self.project, self.conn, 11_000, provider=board,
                 out=io.StringIO(), memory=supervisor.fresh_memory())
         self.assertTrue(abort_requested(self.conn, fix_run))
+        with self.assertRaises(Aborted):
+            stop_if_requested(self.conn, fix_run, "working")
         row = self.follow_ups_by_id()[ledger_id]
         self.assertEqual((row.state, row.being_fixed_by), ("ledger", None))
 

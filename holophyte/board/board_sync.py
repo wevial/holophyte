@@ -68,13 +68,16 @@ def _verified_answer(board, ticket, answers, out):
     if answer is None:
         return None
     if (isinstance(board, LinearBoard) and ticket.linearIssueId is not None
-            and answer.get("id") not in (None, ticket.linearIssueId)):
+            and (answer.get("state") == GONE
+                 or answer.get("id") not in (None, ticket.linearIssueId))):
         try:
             state = board.issue_state(ticket.linearIssueId)
         except Exception as e:
             print(f"[holo2] {ticket.linearIdentifier} state check skipped"
                   f" ({e}); a later pass asks again", file=out)
             return None
+        if state is None:
+            return {"state": GONE, "name": None, "column": None}
         if state != "canceled":
             return None
         return {"state": "canceled", "name": "Canceled", "column": "canceled"}
