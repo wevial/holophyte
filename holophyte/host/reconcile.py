@@ -28,20 +28,25 @@ RECONCILE_TRIGGER = {"completed": "linear_completed",
                      "canceled": "linear_cancelled"}
 
 
-def _settle_merged_park_links(conn, project):
+def _settle_merged_links(conn, project):
     links = store.follow_ups.linked_tickets(conn, project)
     if not links:
         return []
-    parked = conn.execute(
-        "SELECT r.id, t.linearIdentifier, t.linearIssueId"
-        " FROM tickets t JOIN runs r ON r.id = t.lastRunId"
-        " WHERE t.projectId = ? AND r.endedAt IS NULL"
-        " AND r.phase = 'blocked_on_operator'"
-        " AND r.parkKind IS NOT 'contradiction'"
-        " ORDER BY r.id",
+    merged = conn.execute(
+        "SELECT MAX(r.id), t.linearIdentifier, t.linearIssueId"
+        " FROM tickets t JOIN runs r ON r.ticketId = t.id"
+        " WHERE t.projectId = ?"
+        " AND ((r.outcome = 'merged'"
+        "       AND NOT EXISTS (SELECT 1 FROM runEvents e"
+        "                       WHERE e.runId = r.id"
+        "                       AND e.kind = 'reverted'))"
+        "      OR (r.id = t.lastRunId AND r.endedAt IS NULL"
+        "          AND r.phase = 'blocked_on_operator'"
+        "          AND r.parkKind IS NOT 'contradiction'))"
+        " GROUP BY t.id ORDER BY MAX(r.id)",
         (project,)).fetchall()
     settled = []
-    for run_id, key, issue_id in parked:
+    for run_id, key, issue_id in merged:
         if not any(store.follow_ups._matches_ticket(
                 linked_key, linked_issue_id, key, issue_id)
                 for linked_key, linked_issue_id in links):
@@ -49,7 +54,7 @@ def _settle_merged_park_links(conn, project):
         done = store.follow_ups.settle_linked_follow_ups(conn, run_id)
         if done:
             print(f"[holo2] settled {len(done)} linked follow-up(s) for"
-                  f" merged-parked {key} (run {run_id})")
+                  f" merged {key} (run {run_id})")
             settled.extend(done)
     return settled
 
@@ -58,14 +63,14 @@ def _reconcile_at_startup(target, conn, project, provider):
     from holophyte.admission import held_line
     if held_line(conn, project):
         return
-    _settle_merged_park_links(conn, project)
+    _settle_merged_links(conn, project)
     # GitHub first: a board Done must not walk a merged ticket past its parked run.
     _reconcile_pull_requests(target, conn, project, provider)
     _reconcile_mirror(conn, project, provider, target)
 
 
 def _reconcile_mirror(conn, project, provider, target=None):
-    _settle_merged_park_links(conn, project)
+    _settle_merged_links(conn, project)
     refresh_board_states(conn, project, provider)
     open_tickets = store.read.open_tickets(conn, project)
     parked, tickets = _partition_reconcile_tickets(conn, open_tickets)
@@ -90,7 +95,7 @@ def _reconcile_mirror(conn, project, provider, target=None):
 
 
 def _reconcile_linked_cancellations(conn, project, provider, target=None):
-    _settle_merged_park_links(conn, project)
+    _settle_merged_links(conn, project)
     links = store.follow_ups.linked_tickets(conn, project)
     if not links:
         return
@@ -197,8 +202,10 @@ def _linear_canceled_links(provider, links):
         return []
     canceled = []
     for key, issue_id in links:
-        state = (answers.get(key) or {}).get("state")
-        if state == GONE and issue_id is not None:
+        answer = answers.get(key) or {}
+        state = answer.get("state")
+        if issue_id is not None and (
+                state == GONE or answer.get("id") != issue_id):
             try:
                 state = provider.issue_state(issue_id)
             except Exception as e:
@@ -210,7 +217,7 @@ def _linear_canceled_links(provider, links):
 
 
 def _mark_canceled_mirrors(conn, project, open_tickets, canceled_links, closed):
-    by_key = {key for key, _ in canceled_links}
+    by_key = {key for key, issue_id in canceled_links if issue_id is None}
     by_issue = [issue_id for _, issue_id in canceled_links
                 if issue_id is not None]
     if by_issue:
@@ -276,9 +283,10 @@ def _apply_canceled_links(target, conn, project, provider, canceled_links, *,
     for key, issue_id in canceled_links:
         row = conn.execute(
             "SELECT id, status, activeRunId, linearIssueId FROM tickets"
-            " WHERE projectId = ? AND (linearIdentifier = ?"
-            " OR (? IS NOT NULL AND linearIssueId = ?))",
-            (project, key, issue_id, issue_id)).fetchone()
+            " WHERE projectId = ?"
+            " AND ((? IS NOT NULL AND linearIssueId = ?)"
+            "      OR (? IS NULL AND linearIdentifier = ?))",
+            (project, issue_id, issue_id, issue_id, key)).fetchone()
         if row is None:
             store.follow_ups.unlink_ticket_follow_ups(
                 conn, project, key, issue_id=issue_id)

@@ -363,9 +363,8 @@ def _has_linked_findings(conn, run_id, task_id, issue_id):
     if row is None:
         return False
     return any(
-        (linked_issue is not None and issue_id is not None
-         and linked_issue == issue_id)
-        or linked_key == task_id
+        store.follow_ups._matches_ticket(
+            linked_key, linked_issue, task_id, issue_id)
         for linked_key, linked_issue
         in store.follow_ups.linked_tickets(conn, row[0]))
 
@@ -592,8 +591,8 @@ def _end_if_canceled(conn, run_id, provider, task_id, issue_id=None):
     try:
         answer = provider.states([task_id]).get(task_id)
         state = answer["state"] if answer else None
-        if (state == GONE and issue_id is not None
-                and isinstance(provider, LinearBoard)):
+        if (issue_id is not None and isinstance(provider, LinearBoard)
+                and (state == GONE or (answer or {}).get("id") != issue_id)):
             state = provider.issue_state(issue_id)
     except Exception as e:  # noqa: BLE001 - no evidence, never the gate
         warn_on_run(conn, run_id, f"could not ask the board whether {task_id}"

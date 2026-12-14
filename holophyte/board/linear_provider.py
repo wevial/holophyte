@@ -558,7 +558,7 @@ query($key: String!, $numbers: [Float!]!, $after: String) {
   ) {
     pageInfo { hasNextPage endCursor }
     nodes {
-      identifier archivedAt state { type name }
+      id identifier archivedAt state { type name }
       labels { nodes { name } }
     }
   }
@@ -601,10 +601,13 @@ def states(identifiers, label=None):
         state = node.get("state") or {}
         column = _column(state.get("type"), node.get("archivedAt"),
                          label_names(node), label)
-        answer[node["identifier"]] = {
+        entry = {
             "state": {None: "completed", "canceled": "canceled"}.get(
                 column, "open"),
             "name": state.get("name"), "column": column}
+        if node.get("id") is not None:
+            entry["id"] = node["id"]
+        answer[node["identifier"]] = entry
     return answer
 
 

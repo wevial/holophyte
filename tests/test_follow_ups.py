@@ -1014,10 +1014,10 @@ class LinkFollowUpTests(_FollowUpCliCase):
             verification_commands=["echo ok"], **extra)
 
     @staticmethod
-    def canceled_gql(ident, name="Canceled"):
+    def canceled_gql(ident, issue_id, name="Canceled"):
         return lambda query, variables=None: {"issues": {
             "pageInfo": {"hasNextPage": False, "endCursor": None},
-            "nodes": [{"identifier": ident, "archivedAt": None,
+            "nodes": [{"id": issue_id, "identifier": ident, "archivedAt": None,
                        "state": {"type": "canceled", "name": name},
                        "labels": {"nodes": []}}],
         }}
@@ -1096,6 +1096,7 @@ class LinkFollowUpTests(_FollowUpCliCase):
                 return {"issues": {
                     "pageInfo": {"hasNextPage": False, "endCursor": None},
                     "nodes": [{
+                        "id": "lin-77",
                         "identifier": "KO-77",
                         "archivedAt": None,
                         "state": {"type": "canceled", "name": "Duplicate"},
@@ -1153,7 +1154,7 @@ class LinkFollowUpTests(_FollowUpCliCase):
                 return {"issues": {
                     "pageInfo": {"hasNextPage": False, "endCursor": None},
                     "nodes": [{
-                        "identifier": "KO-5", "archivedAt": None,
+                        "id": "lin-5", "identifier": "KO-5", "archivedAt": None,
                         "state": {"type": "canceled", "name": "Duplicate"},
                         "labels": {"nodes": []},
                     }],
@@ -1339,7 +1340,8 @@ class LinkFollowUpTests(_FollowUpCliCase):
             verified_team="native:NAT", ticket_issue_id="lin-77")
 
         board = LinearBoard("proj-1", "native:NAT")
-        with patch.object(linear_provider, "_gql", self.canceled_gql("KO-77")):
+        with patch.object(linear_provider, "_gql",
+                          self.canceled_gql("KO-77", "lin-77")):
             supervisor.reconcile_parked_pull_requests(
                 self.project, self.conn, 10_000, provider=board,
                 out=io.StringIO(), memory=supervisor.fresh_memory())
@@ -1396,7 +1398,8 @@ class LinkFollowUpTests(_FollowUpCliCase):
         board = LinearBoard("proj-1", "native:NAT")
         merged = PullStatus(merged=True, closed=True, merge_sha="f" * 40,
                             merged_by="octocat")
-        with (patch.object(linear_provider, "_gql", self.canceled_gql("KO-94")),
+        with (patch.object(linear_provider, "_gql",
+                           self.canceled_gql("KO-94", "lin-94")),
               patch("holophyte.pr.pr_status.pull_status", return_value=merged)):
             supervisor.reconcile_parked_pull_requests(
                 self.project, self.conn, 11_000, provider=board,
@@ -1407,7 +1410,8 @@ class LinkFollowUpTests(_FollowUpCliCase):
                          ("being_fixed", "KO-94"))
 
         still_open = PullStatus(merged=False, closed=False)
-        with (patch.object(linear_provider, "_gql", self.canceled_gql("KO-94")),
+        with (patch.object(linear_provider, "_gql",
+                           self.canceled_gql("KO-94", "lin-94")),
               patch("holophyte.pr.pr_status.pull_status",
                     return_value=still_open)):
             supervisor.reconcile_parked_pull_requests(
@@ -1430,7 +1434,8 @@ class LinkFollowUpTests(_FollowUpCliCase):
         fix_run = store.claim(self.conn, self.project_id, fix_id, now=10_000)
 
         board = LinearBoard("proj-1", "native:NAT")
-        with patch.object(linear_provider, "_gql", self.canceled_gql("KO-91")):
+        with patch.object(linear_provider, "_gql",
+                          self.canceled_gql("KO-91", "lin-91")):
             supervisor.reconcile_parked_pull_requests(
                 self.project, self.conn, 11_000, provider=board,
                 out=io.StringIO(), memory=supervisor.fresh_memory())
@@ -1444,7 +1449,8 @@ class LinkFollowUpTests(_FollowUpCliCase):
         store.follow_ups.link_follow_up(self.conn, ledger_2, "KO-92")
         store.tickets.transition(self.conn, fix_id_2, "in_flight")
         gate_run = store.claim(self.conn, self.project_id, fix_id_2, now=12_000)
-        with patch.object(linear_provider, "_gql", self.canceled_gql("KO-92")):
+        with patch.object(linear_provider, "_gql",
+                          self.canceled_gql("KO-92", "lin-92")):
             with self.assertRaises(Aborted):
                 merge_gate._check_contract_at_gate(
                     self.conn, gate_run, board, "KO-92", "lin-92",

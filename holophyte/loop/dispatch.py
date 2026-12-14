@@ -1,3 +1,4 @@
+import contextlib
 import traceback
 from pathlib import Path
 from time import time
@@ -159,6 +160,18 @@ class _Reexec:
 REEXEC = _Reexec()
 
 
+def _settle_linked(conn, run_id):
+    try:
+        store.follow_ups.settle_linked_follow_ups(conn, run_id)
+    except Exception as e:
+        print(f"[holo2] linked follow-ups of run {run_id} not settled: {e}")
+        if conn is not None and run_id is not None:
+            with contextlib.suppress(Exception):
+                store.record_event(
+                    conn, run_id, "follow_up_settle_failed",
+                    f"linked follow-ups not settled: {e}", level="detail")
+
+
 def _dispatch(target, conn, run_id, provider, task, ticket_id, refresh=True):
     from holophyte.loop.pipeline import run_task
 
@@ -189,11 +202,10 @@ def _dispatch(target, conn, run_id, provider, task, ticket_id, refresh=True):
         elif merged is SWEPT or merged is HANDED_OFF or merged is REEXEC:
             pass
         elif merged:
-            with store.transaction(conn):
-                release_run(
-                    conn, run_id, True,
-                    merge_sha=merged if isinstance(merged, str) else None)
-                store.follow_ups.settle_linked_follow_ups(conn, run_id)
+            release_run(
+                conn, run_id, True,
+                merge_sha=merged if isinstance(merged, str) else None)
+            _settle_linked(conn, run_id)
             settle_follow_ups(target, conn, run_id)
             mirror_status(conn, ticket_id, "merged", provider)
             close_reverted(conn, run_id, provider)

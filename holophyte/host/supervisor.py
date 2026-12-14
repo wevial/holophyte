@@ -456,13 +456,13 @@ def reconcile_board_closes(conn, project, provider, target, now, out,
 
 
 def reconcile_merged_links(conn, project, out):
-    from holophyte.host.reconcile import _settle_merged_park_links
+    from holophyte.host.reconcile import _settle_merged_links
 
     try:
         with contextlib.redirect_stdout(out):
-            _settle_merged_park_links(conn, project)
+            _settle_merged_links(conn, project)
     except Exception as e:
-        print(f"[holo2] merged-park linked follow-ups could not be settled"
+        print(f"[holo2] merged linked follow-ups could not be settled"
               f" ({e}); a later pass tries again", file=out)
 
 
