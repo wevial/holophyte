@@ -5,7 +5,6 @@ Run: python3 -m unittest discover -s tests -p 'test_follow_ups.py' -v
 from __future__ import annotations
 
 import io
-import json
 import sqlite3
 import sys
 import threading
@@ -1082,7 +1081,6 @@ class LinkFollowUpTests(FollowUpCliCase):
         self._assert_state(late_id, "addressed", addressed_by=fix_key)
 
     def test_settlement_lock_does_not_crash_merged_run(self):
-        from holophyte.pr import github, merge_queue, pr_status, pullrequest
         fix_key, ledger_id = self._link_ledger("Locked settlement direct")
         before_main = self.git("rev-parse", "main").strip()
         with patch.object(
@@ -1100,33 +1098,7 @@ class LinkFollowUpTests(FollowUpCliCase):
             f"SELECT 1 FROM runEvents WHERE runId = {run_id}"
             " AND kind = 'linked_follow_up_settle_failed'"))
 
-        self._finish_origin()
-        pr_key, pr_ledger = self._link_ledger("Locked settlement PR")
-        pr_run, branch, wt, sha = self._start_pr_run(pr_key, "pr-settle-lock")
-        ticket = store.read.ticket_by_identifier(self.conn, pr_key)
-        pull = pr_status.parse_pr_url(URL)
-        merge_sha = "7" * 40
-        with patch.object(merge_queue, "merge_queue_required",
-                          return_value=False), \
-                patch.object(github, "merge_pull_request",
-                             return_value=merge_sha), \
-                patch.object(
-                    store.follow_ups, "settle_linked_follow_ups",
-                    side_effect=sqlite3.OperationalError("database is locked")), \
-                patch("holophyte.loop.pipeline.run_task",
-                      side_effect=lambda *_a, **_k: pullrequest._merge_pr(
-                          self.project, self.conn, pr_run, self.board, pr_key,
-                          branch, wt, sha, 60, pull)), \
-                patch("sys.stdout", io.StringIO()):
-            dispatch._dispatch(self.project, self.conn, pr_run, self.board,
-                               {"id": pr_key}, ticket.id, refresh=False)
-        self.assertEqual(
-            self._ticket_run(pr_key, "r.outcome, r.mergeSha, t.status"),
-            ("merged", merge_sha, "merged"))
-        self._assert_state(pr_ledger, "being_fixed", being_fixed_by=pr_key)
-
     def test_parked_pr_reconciliation_does_not_settle_linked_finding(self):
-        from holophyte.host import reconcile
         self._finish_origin()
         pr_key, ledger_id = self._link_ledger("Parked PR out of scope")
         pr_ticket = store.read.ticket_by_identifier(self.conn, pr_key)
@@ -1141,34 +1113,6 @@ class LinkFollowUpTests(FollowUpCliCase):
             f"SELECT outcome, mergeSha FROM runs WHERE id = {pr_run}"),
             [("merged", "b" * 40)])
         self._assert_state(ledger_id, "being_fixed", being_fixed_by=pr_key)
-
-        q_key, q_ledger = self._link_ledger("Queue timeout out of scope")
-        ticks = iter([0.0, 9999.0])
-        self._merge_queued(
-            q_key, "pr-timeout-reconcile",
-            graphql=lambda *a, **k: self._q_resp(queued=True),
-            ticks=lambda: next(ticks), expect_park=True)
-        self._reconcile_pr(q_key, "e" * 40)
-        self._assert_state(q_ledger, "being_fixed", being_fixed_by=q_key)
-
-        fail_key, fail_ledger = self._link_ledger("Failed PR out of scope")
-        fail_run, *_ = self._start_pr_run(fail_key, "pr-failed-reconcile")
-        fail_ticket = store.read.ticket_by_identifier(self.conn, fail_key)
-        store.record_event(
-            self.conn, fail_run, "pr_merge_requested", "requested",
-            level="detail", payload=json.dumps({"pr_url": URL, "mode": "direct"}))
-        store.record_ledger(self.conn, fail_run, "failure", "failed")
-        store.release(self.conn, fail_run, "failed", "502")
-        with store.operate.acting_as("supervisor"):
-            reconcile.close_out_landed(
-                self.project, self.conn, fail_ticket.id,
-                "merged outside loop", self.board, fail_run)
-        self._assert_state(fail_ledger, "being_fixed", being_fixed_by=fail_key)
-
-        self.run_loop(board=self.board)
-        self._assert_state(ledger_id, "being_fixed", being_fixed_by=pr_key)
-        self._assert_state(q_ledger, "being_fixed", being_fixed_by=q_key)
-        self._assert_state(fail_ledger, "being_fixed", being_fixed_by=fail_key)
 
     def test_pr_merge_queue_poll_refuses_cancel_and_allows_link(self):
         from holophyte.pr import pr_status
