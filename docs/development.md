@@ -1093,8 +1093,6 @@ Each module, one line:
   budget: parked pull requests asked about on GitHub, mirrored tickets
   Linear closed walked to their terminal status, and the GraphQL budget
   the reads spend from.
-- `holophyte/host/reconcile_links.py` — linked-finding settlement and
-  issue-identity board-state classification helpers for reconciliation.
 - `holophyte/host/startup.py` — eager package imports, build identity and live-worker checkout guard.
 - `holophyte/loop/pool_handoff.py` — schema-aware restart and child ownership across exec.
 - `holophyte/loop/gate_build.py` — before the merge gate, a pool worker whose

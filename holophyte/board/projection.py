@@ -237,9 +237,6 @@ def refresh_board_states(conn, project, provider):
             print(f"[holo2] board state refresh skipped {ticket.linearIdentifier}:"
                   f" {error}")
             continue
-        if (task and ticket.linearIssueId
-                and task.get("issue_id") not in (None, ticket.linearIssueId)):
-            continue
         state = task.get("board_state") if task else None
         if state is not None:
             with store.transaction(conn):

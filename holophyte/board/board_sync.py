@@ -7,7 +7,7 @@ import store.read
 import store.tickets
 from holophyte import deadline
 from holophyte.board.projection import MIRROR_STATES
-from holophyte.board.provider import GONE, LinearBoard
+from holophyte.board.provider import GONE
 from holophyte.config.config_tables import board_mode
 from holophyte.loop.claim_store import store_mode, sync_board
 from holophyte.loop.stop import abort_requested, abort_run
@@ -45,7 +45,7 @@ def observe_board(target, conn, project, board, now, out, asked, ask_ms):
             del asked[project]
         elif deadline.spent():
             asked[project] = previous
-    _apply(target, conn, project, board, tickets, answers, now, out, ask_ms)
+    _apply(target, conn, board, tickets, answers, now, out, ask_ms)
     _deliver(conn, project, board, out)
 
 
@@ -59,50 +59,19 @@ def _deliver_queued(target, conn, project, board, now, out, ask_ms):
             print(f"[holo2] the board could not be asked the states of"
                   f" queued pushes ({e}); a later pass asks again", file=out)
             return
-        _apply(target, conn, project, board, tickets, answers, now, out, ask_ms)
+        _apply(target, conn, board, tickets, answers, now, out, ask_ms)
     _deliver(conn, project, board, out)
 
 
-def _verified_answer(board, ticket, answers, out):
-    answer = answers.get(ticket.linearIdentifier)
-    if answer is None:
-        return None
-    if (isinstance(board, LinearBoard) and ticket.linearIssueId is not None
-            and (answer.get("state") == GONE
-                 or answer.get("id") not in (None, ticket.linearIssueId))):
-        try:
-            state = board.issue_state(ticket.linearIssueId)
-        except Exception as e:
-            print(f"[holo2] {ticket.linearIdentifier} state check skipped"
-                  f" ({e}); a later pass asks again", file=out)
-            return None
-        if state is None:
-            return {"state": GONE, "name": None, "column": None}
-        if state != "canceled":
-            return None
-        return {"state": "canceled", "name": "Canceled", "column": "canceled"}
-    return answer
-
-
-def _pr_allows_cancel(target, conn, project, board, key, run_id, out):
-    from holophyte.host.reconcile import _active_pr_allows_cancel
-    with contextlib.redirect_stdout(out):
-        return _active_pr_allows_cancel(
-            target, conn, project, key, run_id, provider=board)
-
-
-def _apply(target, conn, project, board, tickets, answers, now, out, ask_ms):
+def _apply(target, conn, board, tickets, answers, now, out, ask_ms):
     sends = []
     for ticket in tickets:
-        answer = _verified_answer(board, ticket, answers, out)
+        answer = answers.get(ticket.linearIdentifier)
         if answer is None:
             continue
         send, run = _record(conn, ticket, answer, now, out, ask_ms)
         if run is not None:
-            if _pr_allows_cancel(
-                    target, conn, project, board,
-                    ticket.linearIdentifier, run, out):
-                _abort_canceled(target, conn, board, ticket, run, out)
+            _abort_canceled(target, conn, board, ticket, run, out)
             send = _rederive(conn, ticket.id, answer, now)
         if send is not None:
             sends.append((ticket.id, ticket.linearIdentifier, *send))

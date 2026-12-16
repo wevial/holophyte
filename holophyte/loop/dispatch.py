@@ -161,15 +161,16 @@ REEXEC = _Reexec()
 
 
 def _settle_linked(conn, run_id):
+    if conn is None or run_id is None:
+        return
     try:
         store.follow_ups.settle_linked_follow_ups(conn, run_id)
     except Exception as e:
         print(f"[holo2] linked follow-ups of run {run_id} not settled: {e}")
-        if conn is not None and run_id is not None:
-            with contextlib.suppress(Exception):
-                store.record_event(
-                    conn, run_id, "follow_up_settle_failed",
-                    f"linked follow-ups not settled: {e}", level="detail")
+        with contextlib.suppress(Exception):
+            store.record_event(
+                conn, run_id, "follow_up_settle_failed",
+                f"linked follow-ups not settled: {e}", level="detail")
 
 
 def _dispatch(target, conn, run_id, provider, task, ticket_id, refresh=True):

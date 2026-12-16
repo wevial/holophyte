@@ -558,7 +558,7 @@ query($key: String!, $numbers: [Float!]!, $after: String) {
   ) {
     pageInfo { hasNextPage endCursor }
     nodes {
-      id identifier archivedAt state { type name }
+      identifier archivedAt state { type name }
       labels { nodes { name } }
     }
   }
@@ -601,12 +601,10 @@ def states(identifiers, label=None):
         state = node.get("state") or {}
         column = _column(state.get("type"), node.get("archivedAt"),
                          label_names(node), label)
-        entry = {
-            "state": _issue_lifecycle(node),
+        answer[node["identifier"]] = {
+            "state": {None: "completed", "canceled": "canceled"}.get(
+                column, "open"),
             "name": state.get("name"), "column": column}
-        if node.get("id") is not None:
-            entry["id"] = node["id"]
-        answer[node["identifier"]] = entry
     return answer
 
 
@@ -695,62 +693,15 @@ def fetch_description(identifier):
 PROJECT_QUERY = (
     "query($id: String!) { issue(id: $id) { identifier project { id } } }"
 )
-ISSUE_PROJECT_QUERY = (
-    "query($id: String!) { issue(id: $id) { id identifier project { id } } }"
-)
-PROJECT_STATE_QUERY = (
-    "query($id: String!) { issue(id: $id) { id identifier project { id }"
-    " archivedAt state { type } } }"
-)
-
-
-def _lookup_issue(query, ref):
-    try:
-        return _gql(query, {"id": ref})["issue"]
-    except GraphQLError as e:
-        if _issue_not_found(e):
-            return None
-        raise
-
-
-def _issue_lifecycle(issue):
-    state_type = (issue.get("state") or {}).get("type")
-    if state_type == "completed":
-        return "completed"
-    if state_type == "canceled" or issue.get("archivedAt"):
-        return "canceled"
-    return "open"
-
-
-def _project_issue(query, project_id, identifier):
-    issue = _lookup_issue(query, identifier)
-    if (issue and issue.get("identifier") == identifier
-            and (issue.get("project") or {}).get("id") == project_id):
-        return issue
-    return None
 
 
 def issue_in_project(project_id, identifier):
-    return _project_issue(PROJECT_QUERY, project_id, identifier) is not None
-
-
-def issue_belongs_to_project(project_id, issue_id, identifier=None):
-    issue = _lookup_issue(ISSUE_PROJECT_QUERY, issue_id)
-    if issue is None and identifier and identifier != issue_id:
-        issue = _lookup_issue(ISSUE_PROJECT_QUERY, identifier)
-        if issue and issue.get("id") not in (None, issue_id):
+    try:
+        issue = _gql(PROJECT_QUERY, {"id": identifier})["issue"]
+    except GraphQLError as e:
+        if _issue_not_found(e):
             return False
-    return bool(issue and (issue.get("project") or {}).get("id") == project_id)
-
-
-def issue_project_state(project_id, identifier):
-    issue = _project_issue(PROJECT_STATE_QUERY, project_id, identifier)
-    if issue is None:
-        return None
-    return _issue_lifecycle(issue), issue.get("id")
-
-
-def issue_state_by_id(issue_id):
-    issue = _lookup_issue(PROJECT_STATE_QUERY, issue_id)
-    return None if issue is None else _issue_lifecycle(issue)
+        raise
+    return bool(issue and issue.get("identifier") == identifier
+                and (issue.get("project") or {}).get("id") == project_id)
 
