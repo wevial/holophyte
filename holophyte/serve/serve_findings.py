@@ -263,10 +263,8 @@ def _run_finding_action(project, follow_up_id, preflight, apply, detail, *,
         lambda conn: preflight(conn, live_board))
     if failure is not None:
         return failure
-    if live_board:
-        failure = board_check(project, board)
-        if failure is not None:
-            return failure
+    if live_board and (failure := board_check(project, board)) is not None:
+        return failure
     row, failure = _call_finding(
         open_store(project if prepare is None else prepare()), follow_up_id,
         lambda conn: apply(conn, live_board))

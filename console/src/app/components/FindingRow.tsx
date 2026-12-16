@@ -83,8 +83,8 @@ function useRowAction(action: RowAction | null, polled: string, read: number) {
   readRef.current = read;
   const stale = taken != null && (taken.over !== polled || (taken.overRead != null && taken.overRead !== read));
   if (stale) setTaken(null);
-  const activeTaken = taken != null && !stale ? taken : null;
-  const activeAction = activeTaken != null ? activeTaken.next : action;
+  const activeTaken = stale ? null : taken;
+  const activeAction = activeTaken ? activeTaken.next : action;
   const busy = steer.isPending || filing;
 
   const send = async (

@@ -257,14 +257,6 @@ def _check_addressable(conn, follow_up_id, by, is_ticket, *,
     return row
 
 
-def _closed_ticket_state(status, column, merged_run=False):
-    if status == "merged" or merged_run:
-        return "merged"
-    if column == "canceled":
-        return "canceled"
-    return "abandoned" if status == "abandoned" else None
-
-
 def _check_linkable(conn, follow_up_id, key):
     row, state, _, _ = _fetch_follow_up(conn, follow_up_id)
     if state not in _LINKABLE_STATES:
@@ -289,11 +281,14 @@ def _check_linkable(conn, follow_up_id, key):
         (row[13], key)).fetchone()
     if ticket is None:
         raise ValueError(f"{key!r} is not a ticket of this project")
-    closed = _closed_ticket_state(ticket[0], ticket[1], bool(ticket[2]))
+    status, column, merged_run, merging = ticket
+    closed = ("merged" if status == "merged" or merged_run
+              else "canceled" if column == "canceled"
+              else "abandoned" if status == "abandoned" else None)
     if closed is not None:
         raise AddressRefused(
             f"{key} is {closed}; link an open ticket instead", closed)
-    if ticket[3]:
+    if merging:
         raise AddressRefused(
             f"{key} is merging; wait for the merge to finish", "merging")
     return row
@@ -321,38 +316,35 @@ def _record_follow_up_event(conn, run_id, follow_up_id, kind, fingerprint,
 def address_follow_up(conn, follow_up_id, by, note=None, now=None, *,
                       ticket_verified=False):
     is_ticket, clean_note = _validate_inputs(follow_up_id, by, note)
-    now = _now(now)
     with _transaction(conn):
         row = _check_addressable(
             conn, follow_up_id, by, is_ticket,
             ticket_verified=ticket_verified)
         _record_follow_up_event(
             conn, row[1], follow_up_id, row[3], row[12],
-            "follow_up_addressed", f"addressed by {by}", now,
+            "follow_up_addressed", f"addressed by {by}", _now(now),
             by=by, note=clean_note)
     return WindowFollowUp(*row[:12], state="addressed", addressed_by=by)
 
 
 def link_follow_up(conn, follow_up_id, key, note=None, now=None):
     clean_note = _validate_link_inputs(follow_up_id, key, note)
-    now = _now(now)
     with _transaction(conn):
         row = _check_linkable(conn, follow_up_id, key)
         _record_follow_up_event(
             conn, row[1], follow_up_id, row[3], row[12],
-            "follow_up_linked", f"linked to {key}", now,
+            "follow_up_linked", f"linked to {key}", _now(now),
             key=key, note=clean_note)
     return WindowFollowUp(*row[:12], state="being_fixed", being_fixed_by=key)
 
 
 def unlink_follow_up(conn, follow_up_id, now=None):
     _validate_id(follow_up_id)
-    now = _now(now)
     with _transaction(conn):
         row, linked_key, base = _check_unlinkable(conn, follow_up_id)
         _record_follow_up_event(
             conn, row[1], follow_up_id, row[3], row[12],
-            "follow_up_unlinked", f"unlinked from {linked_key}", now,
+            "follow_up_unlinked", f"unlinked from {linked_key}", _now(now),
             key=linked_key)
     return WindowFollowUp(*row[:12], state=base)
 

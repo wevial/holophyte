@@ -443,20 +443,16 @@ def _refuse_merged_park(conn, ticket_id, identifier):
         "      OR r.mergeSha IS NOT NULL"
         "      OR (r.phase = 'merging' AND r.prUrl IS NULL))",
         (ticket_id,)).fetchone()
-    if row is not None:
-        run_id, phase, merge_sha = row
-        if phase == "blocked_on_operator":
-            raise FilingRefused([
-                f"{identifier}'s run {run_id} is parked blocked_on_operator"
-                " after its merge landed and cannot end abandoned;"
-                " nothing changed"])
-        if merge_sha is not None:
-            raise FilingRefused([
-                f"{identifier}'s run {run_id} has already landed its merge"
-                " on main and cannot be canceled; nothing changed"])
-        raise FilingRefused([
-            f"{identifier}'s run {run_id} is merging on main and cannot be"
-            " canceled; nothing changed"])
+    if row is None:
+        return
+    run_id, phase, merge_sha = row
+    reason = (
+        "is parked blocked_on_operator after its merge landed and cannot"
+        " end abandoned" if phase == "blocked_on_operator"
+        else "has already landed its merge on main and cannot be canceled"
+        if merge_sha is not None
+        else "is merging on main and cannot be canceled")
+    raise FilingRefused([f"{identifier}'s run {run_id} {reason}; nothing changed"])
 
 
 def _close_parked_run(conn, ticket_id, identifier, now):
