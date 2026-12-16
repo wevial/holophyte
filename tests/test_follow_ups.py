@@ -10,6 +10,7 @@ import os
 import sqlite3
 import sys
 import threading
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -889,11 +890,7 @@ class LinkFollowUpTests(_FollowUpCliCase):
             "finding", "link", str(ledger_id), first_fix, "-n", "first try")
         self.assertEqual(code, 0, err)
         self.assertIn(first_fix, out)
-        by_id = self.follow_ups_by_id()
-        self.assertEqual((by_id[ledger_id].state,
-                          by_id[ledger_id].being_fixed_by,
-                          by_id[ledger_id].addressed_by),
-                         ("being_fixed", first_fix, None))
+        self._assert_state(ledger_id, "being_fixed", being_fixed_by=first_fix)
 
         code, _, err = self.run_holo(
             "finding", "link", str(ledger_id), second_fix, "-n", "moved")
@@ -904,10 +901,7 @@ class LinkFollowUpTests(_FollowUpCliCase):
         code, _, err = self.run_holo(
             "finding", "link", str(unrelated_id), other_fix)
         self.assertEqual(code, 0, err)
-        by_id = self.follow_ups_by_id()
-        self.assertEqual((by_id[ledger_id].state,
-                          by_id[ledger_id].being_fixed_by),
-                         ("being_fixed", second_fix))
+        self._assert_state(ledger_id, "being_fixed", being_fixed_by=second_fix)
 
         out = self.run_loop(Commit("fix both findings"), APPROVE,
                             board=self.board)
@@ -916,19 +910,10 @@ class LinkFollowUpTests(_FollowUpCliCase):
             f" WHERE t.linearIdentifier = '{second_fix}'")
         self.assertEqual(outcome, "merged", out)
 
-        by_id = self.follow_ups_by_id()
-        self.assertEqual((by_id[ledger_id].state,
-                          by_id[ledger_id].addressed_by,
-                          by_id[ledger_id].being_fixed_by),
-                         ("addressed", second_fix, None))
-        self.assertEqual((by_id[unfiled_id].state,
-                          by_id[unfiled_id].addressed_by,
-                          by_id[unfiled_id].being_fixed_by),
-                         ("addressed", second_fix, None))
-        self.assertEqual((by_id[unrelated_id].state,
-                          by_id[unrelated_id].being_fixed_by,
-                          by_id[unrelated_id].addressed_by),
-                         ("being_fixed", other_fix, None))
+        self._assert_state(ledger_id, "addressed", addressed_by=second_fix)
+        self._assert_state(unfiled_id, "addressed", addressed_by=second_fix)
+        self._assert_state(unrelated_id, "being_fixed",
+                           being_fixed_by=other_fix)
 
     def test_refuses_closed_unknown_tickets_and_non_addressable_follow_ups(self):
         open_key = self.file_ticket()
@@ -1001,25 +986,15 @@ class LinkFollowUpTests(_FollowUpCliCase):
             self.assertEqual(code, 0, err)
 
         self.cancel_ticket(cancel_key, "superseded")
-
-        by_id = self.follow_ups_by_id()
-        self.assertEqual((by_id[ledger_cancel].state,
-                          by_id[ledger_cancel].being_fixed_by),
-                         ("ledger", None))
-        self.assertEqual((by_id[unfiled_cancel].state,
-                          by_id[unfiled_cancel].being_fixed_by),
-                         ("unfiled", None))
-        self.assertEqual((by_id[ledger_unlink].state,
-                          by_id[ledger_unlink].being_fixed_by),
-                         ("being_fixed", unlink_key))
+        self._assert_state(ledger_cancel, "ledger")
+        self._assert_state(unfiled_cancel, "unfiled")
+        self._assert_state(ledger_unlink, "being_fixed",
+                           being_fixed_by=unlink_key)
 
         code, out, err = self.run_holo("finding", "unlink", str(ledger_unlink))
         self.assertEqual(code, 0, err)
         self.assertIn(str(ledger_unlink), out)
-        by_id = self.follow_ups_by_id()
-        self.assertEqual((by_id[ledger_unlink].state,
-                          by_id[ledger_unlink].being_fixed_by),
-                         ("ledger", None))
+        self._assert_state(ledger_unlink, "ledger")
 
         before = list(self.conn.iterdump())
         code, _, err = self.run_holo("finding", "unlink", str(ledger_unlink))
@@ -1048,9 +1023,7 @@ class LinkFollowUpTests(_FollowUpCliCase):
 
         self.assertEqual(self.read(
             f"SELECT outcome FROM runs WHERE id = {fix_run}"), [("merged",)])
-        row = self.follow_ups_by_id()[ledger_id]
-        self.assertEqual((row.state, row.addressed_by, row.being_fixed_by),
-                         ("addressed", fix_key, None))
+        self._assert_state(ledger_id, "addressed", addressed_by=fix_key)
 
     def test_cli_refuses_link_once_fixing_run_is_recorded_merged(self):
         finish_run(self.conn, self.run_id, "merged")
@@ -1086,18 +1059,25 @@ class LinkFollowUpTests(_FollowUpCliCase):
             f" WHERE linearIdentifier = '{fix_key}'")[0]
         return fix_key, ledger_id, late_id, rev
 
+    def _assert_state(self, row_id, state, *, addressed_by=None,
+                      being_fixed_by=None):
+        row = self.follow_ups_by_id()[row_id]
+        self.assertEqual((row.state, row.addressed_by, row.being_fixed_by),
+                         (state, addressed_by, being_fixed_by))
+
     def _assert_settled_pair(self, ledger_id, late_id, fix_key):
-        by_id = self.follow_ups_by_id()
-        self.assertEqual((by_id[ledger_id].state,
-                          by_id[ledger_id].addressed_by,
-                          by_id[ledger_id].being_fixed_by),
-                         ("addressed", fix_key, None))
-        self.assertEqual((by_id[late_id].state, by_id[late_id].being_fixed_by),
-                         ("ledger", None))
+        self._assert_state(ledger_id, "addressed", addressed_by=fix_key)
+        self._assert_state(late_id, "ledger")
 
     def _probe_cancel_and_link(self, fix_key, rev, late_id, note):
         return self._run_cancel(fix_key, rev, note), self.run_holo(
             "finding", "link", str(late_id), fix_key)
+
+    def _assert_probe_refused(self, cancel, link, cancel_word, link_word):
+        self.assertEqual(cancel[0], 1, cancel[1])
+        self.assertIn(cancel_word, cancel[1])
+        self.assertNotEqual(link[0], 0)
+        self.assertIn(link_word, link[2])
 
     def test_direct_merge_failed_after_hook_settles_existing_and_refuses_new_link(self):
         fix_key, ledger_before = self._link_ledger("Before after-hook")
@@ -1117,9 +1097,7 @@ class LinkFollowUpTests(_FollowUpCliCase):
             f" WHERE t.linearIdentifier = '{fix_key}'")
         self.assertEqual((status, phase, outcome),
                          ("blocked_on_operator", "blocked_on_operator", None))
-        row = self.follow_ups_by_id()[ledger_before]
-        self.assertEqual((row.state, row.addressed_by, row.being_fixed_by),
-                         ("addressed", fix_key, None))
+        self._assert_state(ledger_before, "addressed", addressed_by=fix_key)
 
         before_dump = list(self.conn.iterdump())
         code, _, err = self.run_holo(
@@ -1164,9 +1142,7 @@ class LinkFollowUpTests(_FollowUpCliCase):
             "SELECT r.outcome FROM runs r JOIN tickets t ON t.id = r.ticketId"
             f" WHERE t.linearIdentifier = '{fix_key}'")
         self.assertEqual(outcome, "merged", out)
-        row = self.follow_ups_by_id()[ledger_id]
-        self.assertEqual((row.state, row.addressed_by, row.being_fixed_by),
-                         ("addressed", fix_key, None))
+        self._assert_state(ledger_id, "addressed", addressed_by=fix_key)
 
     def test_cancel_and_link_during_post_merge_cleanup_are_refused(self):
         fix_key, ledger_id, late_id, rev = self._linked_pair("Cancel cleanup")
@@ -1187,10 +1163,8 @@ class LinkFollowUpTests(_FollowUpCliCase):
                                 board=self.board)
 
         self.assertEqual(len(cancel_results), 1, out)
-        self.assertEqual(cancel_results[0][0], 1, cancel_results[0][1])
-        self.assertIn("already landed", cancel_results[0][1])
-        self.assertNotEqual(link_results[0][0], 0)
-        self.assertIn("merged", link_results[0][2])
+        self._assert_probe_refused(
+            cancel_results[0], link_results[0], "already landed", "merged")
         [(outcome, column)] = self.read(
             "SELECT r.outcome, t.boardColumn FROM runs r"
             " JOIN tickets t ON t.id = r.ticketId"
@@ -1198,28 +1172,30 @@ class LinkFollowUpTests(_FollowUpCliCase):
         self.assertEqual((outcome, column), ("merged", "ready"), out)
         self._assert_settled_pair(ledger_id, late_id, fix_key)
 
-    def test_pr_merge_cleanup_refuses_cancel_and_link_without_writes(self):
+    def _start_pr_run(self, fix_key, suffix):
         from holophyte.config.project import worktree_path
-        from holophyte.pr import github, merge_queue, pr_status, pullrequest
-
-        fix_key, ledger_id, late_id, rev = self._linked_pair("PR merge cleanup")
         self.project.config_path.write_text(
             NATIVE + '[merge]\nmode = "pr"\nrequire_up_to_date = false\n')
         self.project._config = None
-
         ticket = store.read.ticket_by_identifier(self.conn, fix_key)
         store.tickets.transition(self.conn, ticket.id, "in_flight")
         pr_run = store.claim(self.conn, self.project_id, ticket.id)
         advance_phase(self.conn, pr_run, "merge_gate")
         store.set_pull_request(self.conn, pr_run, URL)
-        branch = f"task/{fix_key.lower()}-pr-cleanup"
+        branch = f"task/{fix_key.lower()}-{suffix}"
         wt = worktree_path(self.project, branch)
         wt.parent.mkdir(parents=True, exist_ok=True)
         self.git("worktree", "add", "-qb", branch, str(wt), "main")
         (wt / "pr.txt").write_text("ok\n")
         self.git("add", "pr.txt", cwd=wt)
         self.git("commit", "-qm", "pr change", cwd=wt)
-        sha = self.git("rev-parse", "HEAD", cwd=wt).strip()
+        return pr_run, branch, wt, self.git("rev-parse", "HEAD", cwd=wt).strip()
+
+    def test_pr_merge_cleanup_refuses_cancel_and_link_without_writes(self):
+        from holophyte.pr import github, merge_queue, pr_status, pullrequest
+
+        fix_key, ledger_id, late_id, rev = self._linked_pair("PR merge cleanup")
+        pr_run, branch, wt, sha = self._start_pr_run(fix_key, "pr-cleanup")
         merge_sha = "c" * 40
 
         real_retire = pullrequest.retire_merged_worktree
@@ -1245,12 +1221,8 @@ class LinkFollowUpTests(_FollowUpCliCase):
                 wt, sha, 1, pr_status.parse_pr_url(URL))
 
         self.assertEqual(landed, merge_sha)
-        self.assertEqual(len(probed), 1)
-        cancel, link, before_dump, after_dump = probed[0]
-        self.assertEqual(cancel[0], 1, cancel[1])
-        self.assertIn("already landed", cancel[1])
-        self.assertNotEqual(link[0], 0)
-        self.assertIn("merged", link[2])
+        [(cancel, link, before_dump, after_dump)] = probed
+        self._assert_probe_refused(cancel, link, "already landed", "merged")
         self.assertEqual(after_dump, before_dump)
         self.assertEqual(self.read(
             f"SELECT r.mergeSha, t.boardColumn FROM runs r"
@@ -1282,9 +1254,7 @@ class LinkFollowUpTests(_FollowUpCliCase):
             f" WHERE t.linearIdentifier = '{fix_key}'")
         self.assertEqual((outcome, merge_sha, status),
                          ("merged", after_main, "merged"), out)
-        row = self.follow_ups_by_id()[ledger_id]
-        self.assertEqual((row.state, row.addressed_by, row.being_fixed_by),
-                         ("addressed", fix_key, None))
+        self._assert_state(ledger_id, "addressed", addressed_by=fix_key)
 
     def test_cancel_before_git_merge_aborts_without_advancing_main(self):
         fix_key, ledger_id = self._link_ledger("Cancel before merge")
@@ -1316,9 +1286,7 @@ class LinkFollowUpTests(_FollowUpCliCase):
             f" WHERE t.linearIdentifier = '{fix_key}'")
         self.assertEqual((outcome, status, column),
                          ("abandoned", "abandoned", "canceled"), out)
-        row = self.follow_ups_by_id()[ledger_id]
-        self.assertEqual((row.state, row.being_fixed_by, row.addressed_by),
-                         ("ledger", None, None))
+        self._assert_state(ledger_id, "ledger")
 
     def test_cancel_and_link_during_git_merge_are_refused(self):
         fix_key, ledger_id, late_id, rev = self._linked_pair("During git merge")
@@ -1340,10 +1308,8 @@ class LinkFollowUpTests(_FollowUpCliCase):
                                 board=self.board)
 
         self.assertEqual(len(cancel_results), 1, out)
-        self.assertEqual(cancel_results[0][0], 1, cancel_results[0][1])
-        self.assertIn("merging", cancel_results[0][1])
-        self.assertNotEqual(link_results[0][0], 0)
-        self.assertIn("merging", link_results[0][2])
+        self._assert_probe_refused(
+            cancel_results[0], link_results[0], "merging", "merging")
         [(outcome, column)] = self.read(
             "SELECT r.outcome, t.boardColumn FROM runs r"
             " JOIN tickets t ON t.id = r.ticketId"
@@ -1369,14 +1335,10 @@ class LinkFollowUpTests(_FollowUpCliCase):
             f" WHERE t.linearIdentifier = '{fix_key}'")
         self.assertEqual((outcome, merge_sha, status),
                          ("merged", after_main, "merged"), out)
-        row = self.follow_ups_by_id()[ledger_id]
-        self.assertEqual((row.state, row.being_fixed_by, row.addressed_by),
-                         ("being_fixed", fix_key, None))
+        self._assert_state(ledger_id, "being_fixed", being_fixed_by=fix_key)
 
         self.run_loop(board=self.board)
-        row = self.follow_ups_by_id()[ledger_id]
-        self.assertEqual((row.state, row.addressed_by, row.being_fixed_by),
-                         ("addressed", fix_key, None))
+        self._assert_state(ledger_id, "addressed", addressed_by=fix_key)
 
     def test_parked_pr_reconciliation_does_not_settle_linked_finding(self):
         from holophyte.host import reconcile
@@ -1410,14 +1372,10 @@ class LinkFollowUpTests(_FollowUpCliCase):
         self.assertEqual(self.read(
             f"SELECT outcome, mergeSha FROM runs WHERE id = {pr_run}"),
             [("merged", "b" * 40)])
-        row = self.follow_ups_by_id()[ledger_id]
-        self.assertEqual((row.state, row.being_fixed_by, row.addressed_by),
-                         ("being_fixed", pr_key, None))
+        self._assert_state(ledger_id, "being_fixed", being_fixed_by=pr_key)
 
         self.run_loop(board=self.board)
-        row = self.follow_ups_by_id()[ledger_id]
-        self.assertEqual((row.state, row.being_fixed_by, row.addressed_by),
-                         ("being_fixed", pr_key, None))
+        self._assert_state(ledger_id, "being_fixed", being_fixed_by=pr_key)
 
     def test_cli_refuses_link_for_linear_project_without_writes(self):
         fix_key = self.file_ticket()
@@ -1430,6 +1388,112 @@ class LinkFollowUpTests(_FollowUpCliCase):
         self.assertEqual(code, 1)
         self.assertIn("native-board", err)
         self.assertEqual(list(self.conn.iterdump()), before)
+
+    def test_pr_merge_queue_poll_refuses_cancel_and_link_until_outcome(self):
+        from holophyte.loop.gates import MergeParked
+        from holophyte.pr import github, merge_queue, pr_status, pullrequest
+
+        def q_resp(merged=False, queued=False, oid=None):
+            return {"repository": {"pullRequest": {
+                "state": "MERGED" if merged else "OPEN", "merged": merged,
+                "mergeCommit": {"oid": oid} if oid else None,
+                "isInMergeQueue": queued}}}
+
+        fix_key, ledger_id, late_id, rev = self._linked_pair("PR merge queue")
+        pr_run, branch, wt, sha = self._start_pr_run(fix_key, "pr-queue")
+        merge_sha, probed = "d" * 40, []
+        polls = iter([q_resp(queued=True), q_resp(merged=True, oid=merge_sha)])
+
+        def snap():
+            return tuple(self.read(sql) for sql in (
+                "SELECT id, status, boardColumn, revision FROM tickets",
+                "SELECT id, phase, outcome, stopRequested, endedAt FROM runs",
+                "SELECT id, kind, payload FROM runEvents",
+                "SELECT * FROM interventions"))
+
+        def probe_between_polls(_seconds):
+            before = snap()
+            cancel, link = self._probe_cancel_and_link(
+                fix_key, rev, late_id, "queue cancel")
+            probed.append((cancel, link, before, snap()))
+
+        pull = pr_status.parse_pr_url(URL)
+        with patch.object(merge_queue, "merge_queue_required", return_value=True), \
+                patch.object(merge_queue, "enqueue_pull_request",
+                             return_value="2026-12-16T00:00:00Z"), \
+                patch("sys.stdout", io.StringIO()):
+            with patch.object(github, "graphql",
+                              side_effect=lambda *a, **k: next(polls)), \
+                    patch.object(github, "SLEEP", side_effect=probe_between_polls):
+                landed = pullrequest._merge_pr(
+                    self.project, self.conn, pr_run, self.board, fix_key, branch,
+                    wt, sha, 0.01, pull)
+
+            self.assertEqual(landed, merge_sha)
+            [(cancel, link, before, after)] = probed
+            self._assert_probe_refused(cancel, link, "merging", "merging")
+            self.assertEqual(after, before)
+            self._assert_settled_pair(ledger_id, late_id, fix_key)
+
+            park_key, park_ledger = self._link_ledger("Queue ejected")
+            park_run, park_branch, park_wt, park_sha = self._start_pr_run(
+                park_key, "pr-ejected")
+            with patch.object(github, "graphql", return_value=q_resp()), \
+                    patch.object(merge_queue, "red_group", return_value=None), \
+                    patch("holophyte.pr.pullrequest._pr_seen", return_value=None), \
+                    self.assertRaises(MergeParked):
+                pullrequest._merge_pr(
+                    self.project, self.conn, park_run, self.board, park_key,
+                    park_branch, park_wt, park_sha, 0.01, pull)
+        self.cancel_ticket(park_key, "dequeued")
+        self._assert_state(park_ledger, "ledger")
+
+    def test_follow_up_events_capture_default_timestamp_before_writer_lock(self):
+        fu = store.follow_ups
+        fix_key, cancel_key = self.file_ticket(), self.file_ticket()
+        fix_ticket = store.read.ticket_by_identifier(self.conn, fix_key)
+        fix_run = store.claim(self.conn, self.project_id, fix_ticket.id)
+        f1 = self.add_follow_up("guardrail", "Lock manual", settle_as="ledger")
+        f2 = self.add_follow_up("guardrail", "Lock settle", settle_as="ledger")
+        f3 = self.add_follow_up("guardrail", "Lock cancel", settle_as="ledger")
+        fu.link_follow_up(self.conn, f2, fix_key)
+        fu.link_follow_up(self.conn, f3, cancel_key)
+        locker = store.open(str(self.project.store_path))
+        self.addCleanup(locker.close)
+
+        cases = (
+            ("follow_up_linked", f1, fu.link_follow_up, (f1, fix_key)),
+            ("follow_up_unlinked", f1, fu.unlink_follow_up, (f1,)),
+            ("follow_up_addressed", f1, fu.address_follow_up, (f1, fix_key)),
+            ("follow_up_addressed", f2, fu.settle_linked_follow_ups, (fix_run,)),
+            ("follow_up_unlinked", f3, fu.unlink_ticket_follow_ups,
+             (self.project_id, cancel_key)),
+        )
+        for kind, follow_up_id, fn, args in cases:
+            with self.subTest(kind=kind, follow_up_id=follow_up_id):
+                locker.execute("BEGIN IMMEDIATE")
+                started, called_at, err = threading.Event(), [], []
+                def run_action(f=fn, a=args, s=started, ts=called_at, e=err):
+                    ts.append(int(time.time() * 1000))
+                    s.set()
+                    try:
+                        f(self.conn, *a)
+                    except BaseException as exc:
+                        e.append(exc)
+                worker = threading.Thread(target=run_action)
+                worker.start()
+                self.assertTrue(started.wait(5))
+                time.sleep(0.15)
+                released_at = int(time.time() * 1000)
+                locker.commit()
+                worker.join(5)
+                self.assertFalse(err, err)
+                [(at,)] = self.conn.execute(
+                    "SELECT at FROM runEvents WHERE kind = ?"
+                    " AND json_extract(payload, '$.id') = ? ORDER BY id DESC LIMIT 1",
+                    (kind, follow_up_id)).fetchall()
+                self.assertGreaterEqual(at, called_at[0])
+                self.assertLess(at, released_at)
 
 
 if __name__ == "__main__":

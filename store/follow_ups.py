@@ -275,8 +275,7 @@ def _check_linkable(conn, follow_up_id, key):
         "                  AND r.phase = 'blocked_on_operator'"
         "                  AND r.parkKind IS NOT 'contradiction'))),"
         " EXISTS (SELECT 1 FROM runs r WHERE r.ticketId = t.id"
-        "         AND r.endedAt IS NULL AND r.phase = 'merging'"
-        "         AND r.prUrl IS NULL)"
+        "         AND r.endedAt IS NULL AND r.phase = 'merging')"
         " FROM tickets t WHERE t.projectId = ? AND t.linearIdentifier = ?",
         (row[13], key)).fetchone()
     if ticket is None:
@@ -316,35 +315,38 @@ def _record_follow_up_event(conn, run_id, follow_up_id, kind, fingerprint,
 def address_follow_up(conn, follow_up_id, by, note=None, now=None, *,
                       ticket_verified=False):
     is_ticket, clean_note = _validate_inputs(follow_up_id, by, note)
+    now = _now(now)
     with _transaction(conn):
         row = _check_addressable(
             conn, follow_up_id, by, is_ticket,
             ticket_verified=ticket_verified)
         _record_follow_up_event(
             conn, row[1], follow_up_id, row[3], row[12],
-            "follow_up_addressed", f"addressed by {by}", _now(now),
+            "follow_up_addressed", f"addressed by {by}", now,
             by=by, note=clean_note)
     return WindowFollowUp(*row[:12], state="addressed", addressed_by=by)
 
 
 def link_follow_up(conn, follow_up_id, key, note=None, now=None):
     clean_note = _validate_link_inputs(follow_up_id, key, note)
+    now = _now(now)
     with _transaction(conn):
         row = _check_linkable(conn, follow_up_id, key)
         _record_follow_up_event(
             conn, row[1], follow_up_id, row[3], row[12],
-            "follow_up_linked", f"linked to {key}", _now(now),
+            "follow_up_linked", f"linked to {key}", now,
             key=key, note=clean_note)
     return WindowFollowUp(*row[:12], state="being_fixed", being_fixed_by=key)
 
 
 def unlink_follow_up(conn, follow_up_id, now=None):
     _validate_id(follow_up_id)
+    now = _now(now)
     with _transaction(conn):
         row, linked_key, base = _check_unlinkable(conn, follow_up_id)
         _record_follow_up_event(
             conn, row[1], follow_up_id, row[3], row[12],
-            "follow_up_unlinked", f"unlinked from {linked_key}", _now(now),
+            "follow_up_unlinked", f"unlinked from {linked_key}", now,
             key=linked_key)
     return WindowFollowUp(*row[:12], state=base)
 
@@ -370,6 +372,7 @@ def _record_linked_follow_ups(conn, project_id, ticket_key, event, detail,
 
 
 def settle_linked_follow_ups(conn, run_id, now=None):
+    now = _now(now)
     with _transaction(conn):
         origin = conn.execute(
             "SELECT r.projectId, t.linearIdentifier FROM runs r"
@@ -380,14 +383,15 @@ def settle_linked_follow_ups(conn, run_id, now=None):
         project_id, key = origin
         return _record_linked_follow_ups(
             conn, project_id, key, "follow_up_addressed",
-            f"addressed by {key}", _now(now), by=key, note=None)
+            f"addressed by {key}", now, by=key, note=None)
 
 
 def unlink_ticket_follow_ups(conn, project_id, key, now=None):
+    now = _now(now)
     with _transaction(conn):
         return _record_linked_follow_ups(
             conn, project_id, key, "follow_up_unlinked",
-            f"unlinked from {key} (ticket canceled)", _now(now), key=key)
+            f"unlinked from {key} (ticket canceled)", now, key=key)
 
 
 @dataclass(frozen=True)
