@@ -295,14 +295,6 @@ def _active_factory_merge(conn, ticket_id):
     return event_id, run_id, data.get("pr_url") or pr_url, mode
 
 
-def _closed_ticket_state(status, column, merged_run):
-    if status == "merged" or merged_run:
-        return "merged"
-    if column == "canceled":
-        return "canceled"
-    return "abandoned" if status == "abandoned" else None
-
-
 def _check_linkable(conn, follow_up_id, key):
     row, state, _, _ = _fetch_follow_up(conn, follow_up_id)
     if state not in _LINKABLE_STATES:
@@ -325,7 +317,9 @@ def _check_linkable(conn, follow_up_id, key):
     if ticket is None:
         raise ValueError(f"{key!r} is not a ticket of this project")
     ticket_id, status, column, merged_run = ticket
-    closed = _closed_ticket_state(status, column, merged_run)
+    closed = ("merged" if status == "merged" or merged_run
+              else "canceled" if column == "canceled"
+              else "abandoned" if status == "abandoned" else None)
     if closed is not None:
         raise AddressRefused(
             f"{key} is {closed}; link an open ticket instead", closed)

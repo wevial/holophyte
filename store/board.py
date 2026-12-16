@@ -468,20 +468,21 @@ def _refuse_merged_park(conn, ticket_id, identifier, now=None,
             else "is merging its pull request and cannot be canceled")
         raise FilingRefused([f"{identifier}'s run {run_id} {reason}; nothing changed"])
     active = _active_factory_merge(conn, ticket_id)
-    if active is not None:
-        event_id, queued_run, _, mode = active
-        if cleared_queue is not None and cleared_queue[0] == event_id:
-            _, pr_url, why, clear_kind = cleared_queue
-            record_event(
-                conn, queued_run, clear_kind,
-                f"{pr_url} {why}", level="detail", now=now,
-                payload=json.dumps({"pr_url": pr_url}))
-        else:
-            what = ("is in the merge queue" if mode == "queue"
-                    else "has an unresolved merge request")
-            raise FilingRefused([
-                f"{identifier}'s run {queued_run} {what} and"
-                " cannot be canceled; nothing changed"])
+    if active is None:
+        return
+    event_id, queued_run, _, mode = active
+    if cleared_queue is not None and cleared_queue[0] == event_id:
+        _, pr_url, why, clear_kind = cleared_queue
+        record_event(
+            conn, queued_run, clear_kind,
+            f"{pr_url} {why}", level="detail", now=now,
+            payload=json.dumps({"pr_url": pr_url}))
+        return
+    what = ("is in the merge queue" if mode == "queue"
+            else "has an unresolved merge request")
+    raise FilingRefused([
+        f"{identifier}'s run {queued_run} {what} and"
+        " cannot be canceled; nothing changed"])
 
 
 def _close_parked_run(conn, ticket_id, identifier, now):

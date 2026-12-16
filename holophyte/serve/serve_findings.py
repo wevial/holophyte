@@ -253,6 +253,8 @@ def _call_finding(conn, follow_up_id, fn):
 
 
 def _verify_link_merge(project, key, pr_url):
+    if not pr_url:
+        return None
     from holophyte.pr import pr_status
     pull = pr_status.parse_pr_url(pr_url)
     if pull is None:
@@ -283,12 +285,11 @@ def _run_finding_action(project, follow_up_id, preflight, apply, detail, *,
         lambda conn: preflight(conn, live_board))
     if failure is not None:
         return failure
-    if live_board and board_check is not None:
-        if (failure := board_check(project, board)) is not None:
-            return failure
-    if live_check is not None:
-        if (failure := live_check(project, checked)) is not None:
-            return failure
+    if live_board and (failure := board_check(project, board)) is not None:
+        return failure
+    if live_check is not None and (
+            failure := live_check(project, checked)) is not None:
+        return failure
     row, failure = _call_finding(
         open_store(project if prepare is None else prepare()), follow_up_id,
         lambda conn: apply(conn, live_board))
@@ -329,18 +330,13 @@ def link_finding_action(project, body, *, prepare=None):
     if error is not None:
         return error
     follow_up_id, key, note, _ = parsed
-
-    def check_live(proj, merge_pr):
-        if merge_pr is not None:
-            return _verify_link_merge(proj, key, merge_pr)
-        return None
-
     return _run_finding_action(
         project, follow_up_id,
         lambda conn, _: _link_preflight(conn, follow_up_id, key),
         lambda conn, _: link_follow_up(conn, follow_up_id, key, note=note),
         lambda row: f"follow-up {row.id} linked to {row.being_fixed_by}",
-        live_check=check_live,
+        live_check=lambda proj, merge_pr: _verify_link_merge(
+            proj, key, merge_pr),
         prepare=prepare)
 
 
