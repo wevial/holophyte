@@ -1176,7 +1176,6 @@ export const findingsSchema = z.looseObject({
   runs: z.array(findingsRunSchema),
   follow_ups: z.array(followUpRowSchema),
   ticket_defects: z.array(ticketDefectSchema).default([]),
-  linkable: z.boolean().optional(),
 });
 export type Findings = z.infer<typeof findingsSchema>;
 

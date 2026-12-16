@@ -191,8 +191,7 @@ def _dispatch(target, conn, run_id, provider, task, ticket_id, refresh=True):
         elif merged:
             release_run(conn, run_id, True,
                         merge_sha=merged if isinstance(merged, str) else None)
-            if getattr(provider, "native", False) is True:
-                settle_linked(conn, run_id)
+            settle_linked(conn, run_id)
             settle_follow_ups(target, conn, run_id)
             mirror_status(conn, ticket_id, "merged", provider)
             close_reverted(conn, run_id, provider)

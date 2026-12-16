@@ -85,8 +85,7 @@ def _run_after(project, conn, run_id, provider, task_id, merge_sha, commands):
         why = (f"[merge] after command failed with exit {done.returncode}:"
                f" {cmd}\n{tail}")
         if conn is not None and run_id is not None:
-            if getattr(provider, "native", False) is True:
-                record_landed_merge(conn, run_id, merge_sha)
+            record_landed_merge(conn, run_id, merge_sha)
             ticket_id = store.read.run_snapshot(conn, run_id).ticketId
             if not block_ticket(conn, ticket_id, provider, why):
                 print(f"[holo2] {task_id} could not be moved to"

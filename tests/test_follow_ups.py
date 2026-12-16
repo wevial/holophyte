@@ -5,6 +5,7 @@ Run: python3 -m unittest discover -s tests -p 'test_follow_ups.py' -v
 from __future__ import annotations
 
 import io
+import json
 import sqlite3
 import sys
 import threading
@@ -556,20 +557,45 @@ class LinearMergeTests(LoopRuns):
             "SELECT kind, settledAt FROM followUps ORDER BY id"),
             [("feature", None), ("guardrail", None)])
 
-    def test_linear_local_merge_skips_native_merge_guard_and_linked_settlement(self):
+    def test_linear_local_merge_settles_linked_finding_and_skips_native_guard(self):
         board = Recording(key="KO-901")
+        with closing(open_store(self.project)) as conn:
+            project_id = store.tickets.ensure_project(
+                conn, "team-under-test", self.target)
+            prior = store.tickets.mirror_ticket(
+                conn, project_id, linear_issue_id="issue-100",
+                linear_identifier="KO-100", title="prior",
+                acceptance_criteria=["ok"], verification_commands=["true"],
+                time_box_ms=20 * 60_000)
+            store.tickets.transition(conn, prior, "in_flight")
+            prior_run = store.claim(conn, project_id, prior)
+            ledger_id = store.follow_ups.record_follow_up(
+                conn, prior_run, "f" * 40, "guardrail", True,
+                "Settle on Linear merge", fingerprint="fp-lin", now=1000)
+            store.follow_ups.settle_ledger(conn, ledger_id, now=2000)
+            finish_run(conn, prior_run, "merged")
+            store.tickets.transition(conn, prior, "merged")
+            store.tickets.mirror_ticket(
+                conn, project_id, linear_issue_id="iss-131",
+                linear_identifier="KO-131", title="add a thing",
+                acceptance_criteria=[
+                    "Given the thing, when it runs, then it works"],
+                verification_commands=["echo ok"],
+                time_box_ms=5 * 60_000)
+            store.follow_ups.link_follow_up(conn, ledger_id, "KO-131")
+
         with patch("holophyte.loop.merge_gate._begin_native_merge",
-                   side_effect=AssertionError("native stop guard ran")), \
-                patch.object(store, "record_merge_landed",
-                             side_effect=AssertionError("landed write ran")), \
-                patch("holophyte.loop.follow_ups.settle_linked",
-                      side_effect=AssertionError("linked settlement ran")), \
-                patch("holophyte.loop.dispatch.settle_linked",
-                      side_effect=AssertionError("dispatch linked ran")):
+                   side_effect=AssertionError("native stop guard ran")):
             out = self.merge(board, Commit("linear work"), APPROVE)
 
-        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)],
-                         out)
+        self.assertEqual(self.read(
+            "SELECT r.outcome FROM runs r JOIN tickets t ON t.id = r.ticketId"
+            " WHERE t.linearIdentifier = 'KO-131'"), [("merged",)], out)
+        with closing(store.read.open_readonly(self.project.store_path)) as ro:
+            by_id = {row.id: row
+                     for row in store.follow_ups.follow_ups_since(ro, 0)}
+        self.assertEqual((by_id[ledger_id].state, by_id[ledger_id].addressed_by),
+                         ("addressed", "KO-131"))
 
 
 class AddressFollowUpTests(FollowUpCliCase):
@@ -1098,9 +1124,10 @@ class LinkFollowUpTests(FollowUpCliCase):
             f"SELECT 1 FROM runEvents WHERE runId = {run_id}"
             " AND kind = 'linked_follow_up_settle_failed'"))
 
-    def test_parked_pr_reconciliation_does_not_settle_linked_finding(self):
+    def test_pr_reconciliation_settles_only_factory_enqueued_merges(self):
+        from holophyte.host import reconcile
         self._finish_origin()
-        pr_key, ledger_id = self._link_ledger("Parked PR out of scope")
+        pr_key, ledger_id = self._link_ledger("Parked PR external merge")
         pr_ticket = store.read.ticket_by_identifier(self.conn, pr_key)
         store.tickets.transition(self.conn, pr_ticket.id, "in_flight")
         pr_run = store.claim(self.conn, self.project_id, pr_ticket.id)
@@ -1113,6 +1140,98 @@ class LinkFollowUpTests(FollowUpCliCase):
             f"SELECT outcome, mergeSha FROM runs WHERE id = {pr_run}"),
             [("merged", "b" * 40)])
         self._assert_state(ledger_id, "being_fixed", being_fixed_by=pr_key)
+
+        q_key, q_ledger = self._link_ledger("Queue timeout factory merge")
+        ticks = iter([0.0, 9999.0])
+        q_run = self._merge_queued(
+            q_key, "pr-timeout-reconcile",
+            graphql=lambda *a, **k: self._q_resp(queued=True),
+            ticks=lambda: next(ticks), expect_park=True)
+        self._reconcile_pr(q_key, "e" * 40)
+        self.assertEqual(self.read(
+            f"SELECT outcome, mergeSha FROM runs WHERE id = {q_run}"),
+            [("merged", "e" * 40)])
+        self._assert_state(q_ledger, "addressed", addressed_by=q_key)
+
+        fail_key, fail_ledger = self._link_ledger("Failed PR external merge")
+        fail_run, *_ = self._start_pr_run(fail_key, "pr-failed-reconcile")
+        fail_ticket = store.read.ticket_by_identifier(self.conn, fail_key)
+        store.record_event(
+            self.conn, fail_run, "pr_merge_requested", "requested",
+            level="detail", payload=json.dumps({"pr_url": URL, "mode": "direct"}))
+        store.record_ledger(self.conn, fail_run, "failure", "failed")
+        store.release(self.conn, fail_run, "failed", "502")
+        with store.operate.acting_as("supervisor"):
+            reconcile.close_out_landed(
+                self.project, self.conn, fail_ticket.id,
+                "merged outside loop", self.board, fail_run)
+        self._assert_state(fail_ledger, "being_fixed", being_fixed_by=fail_key)
+
+    def test_cancel_during_pr_pre_merge_fetch_stops_before_merge_api(self):
+        from holophyte.loop.stop import Aborted
+        from holophyte.pr import github, merge_queue, pr_status, pullrequest
+        fix_key, ledger_id = self._link_ledger("Cancel during PR fetch")
+        rev = self._revision(fix_key)
+        pr_run, branch, wt, sha = self._start_pr_run(fix_key, "pr-fetch-cancel")
+        self.project.config_path.write_text(
+            NATIVE + '[merge]\nmode = "pr"\nrequire_up_to_date = true\n')
+        self.project._config = None
+        pull = pr_status.parse_pr_url(URL)
+        cancel_results = []
+
+        def cancel_on_fetch(*_a, **_k):
+            cancel_results.append(
+                self._run_cancel(fix_key, rev, "cancel during pre-merge fetch"))
+            return None
+
+        with patch.object(pullrequest, "_behind_main",
+                          side_effect=cancel_on_fetch), \
+                patch.object(merge_queue, "merge_queue_required",
+                             return_value=False), \
+                patch.object(github, "merge_pull_request",
+                             side_effect=AssertionError("merge API called")), \
+                patch.object(github, "push_branch"), \
+                patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(Aborted):
+                pullrequest._merge_pr(
+                    self.project, self.conn, pr_run, self.board, fix_key,
+                    branch, wt, sha, 60, pull)
+        self.assertEqual(len(cancel_results), 1)
+        self.assertEqual(cancel_results[0][0], 0, cancel_results[0][1])
+        self.assertEqual(
+            self._ticket_run(fix_key, "r.outcome, t.status, t.boardColumn"),
+            ("abandoned", "abandoned", "canceled"))
+        self._assert_state(ledger_id, "ledger")
+
+        live_key, live_ledger, live_late, live_rev = self._linked_pair(
+            "Cancel during PR merge API")
+        live_run, live_branch, live_wt, live_sha = self._start_pr_run(
+            live_key, "pr-api-cancel")
+        probed = []
+
+        open_pr = pr_status.PullStatus(merged=False, closed=False)
+
+        def probe_in_merge(*_a, **_k):
+            with patch.object(pr_status, "pull_status", return_value=open_pr):
+                probed.append(self._probe_cancel_and_link(
+                    live_key, live_rev, live_late, "in-flight merge cancel"))
+            return "9" * 40
+
+        with patch.object(merge_queue, "merge_queue_required",
+                          return_value=False), \
+                patch.object(github, "merge_pull_request",
+                             side_effect=probe_in_merge), \
+                patch("sys.stdout", io.StringIO()):
+            landed = pullrequest._merge_pr(
+                self.project, self.conn, live_run, self.board, live_key,
+                live_branch, live_wt, live_sha, 60, pull)
+        self.assertEqual(landed, "9" * 40)
+        self.assertEqual(len(probed), 1)
+        cancel, link = probed[0]
+        self.assertEqual((cancel[0], link[0]), (1, 0), (cancel, link))
+        self.assertIn("merging", cancel[1])
+        self._assert_state(live_ledger, "addressed", addressed_by=live_key)
+        self._assert_state(live_late, "addressed", addressed_by=live_key)
 
     def test_pr_merge_queue_poll_refuses_cancel_and_allows_link(self):
         from holophyte.pr import pr_status

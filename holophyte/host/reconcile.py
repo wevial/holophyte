@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from time import time
 
 import store
+import store.follow_ups
 import store.read
 import store.tickets
 from holophyte import deadline
@@ -160,6 +161,7 @@ def _ask_before_cancel(target, conn, provider, ticket_id):
               f" read before its cancel ({e}); the run stays parked")
         return "wait"
     GITHUB_BUDGET.remember(status)
+    _note_queue_departure(conn, ticket.id, ticket.runId, pull, status)
     if status.merged:
         _land_github_merge(target, conn, provider, ticket, pull, status)
         return "landed"
@@ -208,6 +210,7 @@ def _reconcile_pull_requests(target, conn, project, provider,
                   f" be read ({e}); the run stays parked")
             continue
         GITHUB_BUDGET.remember(status)
+        _note_queue_departure(conn, ticket.id, ticket.runId, pull, status)
         low = _budget_low()
         if status.merged:
             _land_github_merge(target, conn, provider, ticket, pull, status)
@@ -520,6 +523,38 @@ def _parked_pull_request(conn, ticket_id):
     return None if row is None else row[0]
 
 
+def _note_queue_departure(conn, ticket_id, run_id, pull, status):
+    if status.merged or not (status.closed or status.in_merge_queue is False):
+        return
+    with store.transaction(conn):
+        active = store.follow_ups._active_factory_merge(conn, ticket_id)
+        if (active is None or active.kind != "merge_queue_enqueued"
+                or active.run_id != run_id):
+            return
+        why = ("closed unmerged" if status.closed
+               else "no longer in the merge queue")
+        store.record_event(
+            conn, run_id, "merge_queue_left", f"{pull.url} {why}",
+            level="detail", payload=json.dumps({"pr_url": pull.url}))
+
+
+def _factory_queued_merge_matches(conn, ticket_id, run_id, pull, head_sha):
+    active = store.follow_ups._active_factory_merge(conn, ticket_id)
+    if (active is None or active.kind != "merge_queue_enqueued"
+            or active.run_id != run_id):
+        return False
+    if active.pr_url is not None and active.pr_url != pull.url:
+        return False
+    if head_sha is not None and active.sha is not None and head_sha != active.sha:
+        store.record_event(
+            conn, run_id, "merge_queue_left",
+            f"{pull.url} merged at {head_sha[:12]}, not enqueued sha"
+            f" {active.sha[:12]}",
+            level="detail", payload=json.dumps({"pr_url": pull.url}))
+        return False
+    return True
+
+
 def _land_github_merge(target, conn, provider, ticket, pull, status):
     identifier, run_id = ticket.linearIdentifier, ticket.runId
     who = status.merged_by or "someone"
@@ -541,9 +576,14 @@ def _land_github_merge(target, conn, provider, ticket, pull, status):
             f"{pull.url} merged on GitHub by {who} as {short}; the run is"
             " closed out as merged", source="human", trigger="manual",
             actor="supervisor")
+        factory_queued = _factory_queued_merge_matches(
+            conn, ticket.id, run_id, pull, status.head_sha)
         store.release(conn, run_id, "merged", merge_sha=sha)
         store.set_question(conn, ticket.id, None)
         store.tickets.walk_ticket(conn, ticket.id, "merged")
+    if factory_queued:
+        from holophyte.loop.follow_ups import settle_linked
+        settle_linked(conn, run_id)
     mirror_push(conn, ticket.id, provider)
     close_reverted(conn, run_id, provider)
     from holophyte.babysit.queue_eject import unlabel_ended_run

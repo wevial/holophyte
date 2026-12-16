@@ -536,15 +536,32 @@ def _park_human(project, conn, run_id, provider, task_id, branch, sha, pull,
                 f" it:\n{quoted}", listed, reviewed=reviewed, park_kind="thread")
 
 
+def begin_pr_merge_request(conn, run_id, pull, sha, mode, *, track=True):
+    if conn is None or run_id is None:
+        return
+    summary = (f"requesting merge queue enqueue of {pull.url} at {sha[:12]}"
+               if mode == "queue"
+               else f"requesting direct merge of {pull.url} at {sha[:12]}")
+    payload = json.dumps({"pr_url": pull.url, "sha": sha, "mode": mode})
+    while True:
+        with store.transaction(conn):
+            stopped = conn.execute(
+                "SELECT 1 FROM runs r"
+                " JOIN interventions i ON i.id = r.stopRequested"
+                " WHERE r.id = ? AND r.endedAt IS NULL",
+                (run_id,)).fetchone()
+            if stopped is None:
+                if track:
+                    store.record_event(
+                        conn, run_id, "pr_merge_requested", summary,
+                        level="detail", payload=payload)
+                return
+        stop_if_requested(conn, run_id, "merging")
+
+
 def _direct_merge_pr(project, conn, run_id, pull, sha, *, track_merge=False):
     track = track_merge and conn is not None and run_id is not None
-    if track:
-        store.record_event(
-            conn, run_id, "pr_merge_requested",
-            f"requesting direct merge of {pull.url} at {sha[:12]}",
-            level="detail",
-            payload=json.dumps({"pr_url": pull.url, "sha": sha,
-                                "mode": "direct"}))
+    begin_pr_merge_request(conn, run_id, pull, sha, "direct", track=track)
     try:
         return github.merge_pull_request(project, pull, sha)
     except github.MergeRefused:
@@ -556,16 +573,17 @@ def _direct_merge_pr(project, conn, run_id, pull, sha, *, track_merge=False):
         raise
 
 
-def _land_pr_merge(project, conn, run_id, pull, sha, beat_s, native):
+def _land_pr_merge(project, conn, run_id, pull, sha, beat_s):
     with heartbeat_while(conn, run_id, beat_s):
+        stop_if_requested(conn, run_id, "merging")
         # A queue on main lands the PR itself, main and PR tested together.
         merge_sha = (merge_queue.land_through_queue(
                          project, conn, run_id, pull, sha,
-                         track_merge=native)
+                         track_merge=True)
                      if merge_queue.merge_queue_required(project, pull)
                      else _direct_merge_pr(project, conn, run_id, pull,
-                                           sha, track_merge=native))
-        if native and merge_sha:
+                                           sha, track_merge=True))
+        if merge_sha:
             run_state.record_landed_merge(conn, run_id, merge_sha)
     return merge_sha
 
@@ -596,11 +614,9 @@ def _merge_pr(project, conn, run_id, provider, task_id, branch, wt, sha, beat_s,
     if held:
         _park_on_pr(project, conn, run_id, provider, task_id, branch, sha, pull,
                     held, (), reviewed=reviewed)
-    native = (getattr(provider, "native", False) is True
-              or (provider is None and board_mode(project).kind == "native"))
     try:
         merge_sha = _land_pr_merge(
-            project, conn, run_id, pull, sha, beat_s, native)
+            project, conn, run_id, pull, sha, beat_s)
     except merge_queue.QueueLeft as left:
         removed = merge_queue.red_group(project, conn, run_id, pull, left)
         if removed is not None:

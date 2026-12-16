@@ -436,7 +436,7 @@ def _ready_if_met(conn, ticket_id, depends, status_of):
 
 
 def _merged_or_merging_run(conn, ticket_id):
-    return conn.execute(
+    row = conn.execute(
         "SELECT r.id, r.phase, r.mergeSha, r.prUrl, r.outcome FROM tickets t"
         " JOIN runs r ON r.ticketId = t.id"
         " WHERE t.id = ?"
@@ -445,13 +445,24 @@ def _merged_or_merging_run(conn, ticket_id):
         "       AND ((r.phase = 'blocked_on_operator'"
         "             AND r.parkKind IS NOT 'contradiction')"
         "            OR r.mergeSha IS NOT NULL"
-        "            OR r.phase = 'merging'))"
+        "            OR (r.phase = 'merging' AND r.prUrl IS NULL)))"
         "      OR (r.outcome = 'merged'"
         "          AND NOT EXISTS (SELECT 1 FROM runEvents e"
         "                          WHERE e.runId = r.id"
         "                          AND e.kind = 'reverted')))"
         " ORDER BY r.id DESC LIMIT 1",
         (ticket_id,)).fetchone()
+    if row is not None:
+        return row
+    active = _active_factory_merge(conn, ticket_id)
+    if active is None:
+        return None
+    return conn.execute(
+        "SELECT r.id, r.phase, r.mergeSha, r.prUrl, r.outcome FROM tickets t"
+        " JOIN runs r ON r.id = t.activeRunId"
+        " WHERE t.id = ? AND r.id = ? AND r.endedAt IS NULL"
+        " AND r.phase = 'merging' AND r.prUrl IS NOT NULL",
+        (ticket_id, active.run_id)).fetchone()
 
 
 def _refuse_merged_park(conn, ticket_id, identifier, now=None,
@@ -470,18 +481,17 @@ def _refuse_merged_park(conn, ticket_id, identifier, now=None,
     active = _active_factory_merge(conn, ticket_id)
     if active is None:
         return
-    event_id, queued_run, _, mode = active
-    if cleared_queue is not None and cleared_queue[0] == event_id:
+    if cleared_queue is not None and cleared_queue[0] == active.event_id:
         _, pr_url, why, clear_kind = cleared_queue
         record_event(
-            conn, queued_run, clear_kind,
+            conn, active.run_id, clear_kind,
             f"{pr_url} {why}", level="detail", now=now,
             payload=json.dumps({"pr_url": pr_url}))
         return
-    what = ("is in the merge queue" if mode == "queue"
+    what = ("is in the merge queue" if active.mode == "queue"
             else "has an unresolved merge request")
     raise FilingRefused([
-        f"{identifier}'s run {queued_run} {what} and"
+        f"{identifier}'s run {active.run_id} {what} and"
         " cannot be canceled; nothing changed"])
 
 

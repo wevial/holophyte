@@ -360,6 +360,7 @@ def _queue_mutation(target, pull, mutation, variables):
 
 
 def land_through_queue(target, conn, run_id, pull, sha, *, track_merge=False):
+    from holophyte.pr.pullrequest import begin_pr_merge_request
     track = track_merge and conn is not None and run_id is not None
 
     def record(kind, summary, **extra):
@@ -368,9 +369,7 @@ def land_through_queue(target, conn, run_id, pull, sha, *, track_merge=False):
                 conn, run_id, kind, summary, level="detail",
                 payload=json.dumps({"pr_url": pull.url, **extra}))
 
-    record("pr_merge_requested",
-           f"requesting merge queue enqueue of {pull.url} at {sha[:12]}",
-           sha=sha, mode="queue")
+    begin_pr_merge_request(conn, run_id, pull, sha, "queue", track=track)
     try:
         since = enqueue_pull_request(target, pull, sha)
     except github.MergeRefused:
