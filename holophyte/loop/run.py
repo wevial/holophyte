@@ -1,5 +1,6 @@
-import contextlib
+import sqlite3
 import subprocess
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,13 +9,24 @@ from time import monotonic
 from typing import Any
 
 import store
-import store.follow_ups
 import store.read
 from holophyte.board.projection import block_ticket, ledger
 from holophyte.config.config_tables import merge_config
 from holophyte.config.project import Project
 from holophyte.loop.gates import MergeParked
 from holophyte.redact import safe_print as print
+
+
+def retry_locked(step, attempts=3):
+    for attempt in range(attempts):
+        try:
+            return step()
+        except sqlite3.OperationalError as err:
+            lower = str(err).lower()
+            if attempt + 1 == attempts or (
+                    "locked" not in lower and "busy" not in lower):
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
 
 @dataclass(frozen=True)
@@ -51,6 +63,9 @@ def land(run: Run, verify: bool):
     sha, started, budget_min, rnd = run.sha, run.started, run.budget_min, run.rnd
     merge_sha = _merge(project, conn, run_id, provider, task_id, task, branch,
                        wt, sha)
+    if conn is not None and run_id is not None:
+        retry_locked(
+            lambda: store.record_merge_landed(conn, run_id, merge_sha))
     # Still under the merge lock; a failure parks, since the merge has landed.
     _run_after(project, conn, run_id, provider, task_id, merge_sha,
                merge_config(project).after)
@@ -84,16 +99,6 @@ def _run_after(project, conn, run_id, provider, task_id, merge_sha, commands):
                 print(f"[holo2] {task_id} could not be moved to"
                       " blocked_on_operator; parking the run anyway")
             store.park(conn, run_id, "blocked_on_operator", why)
-            try:
-                store.follow_ups.settle_linked_follow_ups(conn, run_id)
-            except Exception as e:
-                print(f"[holo2] linked follow-ups of run {run_id}"
-                      f" not settled: {e}")
-                with contextlib.suppress(Exception):
-                    store.record_event(
-                        conn, run_id, "follow_up_settle_failed",
-                        f"linked follow-ups not settled: {e}",
-                        level="detail")
         print(f"[holo2] parked after merge {merge_sha[:12]}: {why}")
         ledger(conn, run_id, task_id, "note",
                f"MERGED to main at {merge_sha}, then {why}\nThe merge stands;"

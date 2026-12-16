@@ -7,7 +7,7 @@ from pathlib import Path
 import store.read
 import store.schema
 from holophyte.board.provider import LinearBoard, board_for
-from holophyte.config.config_tables import sweep_config
+from holophyte.config.config_tables import board_mode, sweep_config
 from holophyte.host.supervisor import (
     CRITERION_STUCK,
     REVIEW_STUCK,
@@ -74,7 +74,8 @@ def findings(project, query):
     finally:
         conn.close()
     return 200, {"since": since, "until": until, "limit": limit, "runs": runs,
-                 "follow_ups": follow_ups, "ticket_defects": defects}
+                 "follow_ups": follow_ups, "ticket_defects": defects,
+                 "linkable": board_mode(project).kind == "native"}
 
 
 def ticket_defects(conn, since, until, limit, threshold):
@@ -298,6 +299,10 @@ def address_finding_action(project, body, *, prepare=None):
 
 
 def link_finding_action(project, body, *, prepare=None):
+    if board_mode(project).kind != "native":
+        return 409, {
+            "error": "linking findings to tickets is only supported for"
+                     " native-board projects"}
     parsed, error = _parse_ref_body(
         body, "key",
         "key must name an open ticket of this project",

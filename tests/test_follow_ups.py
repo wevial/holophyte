@@ -7,6 +7,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
 import sys
 import threading
 import unittest
@@ -1082,6 +1083,131 @@ class LinkFollowUpTests(_FollowUpCliCase):
         self.assertNotEqual(code, 0)
         self.assertIn("merged", err)
         self.assertEqual(list(self.conn.iterdump()), before_dump)
+
+    def test_cancel_during_after_merge_is_refused_and_keeps_linked_settlement(self):
+        fix_key = self.file_ticket()
+        ledger_id = self.add_follow_up("guardrail", "Cancel at after-merge",
+                                       settle_as="ledger")
+        late_id = self.add_follow_up("guardrail", "Late link at after-merge",
+                                     settle_as="ledger")
+        code, _, err = self.run_holo(
+            "finding", "link", str(ledger_id), fix_key)
+        self.assertEqual(code, 0, err)
+        (rev,) = self.read(
+            "SELECT revision FROM tickets"
+            f" WHERE linearIdentifier = '{fix_key}'")[0]
+
+        from holophyte.loop import run as loop_run
+        real_run_after = loop_run._run_after
+        cancel_results = []
+        link_results = []
+
+        def cancel_at_after(*args, **kwargs):
+            cancel_out = io.StringIO()
+            with patch.object(sys, "stdout", cancel_out):
+                status = holophyte.cli.entry.cli(
+                    [str(self.target), "--cancel", fix_key,
+                     "--revision", str(rev), "--note", "late cancel"])
+            cancel_results.append((status, cancel_out.getvalue()))
+            link_results.append(self.run_holo(
+                "finding", "link", str(late_id), fix_key))
+            return real_run_after(*args, **kwargs)
+
+        with patch.object(loop_run, "_run_after", side_effect=cancel_at_after):
+            out = self.run_loop(Commit("land before cancel"), APPROVE,
+                                board=self.board)
+
+        self.assertEqual(len(cancel_results), 1, out)
+        self.assertEqual(cancel_results[0][0], 1, cancel_results[0][1])
+        self.assertIn("already landed", cancel_results[0][1])
+        self.assertNotEqual(link_results[0][0], 0)
+        self.assertIn("merged", link_results[0][2])
+
+        [(outcome,)] = self.read(
+            "SELECT r.outcome FROM runs r JOIN tickets t ON t.id = r.ticketId"
+            f" WHERE t.linearIdentifier = '{fix_key}'")
+        self.assertEqual(outcome, "merged", out)
+        by_id = self.follow_ups_by_id()
+        self.assertEqual((by_id[ledger_id].state,
+                          by_id[ledger_id].addressed_by,
+                          by_id[ledger_id].being_fixed_by),
+                         ("addressed", fix_key, None))
+        self.assertEqual((by_id[late_id].state, by_id[late_id].being_fixed_by),
+                         ("ledger", None))
+
+    def test_transient_sqlite_lock_in_settlement_retries_and_addresses_finding(self):
+        fix_key = self.file_ticket()
+        ledger_id = self.add_follow_up("guardrail", "Transient lock on merge",
+                                       settle_as="ledger")
+        code, _, err = self.run_holo(
+            "finding", "link", str(ledger_id), fix_key)
+        self.assertEqual(code, 0, err)
+
+        real_settle = store.follow_ups.settle_linked_follow_ups
+        calls = 0
+
+        def flaky_settle(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return real_settle(*args, **kwargs)
+
+        with patch.object(store.follow_ups, "settle_linked_follow_ups",
+                          side_effect=flaky_settle):
+            out = self.run_loop(Commit("fix under lock"), APPROVE,
+                                board=self.board)
+
+        self.assertGreaterEqual(calls, 2)
+        [(outcome,)] = self.read(
+            "SELECT r.outcome FROM runs r JOIN tickets t ON t.id = r.ticketId"
+            f" WHERE t.linearIdentifier = '{fix_key}'")
+        self.assertEqual(outcome, "merged", out)
+        row = self.follow_ups_by_id()[ledger_id]
+        self.assertEqual((row.state, row.addressed_by, row.being_fixed_by),
+                         ("addressed", fix_key, None))
+
+    def test_persistent_settlement_error_rolls_back_merged_release(self):
+        finish_run(self.conn, self.run_id, "merged")
+        fix_key = self.file_ticket()
+        fix_ticket = store.read.ticket_by_identifier(self.conn, fix_key)
+        ledger_id = self.add_follow_up("guardrail", "Atomic merge rollback",
+                                       settle_as="ledger")
+        store.follow_ups.link_follow_up(self.conn, ledger_id, fix_key)
+        store.tickets.transition(self.conn, fix_ticket.id, "in_flight")
+        fix_run = store.claim(self.conn, self.project_id, fix_ticket.id)
+        advance_phase(self.conn, fix_run, "merging")
+
+        with (patch("holophyte.loop.pipeline.run_task", return_value="d" * 40),
+              patch.object(
+                  store.follow_ups, "settle_linked_follow_ups",
+                  side_effect=sqlite3.OperationalError("database is locked"))):
+            with self.assertRaises(sqlite3.OperationalError):
+                dispatch._dispatch(
+                    self.project, self.conn, fix_run, StubProvider(),
+                    {"id": fix_key}, fix_ticket.id, refresh=False)
+
+        self.assertEqual(
+            self.read(f"SELECT outcome, endedAt FROM runs WHERE id = {fix_run}"),
+            [(None, None)])
+        self.assertEqual(
+            self.read(f"SELECT activeRunId FROM tickets WHERE id = {fix_ticket.id}"),
+            [(fix_run,)])
+        row = self.follow_ups_by_id()[ledger_id]
+        self.assertEqual((row.state, row.being_fixed_by, row.addressed_by),
+                         ("being_fixed", fix_key, None))
+
+    def test_cli_refuses_link_for_linear_project_without_writes(self):
+        fix_key = self.file_ticket()
+        ledger_id = self.add_follow_up("guardrail", "Linear refusal",
+                                       settle_as="ledger")
+        self.configure('[board]\nproject_id = "proj-1"\nteam = "KO"\n')
+        before = list(self.conn.iterdump())
+
+        code, _, err = self.run_holo("finding", "link", str(ledger_id), fix_key)
+        self.assertEqual(code, 1)
+        self.assertIn("native-board", err)
+        self.assertEqual(list(self.conn.iterdump()), before)
 
 
 if __name__ == "__main__":

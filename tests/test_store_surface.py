@@ -88,6 +88,9 @@ EXPECTED = [
     "record_ledger",
     "record_loop_restart",
     "record_loop_return",
+    # HOLO-939: record a landed direct merge's sha and settle its linked
+    # follow-ups before after-merge commands run.
+    "record_merge_landed",
     # KO-742: a ticket's board note, written with its ledger entry in store
     # mode for the host sweep to post.
     "record_note",

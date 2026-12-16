@@ -751,6 +751,9 @@
             "$ref": "#/$defs/TicketDefect"
           },
           "default": []
+        },
+        "linkable": {
+          "type": "boolean"
         }
       },
       "required": [

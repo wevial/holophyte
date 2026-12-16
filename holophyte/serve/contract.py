@@ -736,6 +736,7 @@ class Findings(TypedDict):
     runs: list[FindingsRun]
     follow_ups: list[FollowUpRow]
     ticket_defects: Annotated[list[TicketDefect], ClientDefault([])]
+    linkable: NotRequired[bool]
 
 
 class BoardTicket(TypedDict):

@@ -1,10 +1,8 @@
-import contextlib
 import traceback
 from pathlib import Path
 from time import time
 
 import store
-import store.follow_ups
 from holophyte.agents.review_workspace import cleanup_review_refs
 from holophyte.board.projection import (
     body_problems,
@@ -23,6 +21,7 @@ from holophyte.loop.escalation import escalate
 from holophyte.loop.failure_triage import triage_failure
 from holophyte.loop.follow_ups import settle as settle_follow_ups
 from holophyte.loop.gates import MergeParked, RunFailure, outcome_class_of
+from holophyte.loop.run import retry_locked
 from holophyte.loop.steer_cap import park_steered_cap
 from holophyte.redact import safe_print as print
 from holophyte.revert.close import close_reverted
@@ -160,19 +159,6 @@ class _Reexec:
 REEXEC = _Reexec()
 
 
-def _settle_linked(conn, run_id):
-    if conn is None or run_id is None:
-        return
-    try:
-        store.follow_ups.settle_linked_follow_ups(conn, run_id)
-    except Exception as e:
-        print(f"[holo2] linked follow-ups of run {run_id} not settled: {e}")
-        with contextlib.suppress(Exception):
-            store.record_event(
-                conn, run_id, "follow_up_settle_failed",
-                f"linked follow-ups not settled: {e}", level="detail")
-
-
 def _dispatch(target, conn, run_id, provider, task, ticket_id, refresh=True):
     from holophyte.loop.pipeline import run_task
 
@@ -203,10 +189,9 @@ def _dispatch(target, conn, run_id, provider, task, ticket_id, refresh=True):
         elif merged is SWEPT or merged is HANDED_OFF or merged is REEXEC:
             pass
         elif merged:
-            release_run(
+            retry_locked(lambda: release_run(
                 conn, run_id, True,
-                merge_sha=merged if isinstance(merged, str) else None)
-            _settle_linked(conn, run_id)
+                merge_sha=merged if isinstance(merged, str) else None))
             settle_follow_ups(target, conn, run_id)
             mirror_status(conn, ticket_id, "merged", provider)
             close_reverted(conn, run_id, provider)

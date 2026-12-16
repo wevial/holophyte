@@ -278,6 +278,7 @@ def _check_linkable(conn, follow_up_id, key):
         "               AND NOT EXISTS (SELECT 1 FROM runEvents e"
         "                               WHERE e.runId = r.id"
         "                               AND e.kind = 'reverted'))"
+        "              OR (r.endedAt IS NULL AND r.mergeSha IS NOT NULL)"
         "              OR (r.id = t.lastRunId AND r.endedAt IS NULL"
         "                  AND r.phase = 'blocked_on_operator'"
         "                  AND r.parkKind IS NOT 'contradiction')))"

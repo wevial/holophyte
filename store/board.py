@@ -435,14 +435,22 @@ def _ready_if_met(conn, ticket_id, depends, status_of):
 
 def _refuse_merged_park(conn, ticket_id, identifier):
     row = conn.execute(
-        "SELECT r.id FROM tickets t JOIN runs r ON r.id = t.lastRunId"
+        "SELECT r.id, r.phase FROM tickets t"
+        " JOIN runs r ON r.id IN (t.activeRunId, t.lastRunId)"
         " WHERE t.id = ? AND r.endedAt IS NULL"
-        " AND r.phase = 'blocked_on_operator'"
-        " AND r.parkKind IS NOT 'contradiction'", (ticket_id,)).fetchone()
+        " AND ((r.phase = 'blocked_on_operator'"
+        "       AND r.parkKind IS NOT 'contradiction')"
+        "      OR r.mergeSha IS NOT NULL)", (ticket_id,)).fetchone()
     if row is not None:
+        run_id, phase = row
+        if phase == "blocked_on_operator":
+            raise FilingRefused([
+                f"{identifier}'s run {run_id} is parked blocked_on_operator"
+                " after its merge landed and cannot end abandoned;"
+                " nothing changed"])
         raise FilingRefused([
-            f"{identifier}'s run {row[0]} is parked blocked_on_operator after"
-            " its merge landed and cannot end abandoned; nothing changed"])
+            f"{identifier}'s run {run_id} has already landed its merge on main"
+            " and cannot be canceled; nothing changed"])
 
 
 def _close_parked_run(conn, ticket_id, identifier, now):

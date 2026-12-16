@@ -68,7 +68,8 @@ def release(conn, run_id, outcome, reason=None, now=None,
                         else None)
         conn.execute(
             "UPDATE runs SET endedAt = ?, outcome = ?, outcomeReason = ?,"
-            " outcomeClass = ?, resumePhase = ?, mergeSha = ?, failureKind = ?,"
+            " outcomeClass = ?, resumePhase = ?, mergeSha = COALESCE(?, mergeSha),"
+            " failureKind = ?,"
             " candidateSha = COALESCE(?, candidateSha),"
             " reviewRoundCount = (SELECT COUNT(*) FROM reviewRounds"
             "                     WHERE runId = ? AND verdict != 'error')"
@@ -81,6 +82,9 @@ def release(conn, run_id, outcome, reason=None, now=None,
             " WHERE id = ? AND activeRunId = ?",
             (run_id, ticket_id, run_id),
         )
+        if outcome == "merged":
+            from . import follow_ups
+            follow_ups.settle_linked_follow_ups(conn, run_id, now=now)
 
 
 class RequeueRefused(Exception):

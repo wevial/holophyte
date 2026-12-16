@@ -26,6 +26,7 @@ from .schema import (  # noqa: F401
 from .writes import (  # noqa: F401
     clear_merge_sha,
     clear_push,
+    record_merge_landed,
     record_push,
     set_board_state,
     set_gone_since,

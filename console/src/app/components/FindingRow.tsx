@@ -119,7 +119,7 @@ function useRowAction(action: RowAction | null, polled: string, read: number) {
       await send(
         { label: "Unlink", base: activeAction.base, route: "/actions/finding-unlink", body: { id: activeAction.id }, said: `Unlinked ${activeAction.key} from finding.` },
         restore ? null : unlinkedFate,
-        restore ? null : { kind: "address", base: activeAction.base, id: activeAction.id, off: activeAction.off },
+        restore ? null : { kind: "address", base: activeAction.base, id: activeAction.id, linkable: activeAction.linkable, off: activeAction.off },
         true,
       );
       return;
@@ -142,7 +142,7 @@ function useRowAction(action: RowAction | null, polled: string, read: number) {
     const post = linking
       ? { label: "Link ticket", route: "/actions/finding-link", body: { id: activeAction.id, key: value }, said: `Linked finding to ${value}.` }
       : { label: "Mark addressed", route: "/actions/finding-address", body: { id: activeAction.id, by: value }, said: `Marked finding addressed by ${value}.` };
-    const next: RowAction | null = linking ? { kind: "unlink", base: activeAction.base, id: activeAction.id, key: value, off: activeAction.off } : null;
+    const next: RowAction | null = linking ? { kind: "unlink", base: activeAction.base, id: activeAction.id, key: value, linkable: activeAction.linkable, off: activeAction.off } : null;
     if (await send({ ...post, base: activeAction.base }, linking ? beingFixedFate(value) : addressedFate(value), next, linking)) openMode(null);
   };
 
@@ -168,17 +168,20 @@ function RowActionButton({ action, busy, press }: { action: Exclude<RowAction, {
   );
 }
 
-function AddressAction({ off, state }: { off: string | null; state: ReturnType<typeof useRowAction> }) {
+function AddressAction({ action, state }: { action: Extract<RowAction, { kind: "address" }>; state: ReturnType<typeof useRowAction> }) {
   const { busy, mode, openMode, inputText, setInputText, save } = state;
+  const { off, linkable } = action;
   if (mode == null) {
     return (
       <>
         <Btn disabled={off != null} title={off ?? undefined} onClick={off != null ? undefined : () => openMode("address")}>
           Mark addressed
         </Btn>
-        <Btn disabled={off != null} title={off ?? undefined} onClick={off != null ? undefined : () => openMode("link")}>
-          Link ticket
-        </Btn>
+        {linkable && (
+          <Btn disabled={off != null} title={off ?? undefined} onClick={off != null ? undefined : () => openMode("link")}>
+            Link ticket
+          </Btn>
+        )}
       </>
     );
   }
@@ -267,7 +270,7 @@ export function FindingRow({ row, showProject }: { row: FindingRowView; showProj
               )}
               {rowAction.activeAction != null && (
                 rowAction.activeAction.kind === "address"
-                  ? <AddressAction off={rowAction.activeAction.off} state={rowAction} />
+                  ? <AddressAction action={rowAction.activeAction} state={rowAction} />
                   : <RowActionButton action={rowAction.activeAction} busy={rowAction.busy} press={rowAction.press} />
               )}
               {row.scout != null && <ScoutThis target={row.scout} />}

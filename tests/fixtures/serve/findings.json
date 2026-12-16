@@ -104,5 +104,6 @@
       "being_fixed_by": null
     }
   ],
-  "ticket_defects": []
+  "ticket_defects": [],
+  "linkable": false
 }

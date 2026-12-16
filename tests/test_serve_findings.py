@@ -518,6 +518,8 @@ class FindingsAddressActionTests(_FindingsActionCase):
 
 
 class FindingsLinkActionTests(_FindingsActionCase):
+    NATIVE = '[board]\nkind = "native"\nprefix = "KO"\n'
+
     def post_link(self, body, headers=_FindingsActionCase.BEARER):
         return self.request("POST", "/actions/finding-link",
                             headers=headers, body=body)
@@ -530,7 +532,7 @@ class FindingsLinkActionTests(_FindingsActionCase):
         rows = self.seed_follow_ups()
         first_key = self.seed_ticket(42)
         second_key = self.seed_ticket(43)
-        self.start_with_actions()
+        self.start_with_actions(self.NATIVE)
 
         code, _, _ = self.post_link({"id": rows["ledger"], "key": first_key},
                                     headers=None)
@@ -559,6 +561,7 @@ class FindingsLinkActionTests(_FindingsActionCase):
         code, _, listed = self.request(
             "GET", f"/findings?since={self.now - 7 * DAY}")
         self.assertEqual(code, 200)
+        self.assertTrue(listed["linkable"])
         by_id = {row["id"]: row for row in listed["follow_ups"]}
         self.assertEqual((by_id[rows["ledger"]]["state"],
                           by_id[rows["ledger"]]["being_fixed_by"]),
@@ -589,7 +592,7 @@ class FindingsLinkActionTests(_FindingsActionCase):
         canceled_key = self.seed_ticket(43)
         canceled = store.read.ticket_by_identifier(self.conn, canceled_key)
         store.set_board_state(self.conn, canceled.id, "Canceled", "canceled")
-        self.start_with_actions()
+        self.start_with_actions(self.NATIVE)
         before = list(self.conn.iterdump())
 
         for payload, expected in (
@@ -611,6 +614,22 @@ class FindingsLinkActionTests(_FindingsActionCase):
                 code, _, _ = self.post_unlink(payload)
                 self.assertEqual(code, expected)
 
+        self.assertEqual(list(self.conn.iterdump()), before)
+
+    def test_post_link_refuses_linear_project_and_findings_reports_not_linkable(self):
+        rows = self.seed_follow_ups()
+        open_key = self.seed_ticket(42)
+        self.start_with_actions('[board]\nproject_id = "proj-1"\nteam = "KO"\n')
+        before = list(self.conn.iterdump())
+
+        code, _, listed = self.request(
+            "GET", f"/findings?since={self.now - 7 * DAY}")
+        self.assertEqual(code, 200)
+        self.assertFalse(listed["linkable"])
+
+        code, _, body = self.post_link({"id": rows["ledger"], "key": open_key})
+        self.assertEqual(code, 409)
+        self.assertIn("native-board", body["error"])
         self.assertEqual(list(self.conn.iterdump()), before)
 
 
