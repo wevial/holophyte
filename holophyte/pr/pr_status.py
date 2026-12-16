@@ -109,8 +109,18 @@ query($owner: String!, $name: String!, $number: Int!) {
       timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) {
         nodes { ... on ClosedEvent { actor { login } } }
       }
-      state merged mergeable headRefOid mergeCommit { oid } mergedBy { login }
-      updatedAt title isDraft additions deletions changedFiles body
+      queueEvents: timelineItems(last: 20, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT,
+                                 REMOVED_FROM_MERGE_QUEUE_EVENT, MERGED_EVENT]) {
+        nodes {
+          __typename
+          ... on AddedToMergeQueueEvent { createdAt actor { login } enqueuer { login } }
+          ... on RemovedFromMergeQueueEvent { createdAt reason }
+          ... on MergedEvent { createdAt actor { login } }
+        }
+      }
+      state merged mergedAt mergeable headRefOid mergeCommit { oid } mergedBy { login }
+      isInMergeQueue mergeQueueEntry { enqueuedAt } updatedAt title isDraft additions
+      deletions changedFiles body
       head: commits(last: 1) { nodes { commit {
         deployments(last: 5) { nodes { latestStatus { state environmentUrl } } }
       } } }
@@ -122,6 +132,14 @@ query($owner: String!, $name: String!, $number: Int!) {
   viewer { login }
   rateLimit { remaining resetAt }
 }""" % (THREADS_PAGE, ACTIVITY_FIELDS)
+
+
+@dataclass(frozen=True)
+class QueueEvent:
+    kind: str
+    at: str
+    actor: str | None = None
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -150,6 +168,38 @@ class PullStatus:
     preview_url: str | None = None
     screenshots: tuple = ()
     videos: tuple = ()
+    in_merge_queue: bool | None = None
+    merged_at: str | None = None
+    viewer: str | None = None
+    queue_enqueued_at: str | None = None
+    queue_events: tuple = ()
+
+
+def _text(value):
+    return value if isinstance(value, str) and value else None
+
+
+def _queue_events(node):
+    connection = node.get("queueEvents")
+    nodes = connection.get("nodes") if isinstance(connection, dict) else None
+    if not isinstance(nodes, list):
+        return ()
+    events = []
+    for item in nodes:
+        if not isinstance(item, dict):
+            continue
+        kind, at = _text(item.get("__typename")), _text(item.get("createdAt"))
+        if kind is None or at is None:
+            continue
+        enqueuer = item.get("enqueuer")
+        actor = item.get("actor")
+        login = ((_text(enqueuer.get("login")) if isinstance(enqueuer, dict)
+                  else None)
+                 or (_text(actor.get("login")) if isinstance(actor, dict)
+                     else None))
+        events.append(QueueEvent(
+            kind=kind, at=at, actor=login, reason=_text(item.get("reason"))))
+    return tuple(events)
 
 
 def pull_status(target, pull):
@@ -165,11 +215,15 @@ def pull_status(target, pull):
     by = node.get("mergedBy") or {}
     threads = node.get("threadCount") or node.get("reviewThreads") or {}
     rate = data.get("rateLimit") or {}
-    updated = node.get("updatedAt")
-    decision = node.get("reviewDecision")
-    title = node.get("title")
+    decision = _text(node.get("reviewDecision"))
     draft = node.get("isDraft")
-    return PullStatus(title=title if isinstance(title, str) else None,
+    in_queue = node.get("isInMergeQueue")
+    viewer = _text((data.get("viewer") or {}).get("login"))
+    queue_entry = node.get("mergeQueueEntry")
+    enqueued_at = (_text(queue_entry.get("enqueuedAt"))
+                   if isinstance(queue_entry, dict) else None)
+    return PullStatus(title=node.get("title")
+                      if isinstance(node.get("title"), str) else None,
                       draft=draft if isinstance(draft, bool) else None,
                       additions=_count(node.get("additions")),
                       deletions=_count(node.get("deletions")),
@@ -177,35 +231,35 @@ def pull_status(target, pull):
                       preview_url=_preview_url(node),
                       screenshots=_screenshots(node.get("body")),
                       videos=_videos(node.get("body")),
-                      activity=activities(target, pull, node,
-                      (data.get("viewer") or {}).get("login"), graphql, rate),
+                      activity=activities(target, pull, node, viewer, graphql,
+                                          rate),
                       merged=bool(node.get("merged")),
                       closed=node.get("state") == "CLOSED",
-                   closed_by=_closed_by(node),
+                      closed_by=_closed_by(node),
                       merge_sha=merge.get("oid") if isinstance(merge, dict)
                       else None,
                       merged_by=by.get("login") if isinstance(by, dict)
                       else None,
-                      updated_at=updated if isinstance(updated, str)
-                      else None,
+                      updated_at=_text(node.get("updatedAt")),
                       threads=_count(threads.get("totalCount")
                                      if isinstance(threads, dict) else None),
                       open_threads=_open_count(threads),
                       open_threads_floor=_counted_in_part(threads),
                       checks=_head_checks(node),
-                      review=decision.lower() if isinstance(decision, str)
-                      and decision else None,
-                      mergeable=node.get("mergeable")
-                      if isinstance(node.get("mergeable"), str)
-                      else None,
-                      head_sha=node.get("headRefOid")
-                      if isinstance(node.get("headRefOid"), str) else None,
+                      review=decision.lower() if decision else None,
+                      mergeable=_text(node.get("mergeable")),
+                      head_sha=_text(node.get("headRefOid")),
                       rate_remaining=_count(rate.get("remaining")
                                             if isinstance(rate, dict)
                                             else None),
-                      rate_reset=rate.get("resetAt")
-                      if isinstance(rate, dict)
-                      and isinstance(rate.get("resetAt"), str) else None)
+                      rate_reset=_text(rate.get("resetAt"))
+                      if isinstance(rate, dict) else None,
+                      in_merge_queue=in_queue if isinstance(in_queue, bool)
+                      else None,
+                      merged_at=_text(node.get("mergedAt")),
+                      viewer=viewer,
+                      queue_enqueued_at=enqueued_at,
+                      queue_events=_queue_events(node))
 
 
 def _preview_url(node):

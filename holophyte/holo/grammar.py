@@ -205,6 +205,12 @@ COMMANDS = (
     Command(("finding", "address"), None,
             "mark a ledger or unfiled follow-up addressed by a ticket or commit",
             takes=("ID",), note=OPTIONAL, flags=(BY,), records=()),
+    Command(("finding", "link"), None,
+            "link a ledger or unfiled follow-up to an open ticket",
+            takes=("ID", "KEY"), note=OPTIONAL, records=()),
+    Command(("finding", "unlink"), None,
+            "remove a follow-up's link to its fixing ticket",
+            takes=("ID",), records=()),
     Command(("bug",), None, "launch a bug scout on an ask",
             note=REQUIRED, flags=SCOUT_FLAGS, records=()),
     Command(("idea",), None, "launch a research scout on an ask",
@@ -273,6 +279,8 @@ QUEUE = ("queue",)
 QUEUE_JUMP = ("queue", "jump")
 QUEUE_REMOVE = ("queue", "remove")
 FINDING_ADDRESS = ("finding", "address")
+FINDING_LINK = ("finding", "link")
+FINDING_UNLINK = ("finding", "unlink")
 SHOWN = {"run": "= holo run N", "board": None, "ticket": None, "queue": None}
 
 NOT_EXPOSED = {"--worker": "internal: the loop's pool spawns it",
@@ -308,8 +316,9 @@ GROUPS = {
              " scout; holo scout steer ID TEXT: steer one, running or done",
     "queue": "holo queue: the merge queue; holo queue jump PR [NOTE] and"
              " holo queue remove PR [NOTE] act on a pull request in it",
-    "finding": "holo finding address ID --by REF [-n NOTE]: mark a ledger or"
-               " unfiled follow-up addressed",
+    "finding": "holo finding address ID --by REF [-n NOTE]: mark addressed;"
+               " holo finding link ID KEY [-n NOTE]: link to an open ticket;"
+               " holo finding unlink ID: remove its link",
 }
 
 PROJECT_HELP = "factory.py project VERB, its arguments passed unchanged"

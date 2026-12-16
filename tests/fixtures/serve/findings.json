@@ -100,7 +100,8 @@
       "filed_as": null,
       "duplicate_of": null,
       "error": null,
-      "addressed_by": null
+      "addressed_by": null,
+      "being_fixed_by": null
     }
   ],
   "ticket_defects": []

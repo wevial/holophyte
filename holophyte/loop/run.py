@@ -11,8 +11,16 @@ import store.read
 from holophyte.board.projection import block_ticket, ledger
 from holophyte.config.config_tables import merge_config
 from holophyte.config.project import Project
+from holophyte.loop import follow_ups
 from holophyte.loop.gates import MergeParked
 from holophyte.redact import safe_print as print
+
+
+def record_landed_merge(conn, run_id, merge_sha):
+    if conn is None or run_id is None:
+        return
+    store.record_merge_landed(conn, run_id, merge_sha)
+    follow_ups.settle_linked(conn, run_id)
 
 
 @dataclass(frozen=True)
@@ -77,6 +85,7 @@ def _run_after(project, conn, run_id, provider, task_id, merge_sha, commands):
         why = (f"[merge] after command failed with exit {done.returncode}:"
                f" {cmd}\n{tail}")
         if conn is not None and run_id is not None:
+            record_landed_merge(conn, run_id, merge_sha)
             ticket_id = store.read.run_snapshot(conn, run_id).ticketId
             if not block_ticket(conn, ticket_id, provider, why):
                 print(f"[holo2] {task_id} could not be moved to"

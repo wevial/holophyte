@@ -709,11 +709,12 @@ class FollowUpRow(TypedDict):
     created_ms: int
     settled_ms: int | None
     state: Literal["pending", "filed", "duplicate", "ledger", "superseded",
-                   "unfiled", "addressed"]
+                   "unfiled", "addressed", "being_fixed"]
     filed_as: str | None
     duplicate_of: str | None
     error: str | None
     addressed_by: NotRequired[str | None]
+    being_fixed_by: NotRequired[str | None]
 
 
 class TicketDefect(TypedDict):

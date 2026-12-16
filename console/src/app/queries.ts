@@ -364,24 +364,29 @@ export function findingsWindow({ range, from, to }: { range?: FindingsRange; fro
 /** Each scoped host's last good `/findings` answer in `window`, in fleet
  *  order; a host whose daemon lacks the route, or that never answered, is
  *  left out. `answered` is whether any host settled. */
+let findingsReadSeq = 0;
+
 export function useFindings<R extends HostRecord<PollBodies>>(
   hosts: R[],
   window: FindingsWindow,
   deps: { fetch: Fetch } = defaultPollDeps,
-): { answered: boolean; answers: { host: R; findings: Findings }[] } {
+): { answered: boolean; answers: { host: R; findings: Findings; read: number }[] } {
   const asked = hosts.filter((host) => host.status != null);
   const path = `/findings?since=${window.since}&limit=${FINDINGS_LIMIT}${window.until == null ? "" : `&until=${window.until}`}`;
   const results = useQueries({
     queries: asked.map((host) => ({
       queryKey: routeKey(host.base, path),
-      queryFn: () => routeOrNone(deps.fetch, `${host.base}${path}`, findingsSchema),
+      queryFn: async () => {
+        const findings = await routeOrNone(deps.fetch, `${host.base}${path}`, findingsSchema);
+        return findings == null ? null : { findings, read: ++findingsReadSeq };
+      },
       refetchInterval: POLL_INTERVAL_MS,
       staleTime: POLL_INTERVAL_MS,
     })),
   });
   const answers = asked.flatMap((host, index) => {
-    const findings = results[index]?.data;
-    return findings ? [{ host, findings }] : [];
+    const entry = results[index]?.data;
+    return entry ? [{ host, findings: entry.findings, read: entry.read }] : [];
   });
   return { answered: results.some((result) => result.data !== undefined), answers };
 }

@@ -7,6 +7,7 @@ import store
 import store.board
 import store.read
 import store.tickets
+from holophyte.board.native_board import check_cancel_queue
 from holophyte.config.config_tables import board_config, board_mode
 from holophyte.loop.runs import open_store
 from holophyte.serve.serve_runs import no_store
@@ -213,6 +214,8 @@ def move(project, identifier, expected, column, note):
 
 def cancel(project, identifier, expected, note):
     def act(conn, project_id):
+        cleared = check_cancel_queue(
+            project, conn, project_id, identifier, expected)
         with store.transaction(conn):
             # Read in the cancel's transaction: the run it aborts.
             row = conn.execute(
@@ -220,7 +223,8 @@ def cancel(project, identifier, expected, note):
                 " AND linearIdentifier = ?", (project_id, identifier)
             ).fetchone()
             revision = store.board.cancel_ticket(
-                conn, project_id, identifier, expected, note, author=AUTHOR)
+                conn, project_id, identifier, expected, note, author=AUTHOR,
+                cleared_queue=cleared)
         return 200, {"ticket": identifier, "revision": revision,
                      "run": row[0] if row else None}
     return on_store(project, act)

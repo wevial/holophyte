@@ -68,7 +68,8 @@ def release(conn, run_id, outcome, reason=None, now=None,
                         else None)
         conn.execute(
             "UPDATE runs SET endedAt = ?, outcome = ?, outcomeReason = ?,"
-            " outcomeClass = ?, resumePhase = ?, mergeSha = ?, failureKind = ?,"
+            " outcomeClass = ?, resumePhase = ?, mergeSha = COALESCE(?, mergeSha),"
+            " failureKind = ?,"
             " candidateSha = COALESCE(?, candidateSha),"
             " reviewRoundCount = (SELECT COUNT(*) FROM reviewRounds"
             "                     WHERE runId = ? AND verdict != 'error')"

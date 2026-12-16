@@ -8,6 +8,7 @@ from pathlib import Path
 
 import store
 import store.board
+import store.follow_ups
 import store.tickets
 from holophyte.board.provider import GONE, parse_body, refuse_parent
 from store.read import claimable, open_readonly
@@ -167,8 +168,11 @@ class NativeBoard:
     def cancel(self, identifier, revision, note):
         conn, project_id = self._write()
         with closing(conn):
-            revision = store.board.cancel_ticket(conn, project_id, identifier,
-                                                 revision, note, author="cli")
+            cleared = check_cancel_queue(
+                self.project, conn, project_id, identifier, revision)
+            revision = store.board.cancel_ticket(
+                conn, project_id, identifier, revision, note, author="cli",
+                cleared_queue=cleared)
             row = conn.execute(
                 "SELECT r.id FROM tickets t JOIN runs r ON r.id = t.activeRunId"
                 " WHERE t.projectId = ? AND t.linearIdentifier = ?"
@@ -188,6 +192,68 @@ class NativeBoard:
         if row is None:
             raise RuntimeError(f"no ticket {identifier!r} on native board {self.key}")
         return row[4]
+
+
+def _queued_pr_events(conn, project_id, identifier, expected_revision):
+    ticket = conn.execute(
+        "SELECT id, revision, boardColumn, status FROM tickets"
+        " WHERE projectId = ? AND linearIdentifier = ?",
+        (project_id, identifier)).fetchone()
+    if (ticket is None or ticket[1] != expected_revision
+            or ticket[2] == "canceled"
+            or ticket[3] in ("merged", "abandoned")):
+        return ()
+    ticket_id = ticket[0]
+    if store.board._merged_or_merging_run(conn, ticket_id) is not None:
+        return ()
+    return store.follow_ups._active_factory_merges(conn, ticket_id)
+
+
+def _clear_active_on_cancel(active, pull, status):
+    from holophyte.pr import merge_queue
+    if active.mode == "direct" and status.in_merge_queue is not True:
+        why = "closed unmerged" if status.closed else "not merged on GitHub"
+        return pull.url, why, "pr_merge_cleared"
+    if status.closed or status.in_merge_queue is False:
+        why = ("closed unmerged" if status.closed
+               else "no longer in the merge queue")
+        return pull.url, why, "merge_queue_left"
+    if (active.kind == "merge_queue_enqueued"
+            and status.in_merge_queue is True
+            and merge_queue.same_enqueue_time(
+                active.enqueued_at, status.queue_enqueued_at) is False):
+        return (pull.url, "replaced by another merge queue entry",
+                "merge_queue_left")
+    return None
+
+
+def check_cancel_queue(project, conn, project_id, identifier,
+                       expected_revision):
+    actives = _queued_pr_events(conn, project_id, identifier, expected_revision)
+    if not actives:
+        return None
+    from holophyte.pr import pr_status
+    statuses, cleared = {}, {}
+    for active in actives:
+        pull = pr_status.parse_pr_url(active.pr_url)
+        if pull is None:
+            continue
+        if pull.url not in statuses:
+            try:
+                statuses[pull.url] = pr_status.pull_status(project, pull)
+            except Exception:
+                statuses[pull.url] = None
+        status = statuses[pull.url]
+        if status is None:
+            continue
+        if status.merged:
+            raise store.board.FilingRefused([
+                f"{identifier}'s pull request {pull.url} already merged on GitHub"
+                " and cannot be canceled; nothing changed"])
+        clear = _clear_active_on_cancel(active, pull, status)
+        if clear is not None:
+            cleared[active.event_id] = clear
+    return cleared or None
 
 
 def _rewired(conn, project_id, identifier):

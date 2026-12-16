@@ -722,14 +722,14 @@ class MergeModeFixture(LoopFixture):
             '  elif grep -q enqueuePullRequest "$body"; then\n'
             "    echo '{\"data\":{\"enqueuePullRequest\":{\"mergeQueueEntry\":"
             f"{{\"enqueuedAt\":\"{self.ENQUEUED_AT}\"}}}}}}}}'\n"
+            '  elif grep -q mergedBy "$body"; then\n'
+            "    echo '{\"data\":{\"repository\":{\"pullRequest\":"
+            "{\"state\":\"OPEN\",\"merged\":false}}}}'\n"
             '  elif grep -q isInMergeQueue "$body"; then\n'
             f'    f=$(ls "{queue}"/*.json | head -1)\n'
             f'    tip=$("{real_git}" -C "{self.target}" rev-parse {BRANCH})\n'
             f'    sed "s/{self.HEAD}/$tip/" "$f"\n'
             f'    [ $(ls "{queue}"/*.json | wc -l) -gt 1 ] && rm "$f"\n'
-            '  elif grep -q mergedBy "$body"; then\n'
-            "    echo '{\"data\":{\"repository\":{\"pullRequest\":"
-            "{\"state\":\"OPEN\",\"merged\":false}}}}'\n"
             '  elif grep -q PullRequestReviewThread "$body"; then\n'
             f'    f=$(ls "{pages}"/*.json | head -1); cat "$f"; rm "$f"\n'
             '  elif grep -q headRefName "$body"; then\n'

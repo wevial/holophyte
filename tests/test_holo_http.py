@@ -84,6 +84,8 @@ COVERED = {
     ("queue", "jump"): ["queue", "jump", "1"],
     ("queue", "remove"): ["queue", "remove", "1"],
     ("finding", "address"): ["finding", "address", "1", "--by", "HOLO-1"],
+    ("finding", "link"): ["finding", "link", "1", "HOLO-1"],
+    ("finding", "unlink"): ["finding", "unlink", "1"],
 }
 
 
@@ -541,6 +543,27 @@ class WriteTests(HttpCase):
         by_id = {row.id: (row.state, row.addressed_by)
                  for row in store.follow_ups.follow_ups_since(self.conn, 0)}
         self.assertEqual(by_id[ledger_id], ("addressed", "HOLO-1"))
+
+    def test_finding_link_and_unlink_over_http(self):
+        run = self.failed_run("HOLO-1")
+        ledger_id = store.follow_ups.record_follow_up(
+            self.conn, run, "f" * 40, "guardrail", True, "keep schema clean",
+            fingerprint="fp-ledger-link", now=T0)
+        store.follow_ups.settle_ledger(self.conn, ledger_id, now=T0 + 1)
+
+        linked = self.holo("finding", "link", str(ledger_id), "HOLO-1",
+                           "-n", "fixing here", "-p", "alpha")
+        self.assertEqual(linked.returncode, 0, linked.stderr)
+        self.assertIn("HOLO-1", linked.stdout)
+        by_id = {row.id: (row.state, row.being_fixed_by)
+                 for row in store.follow_ups.follow_ups_since(self.conn, 0)}
+        self.assertEqual(by_id[ledger_id], ("being_fixed", "HOLO-1"))
+
+        unlinked = self.holo("finding", "unlink", str(ledger_id), "-p", "alpha")
+        self.assertEqual(unlinked.returncode, 0, unlinked.stderr)
+        by_id = {row.id: (row.state, row.being_fixed_by)
+                 for row in store.follow_ups.follow_ups_since(self.conn, 0)}
+        self.assertEqual(by_id[ledger_id], ("ledger", None))
 
 
 class RefusalTests(HttpCase):

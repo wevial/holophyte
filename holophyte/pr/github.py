@@ -1,4 +1,5 @@
 import contextlib
+import contextvars
 import http.client
 import io
 import json
@@ -70,6 +71,9 @@ query($owner: String!, $name: String!, $branch: String!) {
 
 class MergeRefused(Exception):
     pass
+
+
+_BEFORE_MERGE = contextvars.ContextVar("_BEFORE_MERGE", default=None)
 
 
 @dataclass(frozen=True)
@@ -509,22 +513,26 @@ def merge_pull_request(target, pull, sha):
     method = config_tables.merge_config(target).pr_merge_method
     payload = {"merge_method": method, "sha": sha}
     if method in {"squash", "merge"}:
-        details = rest(target, pull, "GET",
-                       f"repos/{pull.repo}/pulls/{pull.number}")
+        details = rest(target, pull, "GET", f"repos/{pull.repo}/pulls/{pull.number}")
         summary = re.search(r"^## Summary\s*\n(.*?)(?=^## |\Z)",
                             details.get("body") or "", re.MULTILINE | re.DOTALL)
         payload.update(
             commit_title=f"{details['title']} (#{pull.number})",
             commit_message=re.split(r"\n\s*\n", summary.group(1).strip())[0]
             if summary else "")
+    if (hook := _BEFORE_MERGE.get()) is not None:
+        hook()
+    path = f"repos/{pull.repo}/pulls/{pull.number}/merge"
     try:
-        answer = rest(target, pull, "PUT",
-                      f"repos/{pull.repo}/pulls/{pull.number}/merge",
-                      payload)
+        answer = rest(target, pull, "PUT", path, payload)
     except InfraFailure as e:
         # `_call` folds every non-2xx into one exception: read the status off it.
-        if re.search(r"\b(405|409|422)\b", str(e)):
-            raise MergeRefused(str(e)) from None
+        msg, gh_prefix = str(e), f"{GH} api {path} failed: "
+        refused = re.match(
+            rf"GitHub refused PUT {re.escape(path)} \((405|409|422)\):", msg)
+        if refused or (msg.startswith(gh_prefix) and re.search(
+                r"\bHTTP (405|409|422)\b", msg[len(gh_prefix):], re.I)):
+            raise MergeRefused(msg) from None
         raise
     sha = answer.get("sha") if isinstance(answer, dict) else None
     if not sha or not answer.get("merged"):
@@ -538,11 +546,12 @@ def graphql(target, pull, query, variables):
                    {"query": query, "variables": variables})
     if not isinstance(answer, dict):
         raise InfraFailure(f"GitHub GraphQL answered {_short(answer)}")
-    if answer.get("errors"):
-        first = answer["errors"][0]
-        message = (first.get("message") if isinstance(first, dict)
-                   else str(first))
-        raise InfraFailure(f"GitHub GraphQL refused: {message}")
+    if errors := answer.get("errors"):
+        first = errors[0] if isinstance(errors, list) else errors
+        msg = first.get("message") if isinstance(first, dict) else str(first)
+        err = InfraFailure(f"GitHub GraphQL refused: {msg}")
+        err.graphql_answer = answer
+        raise err
     return answer.get("data") or {}
 
 

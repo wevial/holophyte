@@ -10,6 +10,7 @@ from holophyte.tickets import ticket_criteria, ticket_template
 from holophyte.tickets.ticket_depends import rewrite_depends
 
 from . import RevisionMoved, record_event
+from .follow_ups import _active_factory_merges, unlink_ticket_follow_ups
 from .notes import record_note
 from .operate import abort, record_intervention, release
 from .revisions import record_board_fields
@@ -331,17 +332,20 @@ def _written_reason(key, sections):
 
 
 def cancel_ticket(conn, project_id, identifier, expected_revision, note,
-                  author="cli", now=None):
+                  author="cli", now=None, *, cleared_queue=None):
     """Cancel as a board does; a parked run with no merge ends abandoned."""
     if now is None:
         now = int(time.time() * 1000)
     with _transaction(conn):
         ticket_id, status, run_id, _text = _open_ticket(
             conn, project_id, identifier, expected_revision)
-        _refuse_merged_park(conn, ticket_id, identifier)
+        _refuse_merged_park(conn, ticket_id, identifier, now=now,
+                            cleared_queue=cleared_queue)
         revision = _record_column(conn, ticket_id, "canceled", "cancel", note,
                                   author, now)
         _rewire_dependents(conn, project_id, ticket_id, identifier, author, now)
+        unlink_ticket_follow_ups(conn, project_id, identifier, now=now,
+                                 ticket_id=ticket_id)
         if run_id is not None:
             abort(conn, run_id, note, source="human", now=now,
                   trigger="board_cancelled")
@@ -431,16 +435,67 @@ def _ready_if_met(conn, ticket_id, depends, status_of):
         transition(conn, ticket_id, "ready")
 
 
-def _refuse_merged_park(conn, ticket_id, identifier):
+def _merged_or_merging_run(conn, ticket_id):
     row = conn.execute(
-        "SELECT r.id FROM tickets t JOIN runs r ON r.id = t.lastRunId"
-        " WHERE t.id = ? AND r.endedAt IS NULL"
-        " AND r.phase = 'blocked_on_operator'"
-        " AND r.parkKind IS NOT 'contradiction'", (ticket_id,)).fetchone()
+        "SELECT r.id, r.phase, r.mergeSha, r.prUrl, r.outcome FROM tickets t"
+        " JOIN runs r ON r.ticketId = t.id"
+        " WHERE t.id = ?"
+        " AND ((r.id IN (t.activeRunId, t.lastRunId)"
+        "       AND r.endedAt IS NULL"
+        "       AND ((r.phase = 'blocked_on_operator'"
+        "             AND r.parkKind IS NOT 'contradiction')"
+        "            OR r.mergeSha IS NOT NULL"
+        "            OR (r.phase = 'merging' AND r.prUrl IS NULL)))"
+        "      OR (r.outcome = 'merged'"
+        "          AND NOT EXISTS (SELECT 1 FROM runEvents e"
+        "                          WHERE e.runId = r.id"
+        "                          AND e.kind = 'reverted')))"
+        " ORDER BY r.id DESC LIMIT 1",
+        (ticket_id,)).fetchone()
     if row is not None:
-        raise FilingRefused([
-            f"{identifier}'s run {row[0]} is parked blocked_on_operator after"
-            " its merge landed and cannot end abandoned; nothing changed"])
+        return row
+    for active in _active_factory_merges(conn, ticket_id):
+        found = conn.execute(
+            "SELECT r.id, r.phase, r.mergeSha, r.prUrl, r.outcome FROM tickets t"
+            " JOIN runs r ON r.id = t.activeRunId"
+            " WHERE t.id = ? AND r.id = ? AND r.endedAt IS NULL"
+            " AND r.phase = 'merging' AND r.prUrl IS NOT NULL",
+            (ticket_id, active.run_id)).fetchone()
+        if found is not None:
+            return found
+    return None
+
+
+def _refuse_merged_park(conn, ticket_id, identifier, now=None,
+                        cleared_queue=None):
+    row = _merged_or_merging_run(conn, ticket_id)
+    if row is not None:
+        run_id, phase, merge_sha, pr_url, outcome = row
+        reason = (
+            "is parked blocked_on_operator after its merge landed and cannot"
+            " end abandoned" if phase == "blocked_on_operator"
+            else "has already landed its merge on main and cannot be canceled"
+            if merge_sha is not None or outcome == "merged"
+            else "is merging on main and cannot be canceled" if pr_url is None
+            else "is merging its pull request and cannot be canceled")
+        raise FilingRefused([f"{identifier}'s run {run_id} {reason}; nothing changed"])
+    actives = _active_factory_merges(conn, ticket_id)
+    if not actives:
+        return
+    cleared = cleared_queue if isinstance(cleared_queue, dict) else {}
+    for active in actives:
+        if active.event_id not in cleared:
+            what = ("is in the merge queue" if active.mode == "queue"
+                    else "has an unresolved merge request")
+            raise FilingRefused([
+                f"{identifier}'s run {active.run_id} {what} and"
+                " cannot be canceled; nothing changed"])
+    for active in actives:
+        pr_url, why, clear_kind = cleared[active.event_id]
+        record_event(
+            conn, active.run_id, clear_kind,
+            f"{pr_url} {why}", level="detail", now=now,
+            payload=json.dumps({"pr_url": pr_url}))
 
 
 def _close_parked_run(conn, ticket_id, identifier, now):

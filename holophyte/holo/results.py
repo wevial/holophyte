@@ -14,6 +14,8 @@ from holophyte.holo.grammar import (
     ALIASES,
     COMMANDS,
     FINDING_ADDRESS,
+    FINDING_LINK,
+    FINDING_UNLINK,
     KIND,
     LAUNCH,
     QUEUE_JUMP,
@@ -125,8 +127,8 @@ def call(args, target):
         return scout_message(args, target)
     if args.command.words in (QUEUE_JUMP, QUEUE_REMOVE):
         return queue(args, target)
-    if args.command.words == FINDING_ADDRESS:
-        return finding_address(args, target)
+    if args.command.words in (FINDING_ADDRESS, FINDING_LINK, FINDING_UNLINK):
+        return finding(args, target)
     from holophyte.holo.units import VERBS
     return VERBS[args.command.words](args, target)
 
@@ -292,25 +294,35 @@ def queue(args, target):
                         f"holo {' '.join(args.command.words)}")
 
 
-def finding_address_body(args):
+def finding_body(args):
     values, note = arguments(args, args.command)
     follow_up_id = parse_run(values[0])
     if follow_up_id is None:
         args.leaf.error(
             f"ID must be a positive follow-up id, not {values[0]!r}")
-    by = last(args, "by")
-    if by is None or not by.strip():
-        args.leaf.error("holo finding address needs --by REF")
-    body = {"id": follow_up_id, "by": by.strip(), "note": note}
-    return {key: value for key, value in body.items() if value is not None}
+    body = {"id": follow_up_id, "note": note}
+    if args.command.words == FINDING_ADDRESS:
+        by = last(args, "by")
+        if by is None or not by.strip():
+            args.leaf.error("holo finding address needs --by REF")
+        body["by"] = by.strip()
+    elif args.command.words == FINDING_LINK:
+        key = values[1].strip()
+        if not key:
+            args.leaf.error("KEY must name an open ticket of this project")
+        body["key"] = key
+    return {k: value for k, value in body.items() if value is not None}
 
 
-def finding_address(args, target):
-    from holophyte.serve.serve_findings import address_finding_action
-    body = finding_address_body(args)
+def finding(args, target):
+    from holophyte.serve.serve_findings import FINDING_ACTIONS
+    body = finding_body(args)
     if not target:
-        args.leaf.error("holo finding address needs its project: -p NAME|PATH")
-    code, reply = address_finding_action(
+        args.leaf.error(
+            f"holo {' '.join(args.command.words)} needs its project:"
+            " -p NAME|PATH")
+    action = FINDING_ACTIONS["-".join(args.command.words)]
+    code, reply = action(
         unadopted(target), body, prepare=lambda: located(target))
     if code == 400:
         args.leaf.error(reply["error"])

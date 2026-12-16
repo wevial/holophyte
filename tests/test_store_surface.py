@@ -88,6 +88,9 @@ EXPECTED = [
     "record_ledger",
     "record_loop_restart",
     "record_loop_return",
+    # HOLO-939: record a landed direct merge's sha before post-merge cleanup
+    # and after-merge commands run.
+    "record_merge_landed",
     # KO-742: a ticket's board note, written with its ledger entry in store
     # mode for the host sweep to post.
     "record_note",
@@ -412,16 +415,24 @@ class StoreSurfaceTests(unittest.TestCase):
                                  # fix turn's ADDRESS(follow-up N) line fixed.
                                  # HOLO-344: `follow_ups_since`, the
                                  # findings window's follow-up rows.
+                                 # HOLO-939: `link_follow_up`,
+                                 # `unlink_follow_up`,
+                                 # `settle_linked_follow_ups`,
+                                 # `unlink_ticket_follow_ups`.
                                  (store.follow_ups, ["address_follow_up",
                                                      "filed_drafts",
                                                      "follow_ups_since",
+                                                     "link_follow_up",
                                                      "pending_follow_ups",
                                                      "record_follow_up",
                                                      "settle_duplicate",
                                                      "settle_filed",
                                                      "settle_ledger",
+                                                     "settle_linked_follow_ups",
                                                      "settle_superseded",
-                                                     "settle_unfiled"]),
+                                                     "settle_unfiled",
+                                                     "unlink_follow_up",
+                                                     "unlink_ticket_follow_ups"]),
                                  # HOLO-225: `holo steer`'s notes, routed by
                                  # the ticket's state, read and consumed.
                                  # HOLO-226: `close` ends a live run's steer
