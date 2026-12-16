@@ -1,4 +1,3 @@
-import sqlite3
 import traceback
 from pathlib import Path
 from time import time
@@ -23,13 +22,6 @@ from holophyte.loop.failure_triage import triage_failure
 from holophyte.loop.follow_ups import settle as settle_follow_ups
 from holophyte.loop.follow_ups import settle_linked
 from holophyte.loop.gates import MergeParked, RunFailure, outcome_class_of
-from holophyte.loop.run import (
-    clear_landed_merge,
-    is_locked_error,
-    retry_locked,
-    save_landed_merge,
-    track_landed_merges,
-)
 from holophyte.loop.steer_cap import park_steered_cap
 from holophyte.redact import safe_print as print
 from holophyte.revert.close import close_reverted
@@ -167,42 +159,6 @@ class _Reexec:
 REEXEC = _Reexec()
 
 
-def _native_close_step(target, run_id, sha, step):
-    try:
-        return retry_locked(step)
-    except sqlite3.OperationalError as err:
-        if is_locked_error(err):
-            save_landed_merge(target, run_id, sha)
-        raise
-
-
-def _close_out_merged(target, conn, run_id, ticket_id, provider, merged,
-                      refresh):
-    native = getattr(provider, "native", False) is True
-    sha = merged if isinstance(merged, str) else None
-    settled = True
-    if native:
-        _native_close_step(
-            target, run_id, sha,
-            lambda: release_run(conn, run_id, True, merge_sha=sha))
-        settled = settle_linked(conn, run_id)
-    else:
-        release_run(conn, run_id, True, merge_sha=sha)
-    settle_follow_ups(target, conn, run_id)
-    if native:
-        _native_close_step(
-            target, run_id, sha,
-            lambda: mirror_status(conn, ticket_id, "merged", provider))
-        if settled:
-            clear_landed_merge(target, run_id)
-    else:
-        mirror_status(conn, ticket_id, "merged", provider)
-    close_reverted(conn, run_id, provider)
-    release_lease_label(target, conn, ticket_id, provider, run_id)
-    if refresh:
-        refresh_findings(target, conn)
-
-
 def _dispatch(target, conn, run_id, provider, task, ticket_id, refresh=True):
     from holophyte.loop.pipeline import run_task
 
@@ -211,34 +167,21 @@ def _dispatch(target, conn, run_id, provider, task, ticket_id, refresh=True):
     outcome_class = "work"
     failure_kind = "unclassified"
     try:
-        with track_landed_merges() as landed:
-            try:
-                merged = run_task(target, task, conn, run_id, provider)
-            except MergeParked as e:
-                # `store.park()` gave the lease back: nothing to close out.
-                merged = PARKED
-                print(f"[holo2] run parked: {e}")
-            except RunFailure as e:
-                if run_id in landed:
-                    merged = landed[run_id]
-                    print(f"[holo2] post-merge step failed after"
-                          f" {merged[:12]}: {e.reason}")
-                else:
-                    record_refusal(conn, run_id, e)
-                    reason = e.reason
-                    failure_kind = e.failure_kind
-                    outcome_class = outcome_class_of(e)
-                    print(f"[holo2] run failed: {reason}")
-            except Exception as e:
-                if run_id in landed:
-                    merged = landed[run_id]
-                    reason = crash_reason(e)
-                    print(f"[holo2] post-merge step failed after"
-                          f" {merged[:12]}: {reason}")
-                else:
-                    reason = crash_reason(e)
-                    print(f"[holo2] run crashed: {reason}")
-                    _record_crash(conn, run_id, e, reason)
+        merged = run_task(target, task, conn, run_id, provider)
+    except MergeParked as e:
+        # `store.park()` already gave the lease back: nothing to release or close out.
+        merged = PARKED
+        print(f"[holo2] run parked: {e}")
+    except RunFailure as e:
+        record_refusal(conn, run_id, e)
+        reason = e.reason
+        failure_kind = e.failure_kind
+        outcome_class = outcome_class_of(e)
+        print(f"[holo2] run failed: {reason}")
+    except Exception as e:
+        reason = crash_reason(e)
+        print(f"[holo2] run crashed: {reason}")
+        _record_crash(conn, run_id, e, reason)
     finally:
         cleanup_review_refs(target.path, run_id)
         if merged is PARKED:
@@ -246,8 +189,16 @@ def _dispatch(target, conn, run_id, provider, task, ticket_id, refresh=True):
         elif merged is SWEPT or merged is HANDED_OFF or merged is REEXEC:
             pass
         elif merged:
-            _close_out_merged(target, conn, run_id, ticket_id, provider,
-                              merged, refresh)
+            release_run(conn, run_id, True,
+                        merge_sha=merged if isinstance(merged, str) else None)
+            if getattr(provider, "native", False) is True:
+                settle_linked(conn, run_id)
+            settle_follow_ups(target, conn, run_id)
+            mirror_status(conn, ticket_id, "merged", provider)
+            close_reverted(conn, run_id, provider)
+            release_lease_label(target, conn, ticket_id, provider, run_id)
+            if refresh:
+                refresh_findings(target, conn)
         else:
             fail_run(target, conn, run_id, ticket_id, provider, reason,
                      outcome_class, failure_kind, refresh)

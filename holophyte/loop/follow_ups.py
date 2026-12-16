@@ -280,53 +280,17 @@ def settle(target, conn, run_id):
                                f"follow-ups not settled: {e}", level="detail")
 
 
-LINKED_SETTLE_FAILED = "linked_follow_up_settle_failed"
-
-
 def settle_linked(conn, run_id):
     if conn is None or run_id is None:
-        return True
-    from holophyte.loop.run import retry_locked
+        return
     try:
-        retry_locked(
-            lambda: store.follow_ups.settle_linked_follow_ups(conn, run_id))
-        return True
+        store.follow_ups.settle_linked_follow_ups(conn, run_id)
     except Exception as e:
         print(f"[holo2] linked follow-ups of run {run_id} not settled: {e}")
         with contextlib.suppress(Exception):
             store.record_event(
-                conn, run_id, LINKED_SETTLE_FAILED,
+                conn, run_id, "linked_follow_up_settle_failed",
                 f"linked follow-ups not settled: {e}", level="detail")
-        return False
-
-
-def retry_unsettled_linked(conn, project_id):
-    linked_keys = {
-        row.being_fixed_by
-        for row in store.follow_ups.follow_ups_since(conn, 0)
-        if row.being_fixed_by is not None
-    }
-    if not linked_keys:
-        return []
-    placeholders = ", ".join("?" * len(linked_keys))
-    runs = [run_id for (run_id,) in conn.execute(
-        "SELECT r.id FROM runs r"
-        " JOIN tickets t ON t.id = r.ticketId"
-        f" WHERE r.projectId = ? AND t.linearIdentifier IN ({placeholders})"
-        " AND NOT EXISTS (SELECT 1 FROM runEvents e"
-        "                 WHERE e.runId = r.id AND e.kind = 'reverted')"
-        " AND ((r.outcome IS NULL AND r.mergeSha IS NOT NULL)"
-        "      OR (r.outcome = 'merged'"
-        "          AND (r.prUrl IS NULL"
-        "               OR EXISTS (SELECT 1 FROM runEvents e"
-        "                          WHERE e.runId = r.id AND e.kind = ?)"
-        "               OR NOT EXISTS (SELECT 1 FROM interventions i"
-        "                              WHERE i.runId = r.id"
-        "                              AND i.\"action\" = 'approve'"
-        "                              AND i.actor = 'supervisor'))))"
-        " ORDER BY r.id",
-        (project_id, *sorted(linked_keys), LINKED_SETTLE_FAILED))]
-    return [run_id for run_id in runs if settle_linked(conn, run_id)]
 
 
 def _same_line_groups(rows):
