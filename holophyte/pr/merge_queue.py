@@ -383,7 +383,7 @@ def land_through_queue(target, conn, run_id, pull, sha, *, track_merge=False):
         store.record_event(conn, run_id, "merge_queue",
                            f"added {pull.url} to the merge queue at {sha[:12]}")
         record("merge_queue_enqueued", f"{pull.url} enqueued at {sha[:12]}",
-               sha=sha)
+               sha=sha, enqueued_at=since)
     wait_s = merge_config(target).check_wait_sec
     deadline = monotonic() + wait_s
     while True:

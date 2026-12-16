@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -30,6 +31,38 @@ from tests.phase_fixture import advance_phase, finish_run  # noqa: E402
 
 NATIVE = '[board]\nkind = "native"\nkey = "NAT"\n'
 URL = "https://github.com/example/repo/pull/12"
+ENQUEUED_AT = "2026-12-16T00:00:00Z"
+
+
+def iso_utc(ms):
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+
+
+def pull_gql(head_sha, merge_sha, *, merged_by="factory-bot",
+             viewer="factory-bot", merged_at="2026-12-16T00:05:00Z",
+             queue_events=()):
+    return {
+        "repository": {"pullRequest": {
+            "state": "MERGED", "merged": True, "mergedAt": merged_at,
+            "headRefOid": head_sha, "mergeCommit": {"oid": merge_sha},
+            "mergedBy": {"login": merged_by}, "isInMergeQueue": False,
+            "queueEvents": {"nodes": list(queue_events)},
+        }},
+        "viewer": {"login": viewer},
+        "rateLimit": {"remaining": 4000, "resetAt": "2026-12-16T01:00:00Z"},
+    }
+
+
+def queue_nodes(enqueued_at=ENQUEUED_AT, merged_at="2026-12-16T00:05:00Z", *,
+                actor="factory-bot", prior=()):
+    return [
+        *prior,
+        {"__typename": "AddedToMergeQueueEvent", "createdAt": enqueued_at,
+         "actor": {"login": actor}, "enqueuer": {"login": actor}},
+        {"__typename": "MergedEvent", "createdAt": merged_at,
+         "actor": {"login": actor}},
+    ]
 
 
 def events(conn, run_id, kind):
@@ -172,10 +205,11 @@ class FollowUpCliCase(NativeProject):
         "unfiled": (store.follow_ups.settle_unfiled, ("board refused",)),
     }
 
-    def add_follow_up(self, kind, text, settle_as=None):
+    def add_follow_up(self, kind, text, settle_as=None, *, run_id=None):
         self.seq += 1
         row_id = store.follow_ups.record_follow_up(
-            self.conn, self.run_id, "f" * 40, kind, True, text,
+            self.conn, self.run_id if run_id is None else run_id,
+            "f" * 40, kind, True, text,
             fingerprint=f"fp-{self.seq}", now=1000 + self.seq)
         if settle_as is not None:
             fn, extra = self._SETTLERS[settle_as]
@@ -272,18 +306,34 @@ class FollowUpCliCase(NativeProject):
         store.tickets.transition(self.conn, origin.id, "in_flight")
         store.tickets.transition(self.conn, origin.id, "merged")
 
-    def _reconcile_pr(self, key, merge_sha):
+    def _poll_reconcile(self, gql_data):
+        from holophyte.host import reconcile
+        from holophyte.pr import pr_status
+        with patch.object(pr_status, "graphql", return_value=gql_data), \
+                patch("holophyte.babysit.queue_eject.unlabel_ended_run"), \
+                patch("sys.stdout", io.StringIO()):
+            reconcile._reconcile_pull_requests(
+                self.project, self.conn, self.project_id, self.board,
+                failed_asked={})
+
+    def _reconcile_pr(self, key, merge_sha, status=None):
         from holophyte.host import reconcile
         from holophyte.pr import pr_status
         [blocked] = [t for t in store.read.blocked_tickets(self.conn)
                      if t.linearIdentifier == key]
-        status = pr_status.PullStatus(
-            merged=True, closed=True, merge_sha=merge_sha, merged_by="octocat")
+        if status is None:
+            status = pr_status.PullStatus(
+                merged=True, closed=True, merge_sha=merge_sha,
+                merged_by="octocat")
         with patch("holophyte.babysit.queue_eject.unlabel_ended_run"), \
                 patch("sys.stdout", io.StringIO()):
             reconcile._land_github_merge(
                 self.project, self.conn, self.board, blocked,
                 pr_status.parse_pr_url(URL), status)
+
+    def _run_sha(self, run_id):
+        return self.read(
+            f"SELECT candidateSha FROM runs WHERE id = {run_id}")[0][0]
 
     def _q_resp(self, merged=False, queued=False, oid=None):
         return {"repository": {"pullRequest": {
@@ -299,7 +349,7 @@ class FollowUpCliCase(NativeProject):
         pull = pr_status.parse_pr_url(URL)
         with patch.object(merge_queue, "merge_queue_required", return_value=True), \
                 patch.object(merge_queue, "enqueue_pull_request",
-                             return_value="2026-12-16T00:00:00Z"), \
+                             return_value=ENQUEUED_AT), \
                 patch.object(merge_queue, "red_group", return_value=None), \
                 patch("holophyte.pr.pullrequest._pr_seen", return_value=None), \
                 patch.object(github, "graphql", side_effect=graphql), \
@@ -318,3 +368,40 @@ class FollowUpCliCase(NativeProject):
                 return pullrequest._merge_pr(
                     self.project, self.conn, pr_run, self.board, key, branch,
                     wt, sha, 0.01, pull)
+
+    def _park_timed_out_queue(self, label, suffix):
+        key, ledger = self._link_ledger(label)
+        ticks = iter([0.0, 9999.0])
+        run_id = self._merge_queued(
+            key, suffix, graphql=lambda *a, **k: self._q_resp(queued=True),
+            ticks=lambda: next(ticks), expect_park=True)
+        own = self.add_follow_up("guardrail", f"{label} own", run_id=run_id)
+        return key, ledger, run_id, self._run_sha(run_id), own
+
+    def _fail_pr_merge(self, label, suffix, *, queue, rest=None, graphql=None,
+                       enqueue=None):
+        from holophyte.loop.gates import InfraFailure
+        from holophyte.pr import github, merge_queue, pr_status, pullrequest
+        key, ledger = self._link_ledger(label)
+        run_id, branch, wt, sha = self._start_pr_run(key, suffix)
+        own = self.add_follow_up("guardrail", f"{label} own", run_id=run_id)
+        pull = pr_status.parse_pr_url(URL)
+        with patch.object(merge_queue, "merge_queue_required",
+                          return_value=queue), \
+                patch.object(merge_queue, "enqueue_pull_request",
+                             return_value=enqueue) if enqueue else (
+                    patch("sys.stdout", io.StringIO())), \
+                patch.object(github, "rest", side_effect=rest) if callable(
+                    rest) else (
+                    patch.object(github, "rest", return_value=rest)
+                    if rest is not None else patch("sys.stdout", io.StringIO())), \
+                patch.object(github, "graphql", side_effect=graphql) if graphql \
+                else patch("sys.stdout", io.StringIO()), \
+                patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(InfraFailure):
+                pullrequest._merge_pr(
+                    self.project, self.conn, run_id, self.board, key,
+                    branch, wt, sha, 0.01, pull)
+        store.record_ledger(self.conn, run_id, "failure", "infra failure")
+        store.release(self.conn, run_id, "failed", "infra failure")
+        return key, ledger, run_id, sha, own

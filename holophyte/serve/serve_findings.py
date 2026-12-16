@@ -253,6 +253,8 @@ def _call_finding(conn, follow_up_id, fn):
 
 def _verify_link_on_board(project, board, key):
     try:
+        if not board.has_ticket(key):
+            return 400, {"error": f"{key!r} is not a ticket of this project"}
         answer = board.states([key]).get(key)
     except (RuntimeError, OSError, json.JSONDecodeError) as failed:
         message = outbound(f"could not verify {key} on the board: {failed}",

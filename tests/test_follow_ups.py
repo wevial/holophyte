@@ -22,6 +22,7 @@ from fake_agent import (  # noqa: E402
     Idle,
 )
 from follow_up_fixture import (  # noqa: E402
+    ENQUEUED_AT,
     NATIVE,
     URL,
     FollowUpCliCase,
@@ -30,6 +31,9 @@ from follow_up_fixture import (  # noqa: E402
     Recording,
     event_at_under_lock,
     events,
+    iso_utc,
+    pull_gql,
+    queue_nodes,
 )
 from loop_fixture import VALID_BODY, LoopFixture  # noqa: E402
 
@@ -1124,8 +1128,8 @@ class LinkFollowUpTests(FollowUpCliCase):
             f"SELECT 1 FROM runEvents WHERE runId = {run_id}"
             " AND kind = 'linked_follow_up_settle_failed'"))
 
-    def test_pr_reconciliation_settles_only_factory_enqueued_merges(self):
-        from holophyte.host import reconcile
+    def test_pr_reconciliation_settles_only_confirmed_factory_merges(self):
+        from holophyte.loop.gates import InfraFailure
         self._finish_origin()
         pr_key, ledger_id = self._link_ledger("Parked PR external merge")
         pr_ticket = store.read.ticket_by_identifier(self.conn, pr_key)
@@ -1141,60 +1145,112 @@ class LinkFollowUpTests(FollowUpCliCase):
             [("merged", "b" * 40)])
         self._assert_state(ledger_id, "being_fixed", being_fixed_by=pr_key)
 
-        q_key, q_ledger = self._link_ledger("Queue timeout factory merge")
-        ticks = iter([0.0, 9999.0])
-        q_run = self._merge_queued(
-            q_key, "pr-timeout-reconcile",
-            graphql=lambda *a, **k: self._q_resp(queued=True),
-            ticks=lambda: next(ticks), expect_park=True)
-        self._reconcile_pr(q_key, "e" * 40)
+        q_key, q_ledger, q_run, q_sha, q_own = self._park_timed_out_queue(
+            "Queue timeout factory merge", "pr-timeout-reconcile")
+        self._poll_reconcile(pull_gql(
+            q_sha, "e" * 40, queue_events=queue_nodes()))
         self.assertEqual(self.read(
             f"SELECT outcome, mergeSha FROM runs WHERE id = {q_run}"),
             [("merged", "e" * 40)])
         self._assert_state(q_ledger, "addressed", addressed_by=q_key)
+        self._assert_state(q_own, "ledger")
+
+        rq_key, rq_ledger, rq_run, rq_sha, rq_own = self._park_timed_out_queue(
+            "Requeued same-head entry", "pr-requeued-head")
+        prior = (
+            {"__typename": "AddedToMergeQueueEvent", "createdAt": ENQUEUED_AT,
+             "actor": {"login": "factory-bot"}},
+            {"__typename": "RemovedFromMergeQueueEvent",
+             "createdAt": "2026-12-16T00:01:00Z", "reason": "CHECKS_FAILED"},
+        )
+        self._poll_reconcile(pull_gql(
+            rq_sha, "c" * 40,
+            queue_events=queue_nodes("2026-12-16T00:02:00Z",
+                                     "2026-12-16T00:06:00Z",
+                                     actor="operator", prior=prior)))
+        self.assertEqual(self.read(
+            f"SELECT outcome FROM runs WHERE id = {rq_run}"), [("merged",)])
+        self._assert_state(rq_ledger, "being_fixed", being_fixed_by=rq_key)
+        self._assert_state(rq_own, "pending")
+
+        bb_key, bb_ledger, _, bb_sha, bb_own = self._park_timed_out_queue(
+            "Babysit successor queue merge", "pr-babysit-queue")
+        bb_ticket = store.read.ticket_by_identifier(self.conn, bb_key)
+        store.babysit(self.conn, bb_ticket.id, "check review comment")
+        store.tickets.transition(self.conn, bb_ticket.id, "in_flight")
+        bb_run2 = store.claim(self.conn, self.project_id, bb_ticket.id)
+        advance_phase(self.conn, bb_run2, "merge_gate")
+        store.park(self.conn, bb_run2, "awaiting_merge_approval",
+                   "re-parked same head", pr_url=URL, candidate_sha=bb_sha)
+        store.tickets.transition(self.conn, bb_ticket.id, "blocked_on_operator")
+        self._poll_reconcile(pull_gql(
+            bb_sha, "d" * 40, queue_events=queue_nodes()))
+        self.assertEqual(self.read(
+            f"SELECT outcome, mergeSha FROM runs WHERE id = {bb_run2}"),
+            [("merged", "d" * 40)])
+        self._assert_state(bb_ledger, "addressed", addressed_by=bb_key)
+        self._assert_state(bb_own, "ledger")
 
         fail_key, fail_ledger = self._link_ledger("Failed PR external merge")
-        fail_run, *_ = self._start_pr_run(fail_key, "pr-failed-reconcile")
-        fail_ticket = store.read.ticket_by_identifier(self.conn, fail_key)
+        fail_run, _, _, fail_sha = self._start_pr_run(
+            fail_key, "pr-failed-reconcile")
         store.record_event(
             self.conn, fail_run, "pr_merge_requested", "requested",
-            level="detail", payload=json.dumps({"pr_url": URL, "mode": "direct"}))
+            level="detail", payload=json.dumps({
+                "pr_url": URL, "sha": fail_sha, "mode": "direct"}))
         store.record_ledger(self.conn, fail_run, "failure", "failed")
         store.release(self.conn, fail_run, "failed", "502")
-        with store.operate.acting_as("supervisor"):
-            reconcile.close_out_landed(
-                self.project, self.conn, fail_ticket.id,
-                "merged outside loop", self.board, fail_run)
+        self._poll_reconcile(pull_gql(
+            fail_sha, "9" * 40, merged_by="coworker", viewer="factory-bot"))
+        self.assertEqual(self._ticket_run(fail_key, "t.status, r.outcome"),
+                         ("merged", "failed"))
         self._assert_state(fail_ledger, "being_fixed", being_fixed_by=fail_key)
 
-        from holophyte.loop.gates import InfraFailure
-        from holophyte.pr import github, merge_queue, pr_status, pullrequest
-        qf_key, qf_ledger = self._link_ledger("Queue 502 factory merge")
-        qf_run, qf_branch, qf_wt, qf_sha = self._start_pr_run(
-            qf_key, "pr-queue-502")
-        with patch.object(merge_queue, "merge_queue_required", return_value=True), \
-                patch.object(merge_queue, "enqueue_pull_request",
-                             return_value="2026-12-16T00:00:00Z"), \
-                patch.object(github, "graphql",
-                             side_effect=InfraFailure("HTTP 502")), \
-                patch("sys.stdout", io.StringIO()):
-            with self.assertRaises(InfraFailure):
-                pullrequest._merge_pr(
-                    self.project, self.conn, qf_run, self.board, qf_key,
-                    qf_branch, qf_wt, qf_sha, 0.01, pr_status.parse_pr_url(URL))
-        store.record_ledger(self.conn, qf_run, "failure", "HTTP 502")
-        store.release(self.conn, qf_run, "failed", "HTTP 502")
-        merged_status = pr_status.PullStatus(
-            merged=True, closed=True, head_sha=qf_sha, merge_sha="f" * 40,
-            merged_by="octocat")
-        with patch.object(pr_status, "pull_status", return_value=merged_status), \
-                patch("sys.stdout", io.StringIO()):
-            reconcile._reconcile_pull_requests(
-                self.project, self.conn, self.project_id, self.board,
-                failed_asked={})
+        qf_key, qf_ledger, _, qf_sha, qf_own = self._fail_pr_merge(
+            "Queue 502 factory merge", "pr-queue-502", queue=True,
+            enqueue=ENQUEUED_AT, graphql=InfraFailure("HTTP 502"))
+        self._poll_reconcile(pull_gql(
+            qf_sha, "f" * 40, queue_events=queue_nodes()))
         self.assertEqual(self._ticket_run(qf_key, "t.status, r.outcome"),
                          ("merged", "failed"))
         self._assert_state(qf_ledger, "addressed", addressed_by=qf_key)
+        self._assert_state(qf_own, "ledger")
+
+    def test_lost_ack_direct_and_queue_merges_settle_on_reconciliation(self):
+        from holophyte.loop.gates import InfraFailure
+        self._finish_origin()
+
+        def drop_put(_target, _pull, method, _path, payload=None):
+            if method == "GET":
+                return {"title": "Fix", "body": "## Summary\nDone"}
+            raise InfraFailure("timed out")
+
+        d_key, d_ledger, d_run, d_sha, d_own = self._fail_pr_merge(
+            "Lost ack direct PUT", "pr-put-drop", queue=False, rest=drop_put)
+        [(d_at,)] = self.read(
+            f"SELECT at FROM runEvents WHERE runId = {d_run}"
+            " AND kind = 'pr_merge_requested'")
+        self._poll_reconcile(pull_gql(
+            d_sha, "8" * 40, merged_by="factory-bot", viewer="factory-bot",
+            merged_at=iso_utc(d_at)))
+        self.assertEqual(self._ticket_run(d_key, "t.status, r.outcome"),
+                         ("merged", "failed"))
+        self._assert_state(d_ledger, "addressed", addressed_by=d_key)
+        self._assert_state(d_own, "ledger")
+
+        q_key, q_ledger, q_run, q_sha, _ = self._fail_pr_merge(
+            "Lost ack enqueue mutation", "pr-enq-drop", queue=True,
+            rest={"node_id": "PR_1"}, graphql=InfraFailure("timed out"))
+        [(q_at,)] = self.read(
+            f"SELECT at FROM runEvents WHERE runId = {q_run}"
+            " AND kind = 'pr_merge_requested'")
+        self._poll_reconcile(pull_gql(
+            q_sha, "7" * 40, viewer="factory-bot",
+            queue_events=queue_nodes(iso_utc(q_at), iso_utc(q_at + 600_000),
+                                     actor="factory-bot")))
+        self.assertEqual(self._ticket_run(q_key, "t.status, r.outcome"),
+                         ("merged", "failed"))
+        self._assert_state(q_ledger, "addressed", addressed_by=q_key)
 
     def test_linear_custom_completed_state_refuses_link_without_writes(self):
         from holophyte.board import linear_provider
@@ -1211,6 +1267,10 @@ class LinkFollowUpTests(FollowUpCliCase):
                 "labels": {"nodes": []}}
 
         def states_gql(query, variables=None):
+            if "issue(id:" in query:
+                found = ((variables or {}).get("id") == shipped_key)
+                return {"issue": {"identifier": shipped_key,
+                                  "project": {"id": "proj-1"}} if found else None}
             asked = set((variables or {}).get("numbers") or ())
             matched = [node] if int(shipped_key.split("-")[1]) in asked else []
             return {"issues": {"nodes": matched, "pageInfo": {

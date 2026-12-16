@@ -618,49 +618,45 @@ class FindingsLinkActionTests(_FindingsActionCase):
         self.assertEqual(list(self.conn.iterdump()), before)
 
     def test_post_link_and_cli_work_for_linear_project_against_store(self):
-        from holophyte.board.board_sync import observe_board
-        from holophyte.board.provider import board_for
         rows = self.seed_follow_ups()
         open_key = self.seed_ticket(42)
-        shipped_key = self.seed_ticket(43)
+        moved_key = self.seed_ticket(43)
         wontfix_key = self.seed_ticket(44)
-        for key in (open_key, shipped_key, wontfix_key):
+        for key in (open_key, moved_key, wontfix_key):
             ticket = store.read.ticket_by_identifier(self.conn, key)
             store.set_board_state(self.conn, ticket.id, "Todo", "ready")
         self.start_with_actions(
             '[board]\nmode = "store"\nproject_id = "proj-1"\nteam = "KO"\n')
+        projects = {open_key: "proj-1", moved_key: "proj-2",
+                    wontfix_key: "proj-1"}
         nodes = [
             {"identifier": open_key, "archivedAt": None,
              "state": {"name": "In Progress", "type": "started"},
              "labels": {"nodes": []}},
-            {"identifier": shipped_key, "archivedAt": None,
-             "state": {"name": "Shipped", "type": "completed"},
+            {"identifier": moved_key, "archivedAt": None,
+             "state": {"name": "In Progress", "type": "started"},
              "labels": {"nodes": []}},
             {"identifier": wontfix_key, "archivedAt": None,
              "state": {"name": "Won't Do", "type": "canceled"},
              "labels": {"nodes": []}},
         ]
 
-        def states_gql(query, variables=None):
+        def linear_gql(query, variables=None):
+            if "issue(id:" in query:
+                ident = (variables or {}).get("id")
+                proj = projects.get(ident)
+                return {"issue": {"identifier": ident,
+                                  "project": {"id": proj}} if proj else None}
             asked = set((variables or {}).get("numbers") or ())
             matched = [n for n in nodes
                        if int(n["identifier"].split("-")[1]) in asked]
             return {"issues": {"nodes": matched, "pageInfo": {
                 "hasNextPage": False, "endCursor": None}}}
 
-        with patch.object(linear_provider, "_gql", states_gql):
-            observe_board(self.project, self.conn, self.project_id,
-                          board_for(self.project), self.now, io.StringIO(),
-                          {}, 1)
-            self.assertEqual(
-                self.conn.execute(
-                    "SELECT boardState, boardColumn FROM tickets"
-                    " WHERE linearIdentifier = ?", (shipped_key,)).fetchone(),
-                ("Shipped", "ready"))
-            before_refusals = list(self.conn.iterdump())
-
+        before_refusals = list(self.conn.iterdump())
+        with patch.object(linear_provider, "_gql", linear_gql):
             for payload, expected, state in (
-                    ({"id": rows["ledger"], "key": shipped_key}, 409, "merged"),
+                    ({"id": rows["ledger"], "key": moved_key}, 400, None),
                     ({"id": rows["ledger"], "key": wontfix_key}, 409, "canceled"),
                     ({"id": rows["ledger"], "key": "KO-999999"}, 400, None)):
                 with self.subTest(payload=payload):
@@ -678,7 +674,7 @@ class FindingsLinkActionTests(_FindingsActionCase):
             self.assertIn(open_key, body["error"])
             self.assertEqual(list(self.conn.iterdump()), before_refusals)
 
-        with patch.object(linear_provider, "_gql", states_gql):
+        with patch.object(linear_provider, "_gql", linear_gql):
             code, _, body = self.post_link(
                 {"id": rows["ledger"], "key": open_key})
             self.assertEqual(code, 200, body)

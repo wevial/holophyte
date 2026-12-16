@@ -277,11 +277,15 @@ class _ActiveMerge:
     pr_url: str | None
     sha: str | None
     mode: str
+    enqueued_at: str | None = None
+    at: int | None = None
+    ended_at: int | None = None
 
 
 def _active_factory_merge(conn, ticket_id):
     row = conn.execute(
-        "SELECT e.id, e.kind, e.runId, e.payload, r.prUrl FROM runEvents e"
+        "SELECT e.id, e.kind, e.runId, e.at, e.payload, r.prUrl, r.endedAt"
+        " FROM runEvents e"
         " JOIN runs r ON r.id = e.runId"
         " WHERE r.ticketId = ?"
         " AND e.kind IN ('pr_merge_requested', 'merge_queue_enqueued',"
@@ -291,7 +295,7 @@ def _active_factory_merge(conn, ticket_id):
         (ticket_id,)).fetchone()
     if row is None or row[1] not in _FACTORY_MERGE_ACTIVE:
         return None
-    event_id, kind, run_id, payload, pr_url = row
+    event_id, kind, run_id, at, payload, pr_url, ended_at = row
     data = {}
     if payload:
         try:
@@ -304,7 +308,7 @@ def _active_factory_merge(conn, ticket_id):
             else data.get("mode") or "queue")
     return _ActiveMerge(
         event_id, kind, run_id, data.get("pr_url") or pr_url,
-        data.get("sha"), mode)
+        data.get("sha"), mode, data.get("enqueued_at"), at, ended_at)
 
 
 def _check_linkable(conn, follow_up_id, key):
