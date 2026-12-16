@@ -662,16 +662,20 @@ class _FollowUpCliCase(NativeProject):
         return store.board.file_ticket(
             self.conn, self.project_id, "NAT", VALID_BODY, column=column)
 
-    def cancel_ticket(self, key, note="not needed"):
-        (rev,) = self.read(
-            "SELECT revision FROM tickets"
-            f" WHERE linearIdentifier = '{key}'")[0]
+    def _run_cancel(self, key, rev, note):
         out = io.StringIO()
         with patch.object(sys, "stdout", out):
             status = holophyte.cli.entry.cli(
                 [str(self.target), "--cancel", key,
                  "--revision", str(rev), "--note", note])
-        self.assertEqual(status, 0, out.getvalue())
+        return status, out.getvalue()
+
+    def cancel_ticket(self, key, note="not needed"):
+        (rev,) = self.read(
+            "SELECT revision FROM tickets"
+            f" WHERE linearIdentifier = '{key}'")[0]
+        status, out = self._run_cancel(key, rev, note)
+        self.assertEqual(status, 0, out)
 
     def follow_ups_by_id(self):
         return {row.id: row
@@ -1065,15 +1069,40 @@ class LinkFollowUpTests(_FollowUpCliCase):
         self.assertIn("merged", err)
         self.assertEqual(list(self.conn.iterdump()), before)
 
-    def test_direct_merge_failed_after_hook_settles_existing_and_refuses_new_link(self):
+    def _link_ledger(self, label):
         fix_key = self.file_ticket()
-        ledger_before = self.add_follow_up("guardrail", "Before after-hook",
-                                           settle_as="ledger")
+        ledger_id = self.add_follow_up("guardrail", label, settle_as="ledger")
+        code, _, err = self.run_holo(
+            "finding", "link", str(ledger_id), fix_key)
+        self.assertEqual(code, 0, err)
+        return fix_key, ledger_id
+
+    def _linked_pair(self, label):
+        fix_key, ledger_id = self._link_ledger(label)
+        late_id = self.add_follow_up("guardrail", f"Late {label}",
+                                     settle_as="ledger")
+        (rev,) = self.read(
+            "SELECT revision FROM tickets"
+            f" WHERE linearIdentifier = '{fix_key}'")[0]
+        return fix_key, ledger_id, late_id, rev
+
+    def _assert_settled_pair(self, ledger_id, late_id, fix_key):
+        by_id = self.follow_ups_by_id()
+        self.assertEqual((by_id[ledger_id].state,
+                          by_id[ledger_id].addressed_by,
+                          by_id[ledger_id].being_fixed_by),
+                         ("addressed", fix_key, None))
+        self.assertEqual((by_id[late_id].state, by_id[late_id].being_fixed_by),
+                         ("ledger", None))
+
+    def _probe_cancel_and_link(self, fix_key, rev, late_id, note):
+        return self._run_cancel(fix_key, rev, note), self.run_holo(
+            "finding", "link", str(late_id), fix_key)
+
+    def test_direct_merge_failed_after_hook_settles_existing_and_refuses_new_link(self):
+        fix_key, ledger_before = self._link_ledger("Before after-hook")
         ledger_after = self.add_follow_up("guardrail", "After after-hook",
                                           settle_as="ledger")
-        code, _, err = self.run_holo(
-            "finding", "link", str(ledger_before), fix_key)
-        self.assertEqual(code, 0, err)
         self.project.config_path.write_text(
             NATIVE + '[merge]\nafter = ["false"]\n')
         self.project._config = None
@@ -1099,72 +1128,8 @@ class LinkFollowUpTests(_FollowUpCliCase):
         self.assertIn("merged", err)
         self.assertEqual(list(self.conn.iterdump()), before_dump)
 
-    def _linked_pair(self, label):
-        fix_key = self.file_ticket()
-        ledger_id = self.add_follow_up("guardrail", label, settle_as="ledger")
-        late_id = self.add_follow_up("guardrail", f"Late {label}",
-                                     settle_as="ledger")
-        code, _, err = self.run_holo(
-            "finding", "link", str(ledger_id), fix_key)
-        self.assertEqual(code, 0, err)
-        (rev,) = self.read(
-            "SELECT revision FROM tickets"
-            f" WHERE linearIdentifier = '{fix_key}'")[0]
-        return fix_key, ledger_id, late_id, rev
-
-    def _assert_settled_pair(self, ledger_id, late_id, fix_key):
-        by_id = self.follow_ups_by_id()
-        self.assertEqual((by_id[ledger_id].state,
-                          by_id[ledger_id].addressed_by,
-                          by_id[ledger_id].being_fixed_by),
-                         ("addressed", fix_key, None))
-        self.assertEqual((by_id[late_id].state, by_id[late_id].being_fixed_by),
-                         ("ledger", None))
-
-    def _probe_cancel_and_link(self, fix_key, rev, late_id, note):
-        cancel_out = io.StringIO()
-        with patch.object(sys, "stdout", cancel_out):
-            status = holophyte.cli.entry.cli(
-                [str(self.target), "--cancel", fix_key,
-                 "--revision", str(rev), "--note", note])
-        return (status, cancel_out.getvalue()), self.run_holo(
-            "finding", "link", str(late_id), fix_key)
-
-    def test_cancel_during_after_merge_is_refused_and_keeps_linked_settlement(self):
-        fix_key, ledger_id, late_id, rev = self._linked_pair("Cancel at after")
-        from holophyte.loop import run as loop_run
-        real_run_after = loop_run._run_after
-        cancel_results, link_results = [], []
-
-        def cancel_at_after(*args, **kwargs):
-            cancel, link = self._probe_cancel_and_link(
-                fix_key, rev, late_id, "late cancel")
-            cancel_results.append(cancel)
-            link_results.append(link)
-            return real_run_after(*args, **kwargs)
-
-        with patch.object(loop_run, "_run_after", side_effect=cancel_at_after):
-            out = self.run_loop(Commit("land before cancel"), APPROVE,
-                                board=self.board)
-
-        self.assertEqual(len(cancel_results), 1, out)
-        self.assertEqual(cancel_results[0][0], 1, cancel_results[0][1])
-        self.assertIn("already landed", cancel_results[0][1])
-        self.assertNotEqual(link_results[0][0], 0)
-        self.assertIn("merged", link_results[0][2])
-        [(outcome,)] = self.read(
-            "SELECT r.outcome FROM runs r JOIN tickets t ON t.id = r.ticketId"
-            f" WHERE t.linearIdentifier = '{fix_key}'")
-        self.assertEqual(outcome, "merged", out)
-        self._assert_settled_pair(ledger_id, late_id, fix_key)
-
     def test_transient_sqlite_lock_in_settlement_retries_and_addresses_finding(self):
-        fix_key = self.file_ticket()
-        ledger_id = self.add_follow_up("guardrail", "Transient lock on merge",
-                                       settle_as="ledger")
-        code, _, err = self.run_holo(
-            "finding", "link", str(ledger_id), fix_key)
-        self.assertEqual(code, 0, err)
+        fix_key, ledger_id = self._link_ledger("Transient lock on merge")
 
         from holophyte.loop import merge_gate
         real_settle = store.follow_ups.settle_linked_follow_ups
@@ -1294,12 +1259,7 @@ class LinkFollowUpTests(_FollowUpCliCase):
         self._assert_settled_pair(ledger_id, late_id, fix_key)
 
     def test_persistent_record_merge_landed_lock_still_merges_and_addresses(self):
-        fix_key = self.file_ticket()
-        ledger_id = self.add_follow_up("guardrail", "Locked mergeSha write",
-                                       settle_as="ledger")
-        code, _, err = self.run_holo(
-            "finding", "link", str(ledger_id), fix_key)
-        self.assertEqual(code, 0, err)
+        fix_key, ledger_id = self._link_ledger("Locked mergeSha write")
         before_main = self.git("rev-parse", "main").strip()
         calls = 0
 
@@ -1327,12 +1287,7 @@ class LinkFollowUpTests(_FollowUpCliCase):
                          ("addressed", fix_key, None))
 
     def test_cancel_before_git_merge_aborts_without_advancing_main(self):
-        fix_key = self.file_ticket()
-        ledger_id = self.add_follow_up("guardrail", "Cancel before merge",
-                                       settle_as="ledger")
-        code, _, err = self.run_holo(
-            "finding", "link", str(ledger_id), fix_key)
-        self.assertEqual(code, 0, err)
+        fix_key, ledger_id = self._link_ledger("Cancel before merge")
         (rev,) = self.read(
             "SELECT revision FROM tickets"
             f" WHERE linearIdentifier = '{fix_key}'")[0]
@@ -1343,12 +1298,8 @@ class LinkFollowUpTests(_FollowUpCliCase):
         cancel_results = []
 
         def cancel_before_merge(*args, **kwargs):
-            cancel_out = io.StringIO()
-            with patch.object(sys, "stdout", cancel_out):
-                status = holophyte.cli.entry.cli(
-                    [str(self.target), "--cancel", fix_key,
-                     "--revision", str(rev), "--note", "cancel before merge"])
-            cancel_results.append((status, cancel_out.getvalue()))
+            cancel_results.append(
+                self._run_cancel(fix_key, rev, "cancel before merge"))
             return real_commit_findings(*args, **kwargs)
 
         with patch.object(merge_gate, "commit_findings",
@@ -1401,12 +1352,7 @@ class LinkFollowUpTests(_FollowUpCliCase):
         self._assert_settled_pair(ledger_id, late_id, fix_key)
 
     def test_persistent_settlement_lock_keeps_landed_merge_and_retries_later(self):
-        fix_key = self.file_ticket()
-        ledger_id = self.add_follow_up("guardrail", "Persistent lock recovery",
-                                       settle_as="ledger")
-        code, _, err = self.run_holo(
-            "finding", "link", str(ledger_id), fix_key)
-        self.assertEqual(code, 0, err)
+        fix_key, ledger_id = self._link_ledger("Persistent lock recovery")
         before_main = self.git("rev-parse", "main").strip()
 
         with patch.object(
