@@ -1,3 +1,4 @@
+import sqlite3
 import traceback
 from pathlib import Path
 from time import time
@@ -22,7 +23,13 @@ from holophyte.loop.failure_triage import triage_failure
 from holophyte.loop.follow_ups import settle as settle_follow_ups
 from holophyte.loop.follow_ups import settle_linked
 from holophyte.loop.gates import MergeParked, RunFailure, outcome_class_of
-from holophyte.loop.run import retry_locked, track_landed_merges
+from holophyte.loop.run import (
+    clear_landed_merge,
+    is_locked_error,
+    retry_locked,
+    save_landed_merge,
+    track_landed_merges,
+)
 from holophyte.loop.steer_cap import park_steered_cap
 from holophyte.redact import safe_print as print
 from holophyte.revert.close import close_reverted
@@ -160,18 +167,34 @@ class _Reexec:
 REEXEC = _Reexec()
 
 
+def _native_close_step(target, run_id, sha, step):
+    try:
+        return retry_locked(step)
+    except sqlite3.OperationalError as err:
+        if is_locked_error(err):
+            save_landed_merge(target, run_id, sha)
+        raise
+
+
 def _close_out_merged(target, conn, run_id, ticket_id, provider, merged,
                       refresh):
     native = getattr(provider, "native", False) is True
     sha = merged if isinstance(merged, str) else None
+    settled = True
     if native:
-        retry_locked(lambda: release_run(conn, run_id, True, merge_sha=sha))
-        settle_linked(conn, run_id)
+        _native_close_step(
+            target, run_id, sha,
+            lambda: release_run(conn, run_id, True, merge_sha=sha))
+        settled = settle_linked(conn, run_id)
     else:
         release_run(conn, run_id, True, merge_sha=sha)
     settle_follow_ups(target, conn, run_id)
     if native:
-        retry_locked(lambda: mirror_status(conn, ticket_id, "merged", provider))
+        _native_close_step(
+            target, run_id, sha,
+            lambda: mirror_status(conn, ticket_id, "merged", provider))
+        if settled:
+            clear_landed_merge(target, run_id)
     else:
         mirror_status(conn, ticket_id, "merged", provider)
     close_reverted(conn, run_id, provider)

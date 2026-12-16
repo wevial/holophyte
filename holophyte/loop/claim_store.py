@@ -49,6 +49,8 @@ def sync_board(target, conn, project, provider, now=None,
     from holophyte.loop.dispatch import _mirror_queue
     if getattr(provider, "native", False) is True:
         from holophyte.loop.follow_ups import retry_unsettled_linked
+        from holophyte.loop.run import recover_landed_merges
+        recover_landed_merges(target, conn, project, provider)
         freshness.recheck_stale(target, conn, project, provider)
         retry_unsettled_linked(conn, project)
         with store.transaction(conn):

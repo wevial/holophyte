@@ -559,6 +559,7 @@ def _direct_merge_pr(project, conn, run_id, pull, sha, *, track_merge=False):
 
 def _land_pr_merge(project, conn, run_id, pull, sha, beat_s, native):
     merge_sha = None
+    persisted = not (native and conn is not None and run_id is not None)
     try:
         with heartbeat_while(conn, run_id, beat_s):
             # A queue on main lands the PR itself, main and PR tested together.
@@ -569,9 +570,12 @@ def _land_pr_merge(project, conn, run_id, pull, sha, beat_s, native):
                          else _direct_merge_pr(project, conn, run_id, pull,
                                                sha, track_merge=native))
             if native and merge_sha:
-                run_state.note_landed_merge(run_id, merge_sha)
+                persisted = run_state.record_landed_merge(
+                    conn, run_id, merge_sha, project=project,
+                    raise_locked=True)
     except sqlite3.OperationalError as err:
-        if not (native and merge_sha and run_state.is_locked_error(err)):
+        if not (native and merge_sha and persisted
+                and run_state.is_locked_error(err)):
             raise
         print(f"[holo2] heartbeat after merge {merge_sha[:12]} of run {run_id}"
               f" failed: {err}")
@@ -623,8 +627,6 @@ def _merge_pr(project, conn, run_id, provider, task_id, branch, wt, sha, beat_s,
                     f"GitHub refused the merge: {refused}", (),
                     reviewed=reviewed)
     print(f"[holo2] merged {pull.url} as {merge_sha[:12]}")
-    if native and conn is not None and run_id is not None:
-        run_state.record_landed_merge(conn, run_id, merge_sha)
     # Local main is not moved: the factory never pushes it.
     retire_merged_worktree(project, conn, run_id, task_id, branch)
     return merge_sha
