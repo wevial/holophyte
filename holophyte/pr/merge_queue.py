@@ -1,4 +1,5 @@
 import contextlib
+import json
 from time import monotonic
 from urllib.parse import quote
 
@@ -98,10 +99,9 @@ RUNS_PAGE = 100
 
 
 class QueueLeft(Exception):
-    def __init__(self, why, since=None, still_queued=False):
+    def __init__(self, why, since=None):
         super().__init__(why)
         self.since = since
-        self.still_queued = still_queued
 
 
 class QueueRemoved(Exception):
@@ -364,6 +364,10 @@ def land_through_queue(target, conn, run_id, pull, sha):
     if conn is not None and run_id is not None:
         store.record_event(conn, run_id, "merge_queue",
                            f"added {pull.url} to the merge queue at {sha[:12]}")
+        store.record_event(conn, run_id, "merge_queue_enqueued",
+                           f"{pull.url} enqueued at {sha[:12]}",
+                           level="detail",
+                           payload=json.dumps({"pr_url": pull.url, "sha": sha}))
     wait_s = merge_config(target).check_wait_sec
     deadline = monotonic() + wait_s
     while True:
@@ -376,6 +380,12 @@ def land_through_queue(target, conn, run_id, pull, sha):
         if node.get("merged") and oid:
             return oid
         if not node.get("merged") and not node.get("isInMergeQueue"):
+            if conn is not None and run_id is not None:
+                store.record_event(
+                    conn, run_id, "merge_queue_left",
+                    f"{pull.url} left the merge queue unmerged"
+                    f" (state {node.get('state')})", level="detail",
+                    payload=json.dumps({"pr_url": pull.url}))
             raise QueueLeft("the pull request was removed from the merge queue"
                             f" unmerged (state {node.get('state')})", since)
         where = ("merged without a named merge commit" if node.get("merged")
@@ -383,8 +393,7 @@ def land_through_queue(target, conn, run_id, pull, sha):
         remaining = deadline - monotonic()
         if remaining <= 0:
             raise QueueLeft(f"the pull request was {where} after"
-                            f" [merge] check_wait_sec = {wait_s}s",
-                            still_queued=True)
+                            f" [merge] check_wait_sec = {wait_s}s")
         print(f"[holo2] {pull.url} is {where}; waiting {github.CHECK_POLL_S}s")
         stop_if_requested(conn, run_id, "merge_gate")
         github.SLEEP(min(github.CHECK_POLL_S, remaining))

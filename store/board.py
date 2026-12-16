@@ -343,7 +343,8 @@ def cancel_ticket(conn, project_id, identifier, expected_revision, note,
         revision = _record_column(conn, ticket_id, "canceled", "cancel", note,
                                   author, now)
         _rewire_dependents(conn, project_id, ticket_id, identifier, author, now)
-        unlink_ticket_follow_ups(conn, project_id, identifier, now=now)
+        unlink_ticket_follow_ups(conn, project_id, identifier, now=now,
+                                 ticket_id=ticket_id)
         if run_id is not None:
             abort(conn, run_id, note, source="human", now=now,
                   trigger="board_cancelled")
@@ -441,25 +442,30 @@ def _refuse_merged_park(conn, ticket_id, identifier):
         " AND ((r.phase = 'blocked_on_operator'"
         "       AND r.parkKind IS NOT 'contradiction')"
         "      OR r.mergeSha IS NOT NULL"
-        "      OR r.phase = 'merging'"
-        "      OR (r.phase = 'awaiting_merge_approval'"
-        "          AND EXISTS (SELECT 1 FROM runEvents e"
-        "                      WHERE e.runId = r.id"
-        "                      AND e.kind = 'merge_queue_parked')))",
+        "      OR r.phase = 'merging')",
         (ticket_id,)).fetchone()
-    if row is None:
-        return
-    run_id, phase, merge_sha, pr_url = row
-    reason = (
-        "is parked blocked_on_operator after its merge landed and cannot"
-        " end abandoned" if phase == "blocked_on_operator"
-        else "has already landed its merge on main and cannot be canceled"
-        if merge_sha is not None
-        else "is in the merge queue and cannot be canceled"
-        if phase == "awaiting_merge_approval"
-        else "is merging on main and cannot be canceled" if pr_url is None
-        else "is merging its pull request and cannot be canceled")
-    raise FilingRefused([f"{identifier}'s run {run_id} {reason}; nothing changed"])
+    if row is not None:
+        run_id, phase, merge_sha, pr_url = row
+        reason = (
+            "is parked blocked_on_operator after its merge landed and cannot"
+            " end abandoned" if phase == "blocked_on_operator"
+            else "has already landed its merge on main and cannot be canceled"
+            if merge_sha is not None
+            else "is merging on main and cannot be canceled" if pr_url is None
+            else "is merging its pull request and cannot be canceled")
+        raise FilingRefused([f"{identifier}'s run {run_id} {reason}; nothing changed"])
+    queued = conn.execute(
+        "SELECT e.kind, e.runId FROM runEvents e"
+        " JOIN runs r ON r.id = e.runId"
+        " WHERE r.ticketId = ?"
+        " AND e.kind IN ('merge_queue_enqueued', 'merge_queue_left')"
+        " AND COALESCE(r.outcome, '') != 'merged'"
+        " ORDER BY e.id DESC LIMIT 1",
+        (ticket_id,)).fetchone()
+    if queued is not None and queued[0] == "merge_queue_enqueued":
+        raise FilingRefused([
+            f"{identifier}'s run {queued[1]} is in the merge queue and cannot"
+            " be canceled; nothing changed"])
 
 
 def _close_parked_run(conn, ticket_id, identifier, now):

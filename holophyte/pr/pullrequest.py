@@ -574,8 +574,7 @@ def _merge_pr(project, conn, run_id, provider, task_id, branch, wt, sha, beat_s,
         if removed is not None:
             raise removed from None
         _park_on_pr(project, conn, run_id, provider, task_id, branch, sha, pull,
-                    str(left), (), reviewed=reviewed,
-                    queued_merge=left.still_queued)
+                    str(left), (), reviewed=reviewed)
     except github.MergeRefused as refused:
         if (retry_conflicts and "405" in str(refused)
                 and "merge conflicts" in str(refused).lower()):
@@ -634,7 +633,7 @@ def _landed_pr(conn, run_id, provider, task_id, task, branch, url, merge_sha,
 
 def _park_on_pr(project, conn, run_id, provider, task_id, branch, sha, pull,
                 why, threads, reviewed=None, park_kind="pull_request",
-                held=False, approval=None, ready=False, queued_merge=False):
+                held=False, approval=None, ready=False):
     """Delayed updatedAt bumps alone cannot trigger another pass."""
     from holophyte.babysit.babysit_steps import record_step
     record_step(conn, run_id, "parked")
@@ -660,11 +659,6 @@ def _park_on_pr(project, conn, run_id, provider, task_id, branch, sha, pull,
                                    f"the approval of {sha} waits with the park",
                                    level="detail",
                                    payload=json.dumps({"sha": sha}))
-            if queued_merge:
-                store.record_event(
-                    conn, run_id, "merge_queue_parked",
-                    f"{pull.url} remained in the merge queue when polling"
-                    " timed out", level="detail")
             seen_before = any(
                 earlier < run_id
                 for earlier, _ in store.read.pull_request_runs(conn, run_id))

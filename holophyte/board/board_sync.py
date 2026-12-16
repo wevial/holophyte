@@ -3,6 +3,7 @@ import contextlib
 from datetime import datetime, timezone
 
 import store
+import store.follow_ups
 import store.read
 import store.tickets
 from holophyte import deadline
@@ -163,7 +164,8 @@ def _record(conn, ticket, answer, now, out, ask_ms):
         if closed and row[4] is None:
             return None, None
         store.set_board_state(conn, ticket.id, answer["name"],
-                              column=answer["column"])
+                              column=answer["column"],
+                              state_type=answer["state"])
         run = None
         if not closed:
             store.set_gone_since(conn, ticket.id, None)
@@ -267,6 +269,8 @@ def _retire(conn, ticket, row, now, out):
     else:
         line += "; no run to record the intervention against"
     store.tickets.walk_ticket(conn, ticket.id, "abandoned")
+    store.follow_ups.unlink_ticket_follow_ups(
+        conn, None, identifier, now=now, ticket_id=ticket.id)
     print(line, file=out)
 
 

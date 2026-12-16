@@ -822,7 +822,7 @@ class CouncilMigrationTests(unittest.TestCase):
 
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone(),
                              (store.schema.SCHEMA_VERSION,))
-            self.assertEqual(store.schema.SCHEMA_VERSION, 75)
+            self.assertEqual(store.schema.SCHEMA_VERSION, 76)
             self.assertEqual(store.schema.READABLE_FROM, 50)
             store.council.record_seat(conn, run, 1, 1, "codex gpt-6-astra",
                                       "missing", started_at=1, ended_at=2,

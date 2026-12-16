@@ -1314,8 +1314,8 @@ class ConsolidationMigrationTests(unittest.TestCase):
             self.addCleanup(conn.close)
 
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone(),
-                             (75,))
-            self.assertEqual(store.schema.SCHEMA_VERSION, 75)
+                             (76,))
+            self.assertEqual(store.schema.SCHEMA_VERSION, 76)
             self.assertEqual(store.schema.READABLE_FROM, 50)
             self.assertEqual(conn.execute(
                 "SELECT round, consolidatedBy FROM reviewRounds").fetchall(),

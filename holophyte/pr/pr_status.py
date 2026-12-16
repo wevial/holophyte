@@ -110,7 +110,7 @@ query($owner: String!, $name: String!, $number: Int!) {
         nodes { ... on ClosedEvent { actor { login } } }
       }
       state merged mergeable headRefOid mergeCommit { oid } mergedBy { login }
-      updatedAt title isDraft additions deletions changedFiles body
+      isInMergeQueue updatedAt title isDraft additions deletions changedFiles body
       head: commits(last: 1) { nodes { commit {
         deployments(last: 5) { nodes { latestStatus { state environmentUrl } } }
       } } }
@@ -150,6 +150,7 @@ class PullStatus:
     preview_url: str | None = None
     screenshots: tuple = ()
     videos: tuple = ()
+    in_merge_queue: bool | None = None
 
 
 def pull_status(target, pull):
@@ -169,6 +170,7 @@ def pull_status(target, pull):
     decision = node.get("reviewDecision")
     title = node.get("title")
     draft = node.get("isDraft")
+    in_queue = node.get("isInMergeQueue")
     return PullStatus(title=title if isinstance(title, str) else None,
                       draft=draft if isinstance(draft, bool) else None,
                       additions=_count(node.get("additions")),
@@ -205,7 +207,9 @@ def pull_status(target, pull):
                                             else None),
                       rate_reset=rate.get("resetAt")
                       if isinstance(rate, dict)
-                      and isinstance(rate.get("resetAt"), str) else None)
+                      and isinstance(rate.get("resetAt"), str) else None,
+                      in_merge_queue=in_queue if isinstance(in_queue, bool)
+                      else None)
 
 
 def _preview_url(node):

@@ -166,10 +166,25 @@ _LATEST_EVENT = ("SELECT e.kind FROM runEvents e WHERE e.runId = f.runId"
                  f" AND e.kind IN ({', '.join('?' * len(_SETTLED_STATES))})"
                  f" AND {_PAYLOAD_ID} = f.id ORDER BY e.seq DESC LIMIT 1")
 _LATEST_LINK = ("SELECT CASE WHEN e.kind = 'follow_up_linked'"
-                " THEN json_extract(e.payload, '$.key') END"
+                " THEN COALESCE("
+                "   (SELECT lt.linearIdentifier FROM tickets lt"
+                "    WHERE lt.id = json_extract(e.payload, '$.ticket_id')),"
+                "   json_extract(e.payload, '$.key')) END"
                 " FROM runEvents e WHERE e.runId = f.runId"
                 " AND e.kind IN ('follow_up_linked', 'follow_up_unlinked')"
                 f" AND {_PAYLOAD_ID} = f.id ORDER BY e.seq DESC LIMIT 1")
+_LATEST_LINK_TICKET_ID = (
+    "SELECT CASE WHEN e.kind = 'follow_up_linked'"
+    " THEN json_extract(e.payload, '$.ticket_id') END"
+    " FROM runEvents e WHERE e.runId = f.runId"
+    " AND e.kind IN ('follow_up_linked', 'follow_up_unlinked')"
+    f" AND {_PAYLOAD_ID} = f.id ORDER BY e.seq DESC LIMIT 1")
+_LATEST_LINK_RAW_KEY = (
+    "SELECT CASE WHEN e.kind = 'follow_up_linked'"
+    " THEN json_extract(e.payload, '$.key') END"
+    " FROM runEvents e WHERE e.runId = f.runId"
+    " AND e.kind IN ('follow_up_linked', 'follow_up_unlinked')"
+    f" AND {_PAYLOAD_ID} = f.id ORDER BY e.seq DESC LIMIT 1")
 
 
 class FollowUpNotFound(ValueError):
@@ -264,7 +279,8 @@ def _check_linkable(conn, follow_up_id, key):
             f"follow-up {follow_up_id} is {state}; only ledger, unfiled or"
             " linked follow-ups can be linked", state)
     ticket = conn.execute(
-        "SELECT t.status, t.boardColumn, t.boardState,"
+        "SELECT t.id, t.status, t.boardColumn, t.boardState,"
+        " t.boardStateType,"
         " EXISTS (SELECT 1 FROM runs r WHERE r.ticketId = t.id"
         "         AND ((r.outcome = 'merged'"
         "               AND NOT EXISTS (SELECT 1 FROM runEvents e"
@@ -278,16 +294,19 @@ def _check_linkable(conn, follow_up_id, key):
         (row[13], key)).fetchone()
     if ticket is None:
         raise ValueError(f"{key!r} is not a ticket of this project")
-    status, column, board_state, merged_run = ticket
+    ticket_id, status, column, board_state, state_type, merged_run = ticket
     closed = ("merged" if status == "merged" or merged_run
-              or board_state == "Done"
+              or state_type == "completed"
+              or (state_type is None and board_state == "Done")
               else "canceled" if column == "canceled"
-              or board_state in ("Canceled", "Cancelled", "Duplicate")
+              or state_type == "canceled"
+              or (state_type is None
+                  and board_state in ("Canceled", "Cancelled", "Duplicate"))
               else "abandoned" if status == "abandoned" else None)
     if closed is not None:
         raise AddressRefused(
             f"{key} is {closed}; link an open ticket instead", closed)
-    return row
+    return row, ticket_id
 
 
 def _check_unlinkable(conn, follow_up_id):
@@ -328,11 +347,11 @@ def link_follow_up(conn, follow_up_id, key, note=None, now=None):
     clean_note = _validate_link_inputs(follow_up_id, key, note)
     now = _now(now)
     with _transaction(conn):
-        row = _check_linkable(conn, follow_up_id, key)
+        row, ticket_id = _check_linkable(conn, follow_up_id, key)
         _record_follow_up_event(
             conn, row[1], follow_up_id, row[3], row[12],
             "follow_up_linked", f"linked to {key}", now,
-            key=key, note=clean_note)
+            key=key, ticket_id=ticket_id, note=clean_note)
     return WindowFollowUp(*row[:12], state="being_fixed", being_fixed_by=key)
 
 
@@ -348,19 +367,26 @@ def unlink_follow_up(conn, follow_up_id, now=None):
     return WindowFollowUp(*row[:12], state=base)
 
 
-def _record_linked_follow_ups(conn, project_id, ticket_key, event, detail,
-                              now, **extra):
+def _record_linked_follow_ups(conn, project_id, ticket_id, ticket_key, event,
+                              detail, now, **extra):
     rows = conn.execute(
         "SELECT f.id, f.runId, f.kind, f.fingerprint, f.settledAt,"
-        f" ({_LATEST_EVENT}), ({_LATEST_LINK})"
+        f" ({_LATEST_EVENT}), ({_LATEST_LINK_TICKET_ID}),"
+        f" ({_LATEST_LINK_RAW_KEY})"
         " FROM followUps f JOIN runs r ON r.id = f.runId"
         " WHERE r.projectId = ? AND f.settledAt IS NOT NULL"
         " ORDER BY f.id",
         (*_SETTLED_STATES, project_id)).fetchall()
     ids = []
-    for follow_up_id, source_run_id, kind, fingerprint, settled_at, ev, link in rows:
-        if _effective_state(kind, settled_at, ev, link)[:2] == (
-                "being_fixed", ticket_key):
+    for (follow_up_id, source_run_id, kind, fingerprint, settled_at,
+         ev, link_ticket_id, link_key) in rows:
+        state, _, _ = _effective_state(kind, settled_at, ev, link_key)
+        if state != "being_fixed":
+            continue
+        matched = (link_ticket_id == ticket_id
+                   if link_ticket_id is not None and ticket_id is not None
+                   else link_ticket_id is None and link_key == ticket_key)
+        if matched:
             _record_follow_up_event(
                 conn, source_run_id, follow_up_id, kind, fingerprint,
                 event, detail, now, **extra)
@@ -372,22 +398,37 @@ def settle_linked_follow_ups(conn, run_id, now=None):
     now = _now(now)
     with _transaction(conn):
         origin = conn.execute(
-            "SELECT r.projectId, t.linearIdentifier FROM runs r"
+            "SELECT r.projectId, t.id, t.linearIdentifier FROM runs r"
             " JOIN tickets t ON t.id = r.ticketId WHERE r.id = ?",
             (run_id,)).fetchone()
         if origin is None:
             return []
-        project_id, key = origin
+        project_id, ticket_id, key = origin
         return _record_linked_follow_ups(
-            conn, project_id, key, "follow_up_addressed",
+            conn, project_id, ticket_id, key, "follow_up_addressed",
             f"addressed by {key}", now, by=key, note=None)
 
 
-def unlink_ticket_follow_ups(conn, project_id, key, now=None):
+def unlink_ticket_follow_ups(conn, project_id, key, now=None, *,
+                             ticket_id=None):
     now = _now(now)
     with _transaction(conn):
+        if ticket_id is None:
+            found = conn.execute(
+                "SELECT id FROM tickets WHERE projectId = ?"
+                " AND linearIdentifier = ?",
+                (project_id, key)).fetchone()
+            ticket_id = None if found is None else found[0]
+        elif project_id is None or key is None:
+            found = conn.execute(
+                "SELECT projectId, linearIdentifier FROM tickets WHERE id = ?",
+                (ticket_id,)).fetchone()
+            if found is None:
+                return []
+            project_id = found[0] if project_id is None else project_id
+            key = found[1] if key is None else key
         return _record_linked_follow_ups(
-            conn, project_id, key, "follow_up_unlinked",
+            conn, project_id, ticket_id, key, "follow_up_unlinked",
             f"unlinked from {key} (ticket canceled)", now, key=key)
 
 

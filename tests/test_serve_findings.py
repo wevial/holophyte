@@ -652,6 +652,50 @@ class FindingsLinkActionTests(_FindingsActionCase):
                           by_id[rows["ledger"]]["being_fixed_by"]),
                          ("being_fixed", open_key))
 
+    def test_post_link_refuses_custom_completed_linear_state_after_observation(self):
+        from holophyte.board import board_sync
+        from holophyte.config.project import Project
+        rows = self.seed_follow_ups()
+        shipped_key = self.seed_ticket(45)
+        wontfix_key = self.seed_ticket(46)
+        open_key = self.seed_ticket(47)
+        store.hold(self.conn, self.project_id, "paused for observation")
+        cfg = '[board]\nmode = "store"\nproject_id = "proj-1"\nteam = "KO"\n'
+        self.start_with_actions(cfg)
+
+        class ObservedBoard:
+            native = False
+
+            def states(self, identifiers):
+                return {
+                    shipped_key: {"state": "completed", "name": "Shipped",
+                                  "column": None},
+                    wontfix_key: {"state": "canceled", "name": "Won't Fix",
+                                  "column": "canceled"},
+                    open_key: {"state": "open", "name": "In Review",
+                               "column": "ready"},
+                }
+
+        board_sync.observe_board(
+            Project.locate(self.target), self.conn, self.project_id,
+            ObservedBoard(), self.now, io.StringIO(), {}, 0)
+        before = list(self.conn.iterdump())
+
+        for key, expected_state in ((shipped_key, "merged"),
+                                    (wontfix_key, "canceled")):
+            with self.subTest(key=key):
+                code, _, body = self.post_link(
+                    {"id": rows["ledger"], "key": key})
+                self.assertEqual(code, 409, body)
+                self.assertEqual(body["state"], expected_state)
+        self.assertEqual(list(self.conn.iterdump()), before)
+
+        code, _, linked = self.post_link(
+            {"id": rows["ledger"], "key": open_key})
+        self.assertEqual(code, 200, linked)
+        self.assertEqual((linked["state"], linked["being_fixed_by"]),
+                         ("being_fixed", open_key))
+
 
 if __name__ == "__main__":
     unittest.main()

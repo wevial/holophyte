@@ -238,9 +238,13 @@ def refresh_board_states(conn, project, provider):
                   f" {error}")
             continue
         state = task.get("board_state") if task else None
+        state_type = (
+            "canceled" if task and task.get("column") == "canceled"
+            else task.get("board_state_type") if task else None)
         if state is not None:
             with store.transaction(conn):
-                store.set_board_state(conn, ticket.id, state)
+                store.set_board_state(conn, ticket.id, state,
+                                      state_type=state_type)
 
 
 def mirror_task(conn, project, task, specced=True, depends_on=None,
@@ -262,6 +266,7 @@ def mirror_task(conn, project, task, specced=True, depends_on=None,
         body=task.get("body") or "",
         url=task.get("url"),
         board_state=task.get("board_state"),
+        board_state_type=task.get("board_state_type"),
         priority=task.get("priority"),
         labels=(None if task.get("labels") is None
                 else board_owned_labels(task["labels"])),

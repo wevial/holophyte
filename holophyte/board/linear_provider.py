@@ -348,6 +348,7 @@ def parse_task(issue):
             "priority": issue.get("priority"),
             "url": issue.get("url"),
             "board_state": (issue.get("state") or {}).get("name"),
+            "board_state_type": (issue.get("state") or {}).get("type"),
             "labels": label_names(issue),
             "filed_at": filed_at(issue)}
 
