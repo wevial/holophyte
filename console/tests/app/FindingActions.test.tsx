@@ -516,7 +516,6 @@ test("after a findings outage during which an external unlink restores the ledge
   expect(row.querySelector("[data-fate] .stamp")).not.toBeNull();
   expect(buttonOf(row, /^Unlink$/)).toBeDefined();
 
-  // Findings reads recover with the original ledger state (external unlink during outage).
   findingsDown = false;
   await act(async () => {
     await client.invalidateQueries();
