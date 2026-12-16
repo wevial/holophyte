@@ -557,11 +557,6 @@ def _request_window(active):
     return active.at - _MERGE_EVENT_SKEW_MS, end_ms + _MERGE_EVENT_SKEW_MS
 
 
-def _same_actor(actor, viewer):
-    return (isinstance(actor, str) and isinstance(viewer, str)
-            and bool(actor) and actor.lower() == viewer.lower())
-
-
 def _direct_merge_fact(status):
     merged_at = pr_status._iso_ms(status.merged_at)
     merged_by = status.merged_by
@@ -579,25 +574,18 @@ def _requested_merge_landed(active, status):
     window = _request_window(active)
     if window is None:
         return False
-    start_ms, end_ms = window
-    stints = merge_queue.queue_stints(status.queue_events)
-    landing = merge_queue.landing_stint(stints)
     if active.mode == "queue":
-        if landing is None:
-            return False
-        added_ms, added_ev = landing
-        if not (start_ms <= added_ms <= end_ms):
-            return False
-        if not _same_actor(added_ev.actor, status.viewer):
-            return False
-        return not any(stint[0][0] >= start_ms for stint in stints[:-1])
+        return merge_queue.requested_entry_landed(
+            window, status.viewer, status.queue_events)
     if active.mode == "direct":
-        if landing is not None:
+        start_ms, end_ms = window
+        stints = merge_queue.queue_stints(status.queue_events)
+        if merge_queue.landing_stint(stints) is not None:
             return False
         merged_at, merged_by = _direct_merge_fact(status)
         if merged_at is None or not (start_ms <= merged_at <= end_ms):
             return False
-        return _same_actor(merged_by, status.viewer)
+        return merge_queue.same_actor(merged_by, status.viewer)
     return False
 
 

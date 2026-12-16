@@ -328,15 +328,161 @@ class FollowUpCliCase(NativeProject):
             "SELECT id, phase, outcome, stopRequested, endedAt FROM runs",
             "SELECT * FROM interventions"))
 
-    def _park_pr_ticket(self, key, sha="a" * 40):
+    def _park_pr_ticket(self, key, sha="a" * 40, *, pr_url=URL):
         ticket = store.read.ticket_by_identifier(self.conn, key)
         store.tickets.transition(self.conn, ticket.id, "in_flight")
         pr_run = store.claim(self.conn, self.project_id, ticket.id)
         advance_phase(self.conn, pr_run, "merge_gate")
         store.park(self.conn, pr_run, "awaiting_merge_approval",
-                   "waiting on PR", pr_url=URL, candidate_sha=sha)
+                   "waiting on PR", pr_url=pr_url, candidate_sha=sha)
         store.tickets.transition(self.conn, ticket.id, "blocked_on_operator")
         return pr_run
+
+    def _run_queue_gql_call(self, key, suffix, call_fn, *, pr_url=URL):
+        from holophyte.pr import github, merge_queue, pr_status, pullrequest
+        pr_run, branch, wt, sha = self._start_pr_run(key, suffix, pr_url=pr_url)
+        pull = pr_status.parse_pr_url(pr_url)
+        handler = (call_fn if callable(call_fn)
+                   else lambda _t, _h, _m, p, *_a, **_k: (
+                       call_fn if p == "graphql" else {"node_id": "PR_1"}))
+        with patch.object(merge_queue, "merge_queue_required", return_value=True), \
+                patch.object(merge_queue, "red_group", return_value=None), \
+                patch.object(github, "_call", side_effect=handler), \
+                patch("holophyte.pr.pullrequest._pr_seen", return_value=None), \
+                patch.object(github, "SLEEP"), \
+                patch("sys.stdout", io.StringIO()):
+            try:
+                landed = pullrequest._merge_pr(
+                    self.project, self.conn, pr_run, self.board, key, branch,
+                    wt, sha, 0.01, pull)
+            except Exception as exc:
+                return pr_run, sha, None, exc
+        return pr_run, sha, landed, None
+
+    def _run_queue_null_entry(self, key, suffix, *, poll_viewer="factory-bot",
+                              actor="factory-bot", oid="5" * 40):
+        holder = [None, None]
+
+        def call_fn(_target, _host, _method, path, payload, *_args, **_kw):
+            if path != "graphql":
+                return {"node_id": "PR_1"}
+            if "enqueuePullRequest" in payload["query"]:
+                return {"data": {"enqueuePullRequest": {"mergeQueueEntry": None}}}
+            [(at,)] = self.read(
+                f"SELECT at FROM runEvents WHERE runId = {holder[0]}"
+                " AND kind = 'pr_merge_requested'")
+            data = self._q_resp(
+                merged=True, oid=oid, head_sha=holder[1],
+                queue_events=queue_nodes(iso_utc(at), iso_utc(at + 1000),
+                                         actor=actor))
+            if poll_viewer is not None:
+                data["viewer"] = {"login": poll_viewer}
+            return {"data": data}
+
+        from holophyte.pr import github, merge_queue, pr_status, pullrequest
+        pr_run, branch, wt, sha = self._start_pr_run(key, suffix)
+        holder[0], holder[1] = pr_run, sha
+        pull = pr_status.parse_pr_url(URL)
+        with patch.object(merge_queue, "merge_queue_required", return_value=True), \
+                patch.object(merge_queue, "red_group", return_value=None), \
+                patch.object(github, "_call", side_effect=call_fn), \
+                patch("holophyte.pr.pullrequest._pr_seen", return_value=None), \
+                patch.object(github, "SLEEP"), \
+                patch("sys.stdout", io.StringIO()):
+            try:
+                landed = pullrequest._merge_pr(
+                    self.project, self.conn, pr_run, self.board, key, branch,
+                    wt, sha, 0.01, pull)
+            except Exception as exc:
+                return pr_run, sha, None, exc
+        return pr_run, sha, landed, None
+
+    def _request_at(self, run_id):
+        [(at,)] = self.read(
+            f"SELECT at FROM runEvents WHERE runId = {run_id}"
+            " AND kind = 'pr_merge_requested'")
+        return at
+
+    def _has_event(self, run_id, kind):
+        return bool(self.read(
+            f"SELECT 1 FROM runEvents WHERE runId = {run_id}"
+            f" AND kind = '{kind}'"))
+
+    def _reconcile_queue_request(self, run_id, sha, oid, *,
+                                 actor="factory-bot", delay_ms=1000):
+        at = self._request_at(run_id)
+        self._poll_reconcile(pull_gql(
+            sha, oid, viewer="factory-bot",
+            queue_events=queue_nodes(iso_utc(at), iso_utc(at + delay_ms),
+                                     actor=actor)))
+
+    def _run_pr_merge_ordered(self, fix_key, suffix, merge_sha, probe_fn):
+        from holophyte.pr import github, merge_queue, pr_status, pullrequest
+        pr_run, branch, wt, sha = self._start_pr_run(fix_key, suffix)
+        order = []
+        real_retire = pullrequest.retire_merged_worktree
+        real_record = store.record_merge_landed
+        real_heartbeat = store.heartbeat
+
+        def log(tag, fn):
+            def wrapped(*args, **kwargs):
+                order.append(tag)
+                return fn(*args, **kwargs)
+            return wrapped
+
+        def retire(*args, **kwargs):
+            order.append("retire")
+            probe_fn()
+            return real_retire(*args, **kwargs)
+
+        with patch.object(merge_queue, "merge_queue_required", return_value=False), \
+                patch.object(github, "merge_pull_request",
+                             side_effect=log("merge", lambda *a, **k: merge_sha)), \
+                patch.object(store, "record_merge_landed",
+                             side_effect=log("record_merge_landed", real_record)), \
+                patch.object(store, "heartbeat",
+                             side_effect=log("heartbeat", real_heartbeat)), \
+                patch.object(pullrequest, "retire_merged_worktree",
+                             side_effect=retire), \
+                patch("sys.stdout", io.StringIO()):
+            landed = pullrequest._merge_pr(
+                self.project, self.conn, pr_run, self.board, fix_key, branch,
+                wt, sha, 60, pr_status.parse_pr_url(URL))
+        return landed, order
+
+    def _dispatch_pr_merge_with_settle_probe(self, fix_key, suffix, merge_sha,
+                                             settle_probe):
+        from holophyte.loop import dispatch
+        from holophyte.pr import github, merge_queue, pr_status, pullrequest
+        pr_run, branch, wt, sha = self._start_pr_run(fix_key, suffix)
+        ticket = store.read.ticket_by_identifier(self.conn, fix_key)
+        pull = pr_status.parse_pr_url(URL)
+        with patch.object(merge_queue, "merge_queue_required",
+                          return_value=False), \
+                patch.object(github, "merge_pull_request",
+                             return_value=merge_sha), \
+                patch.object(store.follow_ups, "settle_linked_follow_ups",
+                             side_effect=settle_probe), \
+                patch("holophyte.loop.pipeline.run_task",
+                      side_effect=lambda *_a, **_k: pullrequest._merge_pr(
+                          self.project, self.conn, pr_run, self.board,
+                          fix_key, branch, wt, sha, 60, pull)), \
+                patch("sys.stdout", io.StringIO()):
+            return dispatch._dispatch(
+                self.project, self.conn, pr_run, self.board,
+                {"id": fix_key}, ticket.id, refresh=False)
+
+    def _fail_direct_pr_request(self, label, suffix):
+        key, ledger = self._link_ledger(label)
+        run_id, _, _, sha = self._start_pr_run(key, suffix)
+        store.record_event(
+            self.conn, run_id, "pr_merge_requested", "requested",
+            level="detail", payload=json.dumps({
+                "pr_url": URL, "sha": sha, "mode": "direct"}))
+        at = self._request_at(run_id)
+        store.record_ledger(self.conn, run_id, "failure", "failed")
+        store.release(self.conn, run_id, "failed", "502")
+        return key, ledger, run_id, sha, at
 
     def _start_pr_run(self, fix_key, suffix, *, pr_url=URL):
         from holophyte.config.project import worktree_path

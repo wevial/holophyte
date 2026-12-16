@@ -3,7 +3,7 @@ import json
 import re
 import subprocess
 from dataclasses import replace
-from time import monotonic
+from time import monotonic, time
 
 import store
 import store.read
@@ -566,7 +566,7 @@ def _before_pr_merge(conn, run_id, pull, sha, mode, *, track=True):
 
     def mark():
         begin_pr_merge_request(conn, run_id, pull, sha, mode, track=track)
-        started[0] = True
+        started[0] = int(time() * 1000)
 
     token = github._BEFORE_MERGE.set(mark)
     try:

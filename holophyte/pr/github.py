@@ -546,11 +546,12 @@ def graphql(target, pull, query, variables):
                    {"query": query, "variables": variables})
     if not isinstance(answer, dict):
         raise InfraFailure(f"GitHub GraphQL answered {_short(answer)}")
-    if answer.get("errors"):
-        first = answer["errors"][0]
-        message = (first.get("message") if isinstance(first, dict)
-                   else str(first))
-        raise InfraFailure(f"GitHub GraphQL refused: {message}")
+    if errors := answer.get("errors"):
+        first = errors[0] if isinstance(errors, list) else errors
+        msg = first.get("message") if isinstance(first, dict) else str(first)
+        err = InfraFailure(f"GitHub GraphQL refused: {msg}")
+        err.graphql_answer = answer
+        raise err
     return answer.get("data") or {}
 
 

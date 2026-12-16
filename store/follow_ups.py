@@ -322,8 +322,10 @@ def _active_factory_merges(conn, ticket_id):
         elif kind == "pr_merge_cleared":
             requests.pop(run_id, None)
         elif kind == "merge_queue_enqueued":
-            enqueued = _parse_active_merge(row)
-            requests.pop(run_id, None)
+            parsed = _parse_active_merge(row)
+            if parsed.enqueued_at is not None:
+                enqueued = parsed
+                requests.pop(run_id, None)
         elif kind == "merge_queue_left":
             enqueued = None
             requests = {rid: ev for rid, ev in requests.items()
@@ -371,9 +373,7 @@ def _check_linkable(conn, follow_up_id, key):
 
 def _link_preflight(conn, follow_up_id, key):
     _, ticket_id = _check_linkable(conn, follow_up_id, key)
-    for active in _active_factory_merges(conn, ticket_id):
-        if active.pr_url:
-            return active.pr_url
+    urls = []
     row = conn.execute(
         "SELECT r.prUrl FROM runs r"
         " WHERE r.ticketId = ? AND r.prUrl IS NOT NULL"
@@ -383,7 +383,12 @@ def _link_preflight(conn, follow_up_id, key):
         "   WHERE mr.ticketId = ? AND mr.outcome = 'merged'), 0)"
         " ORDER BY r.id DESC LIMIT 1",
         (ticket_id, ticket_id)).fetchone()
-    return None if row is None else row[0]
+    if row is not None and row[0]:
+        urls.append(row[0])
+    for active in _active_factory_merges(conn, ticket_id):
+        if active.pr_url and active.pr_url not in urls:
+            urls.append(active.pr_url)
+    return tuple(urls)
 
 
 def _check_unlinkable(conn, follow_up_id):

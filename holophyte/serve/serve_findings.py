@@ -274,25 +274,26 @@ def _verify_link_on_board(project, board, key):
     return None
 
 
-def _verify_link_merge(project, key, pr_url):
-    if not pr_url:
+def _verify_link_merge(project, key, pr_urls):
+    if not pr_urls:
         return None
     from holophyte.pr import pr_status
-    pull = pr_status.parse_pr_url(pr_url)
-    if pull is None:
-        return None
-    try:
-        status = pr_status.pull_status(project, pull)
-    except Exception as failed:
-        message = outbound(
-            f"could not verify {key}'s pull request {pull.url}"
-            f" on GitHub: {failed}",
-            known_secrets(project.config()))
-        return 503, {"error": message}
-    if status.merged:
-        return 409, {
-            "error": f"{key} is merged; link an open ticket instead",
-            "state": "merged"}
+    for pr_url in pr_urls:
+        pull = pr_status.parse_pr_url(pr_url)
+        if pull is None:
+            continue
+        try:
+            status = pr_status.pull_status(project, pull)
+        except Exception as failed:
+            message = outbound(
+                f"could not verify {key}'s pull request {pull.url}"
+                f" on GitHub: {failed}",
+                known_secrets(project.config()))
+            return 503, {"error": message}
+        if status.merged:
+            return 409, {
+                "error": f"{key} is merged; link an open ticket instead",
+                "state": "merged"}
     return None
 
 
