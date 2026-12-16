@@ -2381,8 +2381,9 @@ non-string `note` is 400 with `{"error": ...}`. An unknown follow-up `id` is
 follow-up in a state other than `ledger`, `unfiled` or `being_fixed`
 (`pending`, `filed`, `duplicate`, `superseded`, or `addressed`), or a ticket
 that is merged, canceled or abandoned, is 409 with `{"error": ..., "state":
-"..."}`. Refused requests write nothing to the store. A project with no store
-is 503.
+"..."}`. Refused requests write nothing to the store. A project with no store,
+or a Linear project whose board cannot be reached to verify a ticket key (or
+whose pull request cannot be read on GitHub), is 503.
 
 ## `POST /actions/finding-unlink`
 

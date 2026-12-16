@@ -350,6 +350,8 @@ def dequeue_pull_request(target, pull):
 def _queue_mutation(target, pull, mutation, variables):
     node = github.rest(target, pull, "GET",
                    f"repos/{pull.repo}/pulls/{pull.number}")["node_id"]
+    if (hook := github._BEFORE_MERGE.get()) is not None:
+        hook()
     try:
         return github.graphql(target, pull, mutation,
                               {"pull": node, **variables})
@@ -360,7 +362,7 @@ def _queue_mutation(target, pull, mutation, variables):
 
 
 def land_through_queue(target, conn, run_id, pull, sha, *, track_merge=False):
-    from holophyte.pr.pullrequest import begin_pr_merge_request
+    from holophyte.pr.pullrequest import _before_pr_merge
     track = track_merge and conn is not None and run_id is not None
 
     def record(kind, summary, **extra):
@@ -369,12 +371,14 @@ def land_through_queue(target, conn, run_id, pull, sha, *, track_merge=False):
                 conn, run_id, kind, summary, level="detail",
                 payload=json.dumps({"pr_url": pull.url, **extra}))
 
-    begin_pr_merge_request(conn, run_id, pull, sha, "queue", track=track)
-    try:
-        since = enqueue_pull_request(target, pull, sha)
-    except github.MergeRefused:
-        record("pr_merge_cleared", f"{pull.url} enqueue refused by GitHub")
-        raise
+    with _before_pr_merge(conn, run_id, pull, sha, "queue",
+                          track=track) as started:
+        try:
+            since = enqueue_pull_request(target, pull, sha)
+        except github.MergeRefused:
+            if started[0]:
+                record("pr_merge_cleared", f"{pull.url} enqueue refused by GitHub")
+            raise
     if conn is not None and run_id is not None:
         store.record_event(conn, run_id, "merge_queue",
                            f"added {pull.url} to the merge queue at {sha[:12]}")

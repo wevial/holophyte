@@ -1,4 +1,5 @@
 import contextlib
+import contextvars
 import http.client
 import io
 import json
@@ -70,6 +71,9 @@ query($owner: String!, $name: String!, $branch: String!) {
 
 class MergeRefused(Exception):
     pass
+
+
+_BEFORE_MERGE = contextvars.ContextVar("_BEFORE_MERGE", default=None)
 
 
 @dataclass(frozen=True)
@@ -517,6 +521,8 @@ def merge_pull_request(target, pull, sha):
             commit_title=f"{details['title']} (#{pull.number})",
             commit_message=re.split(r"\n\s*\n", summary.group(1).strip())[0]
             if summary else "")
+    if (hook := _BEFORE_MERGE.get()) is not None:
+        hook()
     try:
         answer = rest(target, pull, "PUT",
                       f"repos/{pull.repo}/pulls/{pull.number}/merge",

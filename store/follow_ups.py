@@ -267,8 +267,6 @@ def _check_addressable(conn, follow_up_id, by, is_ticket, *,
 
 
 _FACTORY_MERGE_ACTIVE = frozenset({"pr_merge_requested", "merge_queue_enqueued"})
-_CLOSED_BOARD_STATES = {"Done": "merged", "Canceled": "canceled",
-                        "Cancelled": "canceled", "Duplicate": "canceled"}
 
 
 @dataclass(frozen=True)
@@ -316,7 +314,7 @@ def _check_linkable(conn, follow_up_id, key):
             f"follow-up {follow_up_id} is {state}; only ledger, unfiled or"
             " linked follow-ups can be linked", state)
     ticket = conn.execute(
-        "SELECT t.id, t.status, t.boardColumn, t.boardState,"
+        "SELECT t.id, t.status, t.boardColumn,"
         " EXISTS (SELECT 1 FROM runs r WHERE r.ticketId = t.id"
         "         AND ((r.outcome = 'merged'"
         "               AND NOT EXISTS (SELECT 1 FROM runEvents e"
@@ -330,11 +328,10 @@ def _check_linkable(conn, follow_up_id, key):
         (row[13], key)).fetchone()
     if ticket is None:
         raise ValueError(f"{key!r} is not a ticket of this project")
-    ticket_id, status, column, board_state, merged_run = ticket
+    ticket_id, status, column, merged_run = ticket
     closed = ("merged" if status == "merged" or merged_run
               else "canceled" if column == "canceled"
-              else "abandoned" if status == "abandoned"
-              else _CLOSED_BOARD_STATES.get(board_state))
+              else "abandoned" if status == "abandoned" else None)
     if closed is not None:
         raise AddressRefused(
             f"{key} is {closed}; link an open ticket instead", closed)

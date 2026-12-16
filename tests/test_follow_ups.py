@@ -1167,30 +1167,90 @@ class LinkFollowUpTests(FollowUpCliCase):
                 "merged outside loop", self.board, fail_run)
         self._assert_state(fail_ledger, "being_fixed", being_fixed_by=fail_key)
 
-    def test_cancel_during_pr_pre_merge_fetch_stops_before_merge_api(self):
+        from holophyte.loop.gates import InfraFailure
+        from holophyte.pr import github, merge_queue, pr_status, pullrequest
+        qf_key, qf_ledger = self._link_ledger("Queue 502 factory merge")
+        qf_run, qf_branch, qf_wt, qf_sha = self._start_pr_run(
+            qf_key, "pr-queue-502")
+        with patch.object(merge_queue, "merge_queue_required", return_value=True), \
+                patch.object(merge_queue, "enqueue_pull_request",
+                             return_value="2026-12-16T00:00:00Z"), \
+                patch.object(github, "graphql",
+                             side_effect=InfraFailure("HTTP 502")), \
+                patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(InfraFailure):
+                pullrequest._merge_pr(
+                    self.project, self.conn, qf_run, self.board, qf_key,
+                    qf_branch, qf_wt, qf_sha, 0.01, pr_status.parse_pr_url(URL))
+        store.record_ledger(self.conn, qf_run, "failure", "HTTP 502")
+        store.release(self.conn, qf_run, "failed", "HTTP 502")
+        merged_status = pr_status.PullStatus(
+            merged=True, closed=True, head_sha=qf_sha, merge_sha="f" * 40,
+            merged_by="octocat")
+        with patch.object(pr_status, "pull_status", return_value=merged_status), \
+                patch("sys.stdout", io.StringIO()):
+            reconcile._reconcile_pull_requests(
+                self.project, self.conn, self.project_id, self.board,
+                failed_asked={})
+        self.assertEqual(self._ticket_run(qf_key, "t.status, r.outcome"),
+                         ("merged", "failed"))
+        self._assert_state(qf_ledger, "addressed", addressed_by=qf_key)
+
+    def test_linear_custom_completed_state_refuses_link_without_writes(self):
+        from holophyte.board import linear_provider
+        from holophyte.board.board_sync import observe_board
+        from holophyte.board.provider import board_for
+        shipped_key = self.file_ticket()
+        ledger_id = self.add_follow_up("guardrail", "Linear shipped refusal",
+                                       settle_as="ledger")
+        self.project.config_path.write_text(
+            '[board]\nmode = "store"\nproject_id = "proj-1"\nteam = "NAT"\n')
+        self.project._config = None
+        node = {"identifier": shipped_key, "archivedAt": None,
+                "state": {"name": "Shipped", "type": "completed"},
+                "labels": {"nodes": []}}
+
+        def states_gql(query, variables=None):
+            asked = set((variables or {}).get("numbers") or ())
+            matched = [node] if int(shipped_key.split("-")[1]) in asked else []
+            return {"issues": {"nodes": matched, "pageInfo": {
+                "hasNextPage": False, "endCursor": None}}}
+
+        with patch.object(linear_provider, "_gql", states_gql):
+            observe_board(self.project, self.conn, self.project_id,
+                          board_for(self.project), 1_700_000_000_000,
+                          io.StringIO(), {}, 1)
+            self.assertEqual(
+                self.read("SELECT boardState, boardColumn FROM tickets"
+                          f" WHERE linearIdentifier = '{shipped_key}'"),
+                [("Shipped", "ready")])
+            before = list(self.conn.iterdump())
+            code, _, err = self.run_holo(
+                "finding", "link", str(ledger_id), shipped_key)
+        self.assertEqual(code, 1)
+        self.assertIn("merged", err)
+        self.assertEqual(list(self.conn.iterdump()), before)
+
+    def test_cancel_during_pr_pre_merge_reads_stops_before_merge_mutation(self):
         from holophyte.loop.stop import Aborted
         from holophyte.pr import github, merge_queue, pr_status, pullrequest
-        fix_key, ledger_id = self._link_ledger("Cancel during PR fetch")
+        fix_key, ledger_id = self._link_ledger("Cancel during PR details GET")
         rev = self._revision(fix_key)
-        pr_run, branch, wt, sha = self._start_pr_run(fix_key, "pr-fetch-cancel")
-        self.project.config_path.write_text(
-            NATIVE + '[merge]\nmode = "pr"\nrequire_up_to_date = true\n')
-        self.project._config = None
+        pr_run, branch, wt, sha = self._start_pr_run(fix_key, "pr-get-cancel")
         pull = pr_status.parse_pr_url(URL)
-        cancel_results = []
+        cancel_results, methods = [], []
 
-        def cancel_on_fetch(*_a, **_k):
-            cancel_results.append(
-                self._run_cancel(fix_key, rev, "cancel during pre-merge fetch"))
-            return None
+        def fake_rest(_target, _pull, method, path, payload=None):
+            methods.append((method, path))
+            if method == "GET":
+                cancel_results.append(
+                    self._run_cancel(fix_key, rev, "cancel during details GET"))
+                return {"title": "Fix", "body": "## Summary\nDone"}
+            raise AssertionError(f"unexpected {method} {path}")
 
-        with patch.object(pullrequest, "_behind_main",
-                          side_effect=cancel_on_fetch), \
-                patch.object(merge_queue, "merge_queue_required",
-                             return_value=False), \
-                patch.object(github, "merge_pull_request",
-                             side_effect=AssertionError("merge API called")), \
-                patch.object(github, "push_branch"), \
+        with patch.object(merge_queue, "merge_queue_required",
+                          return_value=False), \
+                patch.object(github, "rest", side_effect=fake_rest), \
                 patch("sys.stdout", io.StringIO()):
             with self.assertRaises(Aborted):
                 pullrequest._merge_pr(
@@ -1198,29 +1258,53 @@ class LinkFollowUpTests(FollowUpCliCase):
                     branch, wt, sha, 60, pull)
         self.assertEqual(len(cancel_results), 1)
         self.assertEqual(cancel_results[0][0], 0, cancel_results[0][1])
+        self.assertEqual([m for m, _ in methods], ["GET"])
         self.assertEqual(
             self._ticket_run(fix_key, "r.outcome, t.status, t.boardColumn"),
             ("abandoned", "abandoned", "canceled"))
         self._assert_state(ledger_id, "ledger")
 
+        q_key, q_ledger = self._link_ledger("Cancel during queue node GET")
+        q_rev = self._revision(q_key)
+        q_run, q_branch, q_wt, q_sha = self._start_pr_run(q_key, "pr-qget")
+        q_cancels = []
+
+        def fake_q_rest(_target, _pull, method, path, payload=None):
+            q_cancels.append(
+                self._run_cancel(q_key, q_rev, "cancel during node GET"))
+            return {"node_id": "PR_node_1"}
+
+        with patch.object(merge_queue, "merge_queue_required",
+                          return_value=True), \
+                patch.object(github, "rest", side_effect=fake_q_rest), \
+                patch.object(github, "graphql",
+                             side_effect=AssertionError("enqueue called")), \
+                patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(Aborted):
+                pullrequest._merge_pr(
+                    self.project, self.conn, q_run, self.board, q_key,
+                    q_branch, q_wt, q_sha, 60, pull)
+        self.assertEqual(q_cancels[0][0], 0, q_cancels[0][1])
+        self._assert_state(q_ledger, "ledger")
+
         live_key, live_ledger, live_late, live_rev = self._linked_pair(
-            "Cancel during PR merge API")
+            "Cancel during PR merge PUT")
         live_run, live_branch, live_wt, live_sha = self._start_pr_run(
             live_key, "pr-api-cancel")
         probed = []
-
         open_pr = pr_status.PullStatus(merged=False, closed=False)
 
-        def probe_in_merge(*_a, **_k):
+        def rest_with_put_probe(_target, _pull, method, path, payload=None):
+            if method == "GET":
+                return {"title": "Fix", "body": "## Summary\nDone"}
             with patch.object(pr_status, "pull_status", return_value=open_pr):
                 probed.append(self._probe_cancel_and_link(
-                    live_key, live_rev, live_late, "in-flight merge cancel"))
-            return "9" * 40
+                    live_key, live_rev, live_late, "in-flight merge PUT"))
+            return {"merged": True, "sha": "9" * 40}
 
         with patch.object(merge_queue, "merge_queue_required",
                           return_value=False), \
-                patch.object(github, "merge_pull_request",
-                             side_effect=probe_in_merge), \
+                patch.object(github, "rest", side_effect=rest_with_put_probe), \
                 patch("sys.stdout", io.StringIO()):
             landed = pullrequest._merge_pr(
                 self.project, self.conn, live_run, self.board, live_key,

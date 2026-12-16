@@ -246,7 +246,9 @@ class CloseRefused(Exception):
     pass
 
 
-def close_out_landed(target, conn, ticket_id, message, provider, run_id=None):
+def close_out_landed(target, conn, ticket_id, message, provider, run_id=None,
+                     *, pull=None, head_sha=None):
+    factory_queued = False
     with store.transaction(conn):
         ticket = store.read.ticket_by_id(conn, ticket_id)
         last = _closable_run(conn, ticket)
@@ -256,9 +258,15 @@ def close_out_landed(target, conn, ticket_id, message, provider, run_id=None):
         ledger_text = conn.execute(
             "SELECT text FROM ledger WHERE runId = ? ORDER BY id DESC LIMIT 1",
             (last,)).fetchone()[0]
+        if pull is not None:
+            factory_queued = _factory_queued_merge_matches(
+                conn, ticket_id, last, pull, head_sha)
         store.set_question(conn, ticket_id, None)
         store.walk_ticket(conn, ticket_id, "merged")
         store.clear_merge_sha(conn, last)
+    if factory_queued:
+        from holophyte.loop.follow_ups import settle_linked
+        settle_linked(conn, last)
     release_lease_label(target, conn, ticket_id, provider, last)
     mirror_push(conn, ticket_id, provider)
     post_ledger_comment(ticket.linearIssueId, ledger_text, provider)
@@ -322,6 +330,7 @@ def _close_failed_pull_requests(target, conn, project, provider, poll_ms,
                   " the ticket stays open")
             continue
         GITHUB_BUDGET.remember(status)
+        _note_queue_departure(conn, ticket_id, run_id, pull, status)
         if status.merged:
             _close_merged_after_failure(target, conn, provider, ticket_id,
                                         identifier, run_id, pull, status)
@@ -338,7 +347,7 @@ def _close_merged_after_failure(target, conn, provider, ticket_id,
     try:
         with store.operate.acting_as("supervisor"):
             close_out_landed(target, conn, ticket_id, message, provider,
-                             run_id)
+                             run_id, pull=pull, head_sha=status.head_sha)
     except CloseRefused as refused:
         print(f"[holo2] {identifier}: {pull.url} is merged on GitHub but the"
               f" ticket cannot be closed out ({refused}); left alone")

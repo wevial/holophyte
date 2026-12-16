@@ -6,7 +6,7 @@ from pathlib import Path
 
 import store.read
 import store.schema
-from holophyte.board.provider import LinearBoard, board_for
+from holophyte.board.provider import GONE, LinearBoard, board_for
 from holophyte.config.config_tables import sweep_config
 from holophyte.host.supervisor import (
     CRITERION_STUCK,
@@ -251,6 +251,27 @@ def _call_finding(conn, follow_up_id, fn):
         conn.close()
 
 
+def _verify_link_on_board(project, board, key):
+    try:
+        answer = board.states([key]).get(key)
+    except (RuntimeError, OSError, json.JSONDecodeError) as failed:
+        message = outbound(f"could not verify {key} on the board: {failed}",
+                           known_secrets(project.config()))
+        return 503, {"error": message}
+    state = None if answer is None else answer.get("state")
+    if state in (None, GONE):
+        return 400, {"error": f"{key!r} is not a ticket of this project"}
+    if state == "completed":
+        return 409, {
+            "error": f"{key} is merged; link an open ticket instead",
+            "state": "merged"}
+    if state == "canceled":
+        return 409, {
+            "error": f"{key} is canceled; link an open ticket instead",
+            "state": "canceled"}
+    return None
+
+
 def _verify_link_merge(project, key, pr_url):
     if not pr_url:
         return None
@@ -330,6 +351,7 @@ def link_finding_action(project, body, *, prepare=None):
         lambda conn, _: _link_preflight(conn, follow_up_id, key),
         lambda conn, _: link_follow_up(conn, follow_up_id, key, note=note),
         lambda row: f"follow-up {row.id} linked to {row.being_fixed_by}",
+        board_check=lambda p, b: _verify_link_on_board(p, b, key),
         live_check=lambda proj, merge_pr: _verify_link_merge(
             proj, key, merge_pr),
         prepare=prepare)

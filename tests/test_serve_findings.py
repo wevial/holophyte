@@ -618,34 +618,76 @@ class FindingsLinkActionTests(_FindingsActionCase):
         self.assertEqual(list(self.conn.iterdump()), before)
 
     def test_post_link_and_cli_work_for_linear_project_against_store(self):
+        from holophyte.board.board_sync import observe_board
+        from holophyte.board.provider import board_for
         rows = self.seed_follow_ups()
         open_key = self.seed_ticket(42)
-        done_key = self.seed_ticket(43)
-        done = store.read.ticket_by_identifier(self.conn, done_key)
-        store.set_board_state(self.conn, done.id, "Done")
-        canceled_key = self.seed_ticket(44)
-        canceled = store.read.ticket_by_identifier(self.conn, canceled_key)
-        store.set_board_state(self.conn, canceled.id, "Canceled")
-        self.start_with_actions('[board]\nproject_id = "proj-1"\nteam = "KO"\n')
-        before_refusals = list(self.conn.iterdump())
+        shipped_key = self.seed_ticket(43)
+        wontfix_key = self.seed_ticket(44)
+        for key in (open_key, shipped_key, wontfix_key):
+            ticket = store.read.ticket_by_identifier(self.conn, key)
+            store.set_board_state(self.conn, ticket.id, "Todo", "ready")
+        self.start_with_actions(
+            '[board]\nmode = "store"\nproject_id = "proj-1"\nteam = "KO"\n')
+        nodes = [
+            {"identifier": open_key, "archivedAt": None,
+             "state": {"name": "In Progress", "type": "started"},
+             "labels": {"nodes": []}},
+            {"identifier": shipped_key, "archivedAt": None,
+             "state": {"name": "Shipped", "type": "completed"},
+             "labels": {"nodes": []}},
+            {"identifier": wontfix_key, "archivedAt": None,
+             "state": {"name": "Won't Do", "type": "canceled"},
+             "labels": {"nodes": []}},
+        ]
 
-        for payload, expected in (
-                ({"id": rows["ledger"], "key": done_key}, 409),
-                ({"id": rows["ledger"], "key": canceled_key}, 409),
-                ({"id": rows["ledger"], "key": "KO-999999"}, 400)):
-            with self.subTest(payload=payload):
-                code, _, _ = self.post_link(payload)
-                self.assertEqual(code, expected)
-        self.assertEqual(list(self.conn.iterdump()), before_refusals)
+        def states_gql(query, variables=None):
+            asked = set((variables or {}).get("numbers") or ())
+            matched = [n for n in nodes
+                       if int(n["identifier"].split("-")[1]) in asked]
+            return {"issues": {"nodes": matched, "pageInfo": {
+                "hasNextPage": False, "endCursor": None}}}
 
-        code, _, body = self.post_link({"id": rows["ledger"], "key": open_key})
-        self.assertEqual(code, 200, body)
-        self.assertEqual((body["state"], body["being_fixed_by"]),
-                         ("being_fixed", open_key))
+        with patch.object(linear_provider, "_gql", states_gql):
+            observe_board(self.project, self.conn, self.project_id,
+                          board_for(self.project), self.now, io.StringIO(),
+                          {}, 1)
+            self.assertEqual(
+                self.conn.execute(
+                    "SELECT boardState, boardColumn FROM tickets"
+                    " WHERE linearIdentifier = ?", (shipped_key,)).fetchone(),
+                ("Shipped", "ready"))
+            before_refusals = list(self.conn.iterdump())
 
-        cli_code, _, err = self.run_holo(
-            "finding", "link", str(rows["unfiled"]), open_key)
-        self.assertEqual(cli_code, 0, err)
+            for payload, expected, state in (
+                    ({"id": rows["ledger"], "key": shipped_key}, 409, "merged"),
+                    ({"id": rows["ledger"], "key": wontfix_key}, 409, "canceled"),
+                    ({"id": rows["ledger"], "key": "KO-999999"}, 400, None)):
+                with self.subTest(payload=payload):
+                    code, _, body = self.post_link(payload)
+                    self.assertEqual(code, expected, body)
+                    if state is not None:
+                        self.assertEqual(body["state"], state)
+            self.assertEqual(list(self.conn.iterdump()), before_refusals)
+
+        with patch.object(linear_provider, "_gql",
+                          side_effect=RuntimeError("Linear timed out")):
+            code, _, body = self.post_link(
+                {"id": rows["ledger"], "key": open_key})
+            self.assertEqual(code, 503, body)
+            self.assertIn(open_key, body["error"])
+            self.assertEqual(list(self.conn.iterdump()), before_refusals)
+
+        with patch.object(linear_provider, "_gql", states_gql):
+            code, _, body = self.post_link(
+                {"id": rows["ledger"], "key": open_key})
+            self.assertEqual(code, 200, body)
+            self.assertEqual((body["state"], body["being_fixed_by"]),
+                             ("being_fixed", open_key))
+
+            cli_code, _, err = self.run_holo(
+                "finding", "link", str(rows["unfiled"]), open_key)
+            self.assertEqual(cli_code, 0, err)
 
         code, _, listed = self.request(
             "GET", f"/findings?since={self.now - 7 * DAY}")

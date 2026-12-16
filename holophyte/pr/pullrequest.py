@@ -1,3 +1,4 @@
+import contextlib
 import json
 import re
 import subprocess
@@ -559,18 +560,34 @@ def begin_pr_merge_request(conn, run_id, pull, sha, mode, *, track=True):
         stop_if_requested(conn, run_id, "merging")
 
 
+@contextlib.contextmanager
+def _before_pr_merge(conn, run_id, pull, sha, mode, *, track=True):
+    started = [False]
+
+    def mark():
+        begin_pr_merge_request(conn, run_id, pull, sha, mode, track=track)
+        started[0] = True
+
+    token = github._BEFORE_MERGE.set(mark)
+    try:
+        yield started
+    finally:
+        github._BEFORE_MERGE.reset(token)
+
+
 def _direct_merge_pr(project, conn, run_id, pull, sha, *, track_merge=False):
     track = track_merge and conn is not None and run_id is not None
-    begin_pr_merge_request(conn, run_id, pull, sha, "direct", track=track)
-    try:
-        return github.merge_pull_request(project, pull, sha)
-    except github.MergeRefused:
-        if track:
-            store.record_event(
-                conn, run_id, "pr_merge_cleared",
-                f"{pull.url} merge refused by GitHub", level="detail",
-                payload=json.dumps({"pr_url": pull.url}))
-        raise
+    with _before_pr_merge(conn, run_id, pull, sha, "direct",
+                          track=track) as started:
+        try:
+            return github.merge_pull_request(project, pull, sha)
+        except github.MergeRefused:
+            if track and started[0]:
+                store.record_event(
+                    conn, run_id, "pr_merge_cleared",
+                    f"{pull.url} merge refused by GitHub", level="detail",
+                    payload=json.dumps({"pr_url": pull.url}))
+            raise
 
 
 def _land_pr_merge(project, conn, run_id, pull, sha, beat_s):
