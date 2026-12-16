@@ -33,15 +33,21 @@ FAILED = "FAIL: test_x (tests.test_y.Case.test_x)"
 
 
 def queue_read(queued=True, merged=False, commit=True):
-    """The queue read's answer as GitHub gives it, a queued entry's
-    `headCommit` the pull request's head; `commit=False` is a merge read
-    before GitHub has named the merge commit."""
+    """The queue read's answer as GitHub gives it; `commit=False` is a
+    merge read before GitHub has named the merge commit."""
+    enqueued_at = MergeModeFixture.ENQUEUED_AT
+    events = ([{"__typename": "AddedToMergeQueueEvent", "createdAt": enqueued_at},
+               {"__typename": "MergedEvent", "createdAt": "2026-09-23T12:05:00Z"}]
+              if merged else
+              [{"__typename": "AddedToMergeQueueEvent", "createdAt": enqueued_at}]
+              if queued else [])
     return {"data": {"repository": {"pullRequest": {
         "state": "MERGED" if merged else "OPEN", "merged": merged,
+        "headRefOid": HEAD,
         "mergeCommit": {"oid": QUEUE_SHA} if merged and commit else None,
         "isInMergeQueue": queued,
-        "mergeQueueEntry": {"headCommit": {"oid": HEAD}}
-        if queued else None}}}}
+        "mergeQueueEntry": {"enqueuedAt": enqueued_at} if queued else None,
+        "queueEvents": {"nodes": events}}}}}
 
 
 def group_run(conclusion, created="2026-09-23T12:05:00Z", number=7):

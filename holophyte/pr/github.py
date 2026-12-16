@@ -513,8 +513,7 @@ def merge_pull_request(target, pull, sha):
     method = config_tables.merge_config(target).pr_merge_method
     payload = {"merge_method": method, "sha": sha}
     if method in {"squash", "merge"}:
-        details = rest(target, pull, "GET",
-                       f"repos/{pull.repo}/pulls/{pull.number}")
+        details = rest(target, pull, "GET", f"repos/{pull.repo}/pulls/{pull.number}")
         summary = re.search(r"^## Summary\s*\n(.*?)(?=^## |\Z)",
                             details.get("body") or "", re.MULTILINE | re.DOTALL)
         payload.update(
@@ -523,14 +522,17 @@ def merge_pull_request(target, pull, sha):
             if summary else "")
     if (hook := _BEFORE_MERGE.get()) is not None:
         hook()
+    path = f"repos/{pull.repo}/pulls/{pull.number}/merge"
     try:
-        answer = rest(target, pull, "PUT",
-                      f"repos/{pull.repo}/pulls/{pull.number}/merge",
-                      payload)
+        answer = rest(target, pull, "PUT", path, payload)
     except InfraFailure as e:
         # `_call` folds every non-2xx into one exception: read the status off it.
-        if re.search(r"\b(405|409|422)\b", str(e)):
-            raise MergeRefused(str(e)) from None
+        msg, gh_prefix = str(e), f"{GH} api {path} failed: "
+        refused = re.match(
+            rf"GitHub refused PUT {re.escape(path)} \((405|409|422)\):", msg)
+        if refused or (msg.startswith(gh_prefix) and re.search(
+                r"\bHTTP (405|409|422)\b", msg[len(gh_prefix):], re.I)):
+            raise MergeRefused(msg) from None
         raise
     sha = answer.get("sha") if isinstance(answer, dict) else None
     if not sha or not answer.get("merged"):

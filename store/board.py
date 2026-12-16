@@ -10,7 +10,7 @@ from holophyte.tickets import ticket_criteria, ticket_template
 from holophyte.tickets.ticket_depends import rewrite_depends
 
 from . import RevisionMoved, record_event
-from .follow_ups import _active_factory_merge, unlink_ticket_follow_ups
+from .follow_ups import _active_factory_merges, unlink_ticket_follow_ups
 from .notes import record_note
 from .operate import abort, record_intervention, release
 from .revisions import record_board_fields
@@ -454,15 +454,16 @@ def _merged_or_merging_run(conn, ticket_id):
         (ticket_id,)).fetchone()
     if row is not None:
         return row
-    active = _active_factory_merge(conn, ticket_id)
-    if active is None:
-        return None
-    return conn.execute(
-        "SELECT r.id, r.phase, r.mergeSha, r.prUrl, r.outcome FROM tickets t"
-        " JOIN runs r ON r.id = t.activeRunId"
-        " WHERE t.id = ? AND r.id = ? AND r.endedAt IS NULL"
-        " AND r.phase = 'merging' AND r.prUrl IS NOT NULL",
-        (ticket_id, active.run_id)).fetchone()
+    for active in _active_factory_merges(conn, ticket_id):
+        found = conn.execute(
+            "SELECT r.id, r.phase, r.mergeSha, r.prUrl, r.outcome FROM tickets t"
+            " JOIN runs r ON r.id = t.activeRunId"
+            " WHERE t.id = ? AND r.id = ? AND r.endedAt IS NULL"
+            " AND r.phase = 'merging' AND r.prUrl IS NOT NULL",
+            (ticket_id, active.run_id)).fetchone()
+        if found is not None:
+            return found
+    return None
 
 
 def _refuse_merged_park(conn, ticket_id, identifier, now=None,
@@ -478,21 +479,23 @@ def _refuse_merged_park(conn, ticket_id, identifier, now=None,
             else "is merging on main and cannot be canceled" if pr_url is None
             else "is merging its pull request and cannot be canceled")
         raise FilingRefused([f"{identifier}'s run {run_id} {reason}; nothing changed"])
-    active = _active_factory_merge(conn, ticket_id)
-    if active is None:
+    actives = _active_factory_merges(conn, ticket_id)
+    if not actives:
         return
-    if cleared_queue is not None and cleared_queue[0] == active.event_id:
-        _, pr_url, why, clear_kind = cleared_queue
+    cleared = cleared_queue if isinstance(cleared_queue, dict) else {}
+    for active in actives:
+        if active.event_id not in cleared:
+            what = ("is in the merge queue" if active.mode == "queue"
+                    else "has an unresolved merge request")
+            raise FilingRefused([
+                f"{identifier}'s run {active.run_id} {what} and"
+                " cannot be canceled; nothing changed"])
+    for active in actives:
+        pr_url, why, clear_kind = cleared[active.event_id]
         record_event(
             conn, active.run_id, clear_kind,
             f"{pr_url} {why}", level="detail", now=now,
             payload=json.dumps({"pr_url": pr_url}))
-        return
-    what = ("is in the merge queue" if active.mode == "queue"
-            else "has an unresolved merge request")
-    raise FilingRefused([
-        f"{identifier}'s run {active.run_id} {what} and"
-        " cannot be canceled; nothing changed"])
 
 
 def _close_parked_run(conn, ticket_id, identifier, now):

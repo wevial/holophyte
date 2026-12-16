@@ -26,7 +26,17 @@ QUEUE_QUERY = """
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      state merged mergeCommit { oid } isInMergeQueue
+      state merged headRefOid mergeCommit { oid } isInMergeQueue
+      mergeQueueEntry { enqueuedAt }
+      queueEvents: timelineItems(last: 20, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT,
+                                 REMOVED_FROM_MERGE_QUEUE_EVENT, MERGED_EVENT]) {
+        nodes {
+          __typename
+          ... on AddedToMergeQueueEvent { createdAt }
+          ... on RemovedFromMergeQueueEvent { createdAt reason }
+          ... on MergedEvent { createdAt }
+        }
+      }
     }
   }
 }"""
@@ -90,6 +100,7 @@ CONFIGURATION = (("mergeMethod", "merge_method"),
 QUEUED = "QUEUED"
 LEFT_WINDOW_MS = 2 * 60 * 60 * 1000
 MERGE_OWN_REMOVAL_MS = 60 * 1000
+QUEUE_ENQUEUE_MATCH_MS = 2_000
 ADDED, REMOVED, MERGED = ("AddedToMergeQueueEvent",
                           "RemovedFromMergeQueueEvent", "MergedEvent")
 
@@ -361,6 +372,118 @@ def _queue_mutation(target, pull, mutation, variables):
         raise
 
 
+def queue_stints(queue_events):
+    ordered = sorted(
+        ((ms, ev) for ev in queue_events
+         if (ms := pr_status._iso_ms(ev.at)) is not None),
+        key=lambda pair: pair[0])
+    stints = []
+    for ms, ev in ordered:
+        if ev.kind == ADDED:
+            stints.append([(ms, ev)])
+        elif stints:
+            stints[-1].append((ms, ev))
+    return stints
+
+
+def landing_stint(stints):
+    if not stints:
+        return None
+    last = stints[-1]
+    merges = [ms for ms, ev in last if ev.kind == MERGED]
+    if not merges:
+        return None
+    merged_ms = merges[0]
+    for ms, ev in last:
+        if ev.kind != REMOVED:
+            continue
+        reason = (ev.reason or "").lower()
+        merge_own = (reason in ("", "merged")
+                     and abs(ms - merged_ms) <= MERGE_OWN_REMOVAL_MS)
+        if not merge_own and ms <= merged_ms:
+            return None
+    return last[0]
+
+
+def same_enqueue_time(expected_at, current_at):
+    expected = pr_status._iso_ms(expected_at)
+    current = pr_status._iso_ms(current_at)
+    if expected is None or current is None:
+        return None
+    return abs(current - expected) <= QUEUE_ENQUEUE_MATCH_MS
+
+
+def enqueued_entry_landed(enqueued_at, queue_events):
+    expected_ms = pr_status._iso_ms(enqueued_at)
+    if expected_ms is None:
+        return False
+    stints = queue_stints(queue_events)
+    landing = landing_stint(stints)
+    if landing is None:
+        return False
+    added_ms, _ = landing
+    diff = abs(added_ms - expected_ms)
+    if diff > QUEUE_ENQUEUE_MATCH_MS:
+        return False
+    return not any(
+        abs(stint[0][0] - expected_ms) <= diff for stint in stints[:-1])
+
+
+def _entry_replaced(enqueued_at, entry_at, events, *, merged):
+    if same_enqueue_time(enqueued_at, entry_at) is False:
+        return True
+    expected_ms = pr_status._iso_ms(enqueued_at)
+    if expected_ms is None:
+        return False
+    stints = queue_stints(events)
+    if not stints:
+        return False
+    if stints[-1][0][0] > expected_ms + QUEUE_ENQUEUE_MATCH_MS:
+        return True
+    for stint in stints:
+        if abs(stint[0][0] - expected_ms) > QUEUE_ENQUEUE_MATCH_MS:
+            continue
+        for _, ev in stint[1:]:
+            if ev.kind == REMOVED and (
+                    not merged or (ev.reason or "").lower() not in ("", "merged")):
+                return True
+    return False
+
+
+def _poll_queue_outcome(node, sha, since):
+    merged = bool(node.get("merged"))
+    oid = (node.get("mergeCommit") or {}).get("oid")
+    head_oid = pr_status._text(node.get("headRefOid"))
+    queue_entry = node.get("mergeQueueEntry")
+    entry_at = (pr_status._text(queue_entry.get("enqueuedAt"))
+                if isinstance(queue_entry, dict) else None)
+    events = pr_status._queue_events(node)
+    if merged:
+        if head_oid != sha:
+            found = head_oid[:12] if head_oid else "an unknown head"
+            return "left", (f"merged at {found}, not enqueued sha {sha[:12]}",
+                            None)
+        if enqueued_entry_landed(since, events):
+            return ("landed", oid) if oid else (
+                "wait", "merged without a named merge commit")
+        if (pr_status._iso_ms(since) is None
+                or any(ev.kind == MERGED for ev in events)
+                or _entry_replaced(since, entry_at, events, merged=True)):
+            return "left", ("merged outside the factory's merge queue entry",
+                            None)
+        return "wait", ("merged without a named merge commit" if not oid
+                        else "merged without queue confirmation")
+    if not node.get("isInMergeQueue"):
+        return "removed", (
+            f"left the merge queue unmerged (state {node.get('state')})", since)
+    if head_oid and head_oid != sha:
+        return "left", (f"head moved to {head_oid[:12]} in the merge queue",
+                        None)
+    if _entry_replaced(since, entry_at, events, merged=False):
+        return "left", ("replaced by another merge queue entry", None)
+    return "wait", "still in the merge queue"
+
+
 def land_through_queue(target, conn, run_id, pull, sha, *, track_merge=False):
     from holophyte.pr.pullrequest import _before_pr_merge
     track = track_merge and conn is not None and run_id is not None
@@ -392,17 +515,18 @@ def land_through_queue(target, conn, run_id, pull, sha, *, track_merge=False):
                            "number": pull.number}
                           )["repository"]["pullRequest"]
         # A merge can read before GitHub names its commit; read it again.
-        oid = (node.get("mergeCommit") or {}).get("oid")
-        if node.get("merged") and oid:
-            return oid
-        if not node.get("merged") and not node.get("isInMergeQueue"):
-            record("merge_queue_left",
-                   f"{pull.url} left the merge queue unmerged"
-                   f" (state {node.get('state')})")
-            raise QueueLeft("the pull request was removed from the merge queue"
-                            f" unmerged (state {node.get('state')})", since)
-        where = ("merged without a named merge commit" if node.get("merged")
-                 else "still in the merge queue")
+        action, detail = _poll_queue_outcome(node, sha, since)
+        if action == "landed":
+            return detail
+        if action in ("left", "removed"):
+            why, left_since = detail
+            record("merge_queue_left", f"{pull.url} {why}")
+            prefix = ("the pull request was removed from the merge queue"
+                      f" unmerged (state {node.get('state')})"
+                      if action == "removed"
+                      else f"the pull request {why}")
+            raise QueueLeft(prefix, left_since)
+        where = detail
         remaining = deadline - monotonic()
         if remaining <= 0:
             raise QueueLeft(f"the pull request was {where} after"

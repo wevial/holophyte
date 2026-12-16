@@ -282,19 +282,7 @@ class _ActiveMerge:
     ended_at: int | None = None
 
 
-def _active_factory_merge(conn, ticket_id):
-    row = conn.execute(
-        "SELECT e.id, e.kind, e.runId, e.at, e.payload, r.prUrl, r.endedAt"
-        " FROM runEvents e"
-        " JOIN runs r ON r.id = e.runId"
-        " WHERE r.ticketId = ?"
-        " AND e.kind IN ('pr_merge_requested', 'merge_queue_enqueued',"
-        "                'merge_queue_left', 'pr_merge_cleared')"
-        " AND COALESCE(r.outcome, '') != 'merged'"
-        " ORDER BY e.id DESC LIMIT 1",
-        (ticket_id,)).fetchone()
-    if row is None or row[1] not in _FACTORY_MERGE_ACTIVE:
-        return None
+def _parse_active_merge(row):
     event_id, kind, run_id, at, payload, pr_url, ended_at = row
     data = {}
     if payload:
@@ -309,6 +297,45 @@ def _active_factory_merge(conn, ticket_id):
     return _ActiveMerge(
         event_id, kind, run_id, data.get("pr_url") or pr_url,
         data.get("sha"), mode, data.get("enqueued_at"), at, ended_at)
+
+
+def _active_factory_merges(conn, ticket_id):
+    rows = conn.execute(
+        "SELECT e.id, e.kind, e.runId, e.at, e.payload, r.prUrl, r.endedAt"
+        " FROM runEvents e"
+        " JOIN runs r ON r.id = e.runId"
+        " WHERE r.ticketId = ?"
+        " AND e.kind IN ('pr_merge_requested', 'merge_queue_enqueued',"
+        "                'merge_queue_left', 'pr_merge_cleared')"
+        " AND COALESCE(r.outcome, '') != 'merged'"
+        " AND r.id > COALESCE(("
+        "   SELECT MAX(mr.id) FROM runs mr"
+        "   WHERE mr.ticketId = ? AND mr.outcome = 'merged'), 0)"
+        " ORDER BY e.id ASC",
+        (ticket_id, ticket_id)).fetchall()
+    enqueued = None
+    requests = {}
+    for row in rows:
+        kind, run_id = row[1], row[2]
+        if kind == "pr_merge_requested":
+            requests[run_id] = _parse_active_merge(row)
+        elif kind == "pr_merge_cleared":
+            requests.pop(run_id, None)
+        elif kind == "merge_queue_enqueued":
+            enqueued = _parse_active_merge(row)
+            requests.pop(run_id, None)
+        elif kind == "merge_queue_left":
+            enqueued = None
+            requests = {rid: ev for rid, ev in requests.items()
+                        if ev.mode != "queue"}
+    active = [*requests.values(), *([enqueued] if enqueued is not None else ())]
+    active.sort(key=lambda ev: ev.event_id, reverse=True)
+    return tuple(active)
+
+
+def _active_factory_merge(conn, ticket_id):
+    active = _active_factory_merges(conn, ticket_id)
+    return active[0] if active else None
 
 
 def _check_linkable(conn, follow_up_id, key):
@@ -344,8 +371,19 @@ def _check_linkable(conn, follow_up_id, key):
 
 def _link_preflight(conn, follow_up_id, key):
     _, ticket_id = _check_linkable(conn, follow_up_id, key)
-    active = _active_factory_merge(conn, ticket_id)
-    return None if active is None else active.pr_url
+    for active in _active_factory_merges(conn, ticket_id):
+        if active.pr_url:
+            return active.pr_url
+    row = conn.execute(
+        "SELECT r.prUrl FROM runs r"
+        " WHERE r.ticketId = ? AND r.prUrl IS NOT NULL"
+        " AND COALESCE(r.outcome, '') != 'merged'"
+        " AND r.id > COALESCE(("
+        "   SELECT MAX(mr.id) FROM runs mr"
+        "   WHERE mr.ticketId = ? AND mr.outcome = 'merged'), 0)"
+        " ORDER BY r.id DESC LIMIT 1",
+        (ticket_id, ticket_id)).fetchone()
+    return None if row is None else row[0]
 
 
 def _check_unlinkable(conn, follow_up_id):

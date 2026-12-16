@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -63,6 +64,46 @@ def queue_nodes(enqueued_at=ENQUEUED_AT, merged_at="2026-12-16T00:05:00Z", *,
         {"__typename": "MergedEvent", "createdAt": merged_at,
          "actor": {"login": actor}},
     ]
+
+
+def replaced_queue_nodes(reason="CHECKS_FAILED", actor="operator"):
+    prior = (
+        {"__typename": "AddedToMergeQueueEvent", "createdAt": ENQUEUED_AT,
+         "actor": {"login": "factory-bot"}},
+        {"__typename": "RemovedFromMergeQueueEvent",
+         "createdAt": "2026-12-16T00:01:00Z", "reason": reason},
+    )
+    return queue_nodes("2026-12-16T00:02:00Z", "2026-12-16T00:06:00Z",
+                       actor=actor, prior=prior)
+
+
+def gh_put_result(err=None):
+    def run(argv, **_kwargs):
+        if "--method" in argv and argv[argv.index("--method") + 1] == "GET":
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"title": "Fix",
+                                     "body": "## Summary\nDone"}), "")
+        if err is None:
+            raise subprocess.TimeoutExpired(argv, 120)
+        return subprocess.CompletedProcess(argv, 1, "", err)
+    return run
+
+
+def linear_shipped_gql(shipped_key):
+    node = {"identifier": shipped_key, "archivedAt": None,
+            "state": {"name": "Shipped", "type": "completed"},
+            "labels": {"nodes": []}}
+
+    def gql(query, variables=None):
+        if "issue(id:" in query:
+            found = (variables or {}).get("id") == shipped_key
+            return {"issue": {"identifier": shipped_key,
+                              "project": {"id": "proj-1"}} if found else None}
+        asked = set((variables or {}).get("numbers") or ())
+        matched = [node] if int(shipped_key.split("-")[1]) in asked else []
+        return {"issues": {"nodes": matched, "pageInfo": {
+            "hasNextPage": False, "endCursor": None}}}
+    return gql
 
 
 def events(conn, run_id, kind):
@@ -281,7 +322,23 @@ class FollowUpCliCase(NativeProject):
             f" ON t.id = r.ticketId WHERE t.linearIdentifier = '{key}'")
         return row
 
-    def _start_pr_run(self, fix_key, suffix):
+    def _snap_cancel_state(self):
+        return tuple(self.read(sql) for sql in (
+            "SELECT id, status, boardColumn, revision FROM tickets",
+            "SELECT id, phase, outcome, stopRequested, endedAt FROM runs",
+            "SELECT * FROM interventions"))
+
+    def _park_pr_ticket(self, key, sha="a" * 40):
+        ticket = store.read.ticket_by_identifier(self.conn, key)
+        store.tickets.transition(self.conn, ticket.id, "in_flight")
+        pr_run = store.claim(self.conn, self.project_id, ticket.id)
+        advance_phase(self.conn, pr_run, "merge_gate")
+        store.park(self.conn, pr_run, "awaiting_merge_approval",
+                   "waiting on PR", pr_url=URL, candidate_sha=sha)
+        store.tickets.transition(self.conn, ticket.id, "blocked_on_operator")
+        return pr_run
+
+    def _start_pr_run(self, fix_key, suffix, *, pr_url=URL):
         from holophyte.config.project import worktree_path
         self.project.config_path.write_text(
             NATIVE + '[merge]\nmode = "pr"\nrequire_up_to_date = false\n')
@@ -290,7 +347,7 @@ class FollowUpCliCase(NativeProject):
         store.tickets.transition(self.conn, ticket.id, "in_flight")
         pr_run = store.claim(self.conn, self.project_id, ticket.id)
         advance_phase(self.conn, pr_run, "merge_gate")
-        store.set_pull_request(self.conn, pr_run, URL)
+        store.set_pull_request(self.conn, pr_run, pr_url)
         branch = f"task/{fix_key.lower()}-{suffix}"
         wt = worktree_path(self.project, branch)
         wt.parent.mkdir(parents=True, exist_ok=True)
@@ -335,11 +392,17 @@ class FollowUpCliCase(NativeProject):
         return self.read(
             f"SELECT candidateSha FROM runs WHERE id = {run_id}")[0][0]
 
-    def _q_resp(self, merged=False, queued=False, oid=None):
+    def _q_resp(self, merged=False, queued=False, oid=None, *, head_sha=None,
+                enqueued_at=ENQUEUED_AT, queue_events=None):
+        if queue_events is None:
+            queue_events = (queue_nodes(enqueued_at) if merged else [])
         return {"repository": {"pullRequest": {
             "state": "MERGED" if merged else "OPEN", "merged": merged,
+            "headRefOid": head_sha,
             "mergeCommit": {"oid": oid} if oid else None,
-            "isInMergeQueue": queued}}}
+            "isInMergeQueue": queued,
+            "mergeQueueEntry": {"enqueuedAt": enqueued_at} if queued else None,
+            "queueEvents": {"nodes": list(queue_events)}}}}
 
     def _merge_queued(self, key, suffix, *, graphql, sleep=None, ticks=None,
                       expect_park=False):
@@ -347,12 +410,20 @@ class FollowUpCliCase(NativeProject):
         from holophyte.pr import github, merge_queue, pr_status, pullrequest
         pr_run, branch, wt, sha = self._start_pr_run(key, suffix)
         pull = pr_status.parse_pr_url(URL)
+
+        def answer(*args, **kwargs):
+            resp = graphql(*args, **kwargs)
+            pr = resp["repository"]["pullRequest"]
+            if pr.get("headRefOid") is None:
+                pr["headRefOid"] = sha
+            return resp
+
         with patch.object(merge_queue, "merge_queue_required", return_value=True), \
                 patch.object(merge_queue, "enqueue_pull_request",
                              return_value=ENQUEUED_AT), \
                 patch.object(merge_queue, "red_group", return_value=None), \
                 patch("holophyte.pr.pullrequest._pr_seen", return_value=None), \
-                patch.object(github, "graphql", side_effect=graphql), \
+                patch.object(github, "graphql", side_effect=answer), \
                 patch("sys.stdout", io.StringIO()):
             ctx = (patch.object(github, "SLEEP", side_effect=sleep)
                    if sleep else patch.object(
@@ -379,18 +450,22 @@ class FollowUpCliCase(NativeProject):
         return key, ledger, run_id, self._run_sha(run_id), own
 
     def _fail_pr_merge(self, label, suffix, *, queue, rest=None, graphql=None,
-                       enqueue=None):
+                       enqueue=None, pr_url=URL, subprocess_run=None):
         from holophyte.loop.gates import InfraFailure
         from holophyte.pr import github, merge_queue, pr_status, pullrequest
         key, ledger = self._link_ledger(label)
-        run_id, branch, wt, sha = self._start_pr_run(key, suffix)
+        run_id, branch, wt, sha = self._start_pr_run(key, suffix, pr_url=pr_url)
         own = self.add_follow_up("guardrail", f"{label} own", run_id=run_id)
-        pull = pr_status.parse_pr_url(URL)
+        pull = pr_status.parse_pr_url(pr_url)
         with patch.object(merge_queue, "merge_queue_required",
                           return_value=queue), \
                 patch.object(merge_queue, "enqueue_pull_request",
                              return_value=enqueue) if enqueue else (
                     patch("sys.stdout", io.StringIO())), \
+                patch.object(github.shutil, "which", return_value="/usr/bin/gh") \
+                if subprocess_run else patch("sys.stdout", io.StringIO()), \
+                patch.object(github.subprocess, "run", side_effect=subprocess_run) \
+                if subprocess_run else patch("sys.stdout", io.StringIO()), \
                 patch.object(github, "rest", side_effect=rest) if callable(
                     rest) else (
                     patch.object(github, "rest", return_value=rest)
@@ -405,3 +480,50 @@ class FollowUpCliCase(NativeProject):
         store.record_ledger(self.conn, run_id, "failure", "infra failure")
         store.release(self.conn, run_id, "failed", "infra failure")
         return key, ledger, run_id, sha, own
+
+    def _run_pr_merge(self, key, suffix, *, queue=False, rest=None,
+                      graphql=None, pr_url=URL, subprocess_run=None):
+        from holophyte.pr import github, merge_queue, pr_status, pullrequest
+        pr_run, branch, wt, sha = self._start_pr_run(key, suffix, pr_url=pr_url)
+        pull = pr_status.parse_pr_url(pr_url)
+        with patch.object(merge_queue, "merge_queue_required",
+                          return_value=queue), \
+                patch.object(github.shutil, "which", return_value="/usr/bin/gh") \
+                if subprocess_run else patch("sys.stdout", io.StringIO()), \
+                patch.object(github.subprocess, "run", side_effect=subprocess_run) \
+                if subprocess_run else patch("sys.stdout", io.StringIO()), \
+                patch.object(github, "rest", side_effect=rest) \
+                if rest is not None else patch("sys.stdout", io.StringIO()), \
+                patch.object(github, "graphql", side_effect=graphql) \
+                if graphql is not None else patch("sys.stdout", io.StringIO()), \
+                patch("holophyte.pr.pullrequest._pr_seen", return_value=None), \
+                patch("sys.stdout", io.StringIO()):
+            return pr_run, pullrequest._merge_pr(
+                self.project, self.conn, pr_run, self.board, key,
+                branch, wt, sha, 60, pull)
+
+    def _babysit_enqueue_refused(self, key, suffix, sha):
+        from holophyte.config.project import worktree_path
+        from holophyte.loop.gates import InfraFailure, MergeParked
+        from holophyte.pr import github, merge_queue, pr_status, pullrequest
+        ticket = store.read.ticket_by_identifier(self.conn, key)
+        store.babysit(self.conn, ticket.id, "check review comment")
+        store.tickets.transition(self.conn, ticket.id, "in_flight")
+        run2 = store.claim(self.conn, self.project_id, ticket.id)
+        advance_phase(self.conn, run2, "merge_gate")
+        store.set_pull_request(self.conn, run2, URL)
+        branch = f"task/{key.lower()}-{suffix}"
+        wt = worktree_path(self.project, branch)
+        pull = pr_status.parse_pr_url(URL)
+        refused = InfraFailure(
+            "GitHub GraphQL refused: Pull request is already in the merge queue")
+        with patch.object(merge_queue, "merge_queue_required", return_value=True), \
+                patch.object(github, "rest", return_value={"node_id": "PR_1"}), \
+                patch.object(github, "graphql", side_effect=refused), \
+                patch("holophyte.pr.pullrequest._pr_seen", return_value=None), \
+                patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(MergeParked):
+                pullrequest._merge_pr(
+                    self.project, self.conn, run2, self.board, key,
+                    branch, wt, sha, 0.01, pull)
+        return run2

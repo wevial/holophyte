@@ -254,13 +254,14 @@ def close_out_landed(target, conn, ticket_id, message, provider, run_id=None,
         last = _closable_run(conn, ticket)
         if run_id is not None and last != run_id:
             raise CloseRefused("the last run moved while GitHub was asked")
-        store.record_intervention(conn, last, "close_out", message)
-        ledger_text = conn.execute(
-            "SELECT text FROM ledger WHERE runId = ? ORDER BY id DESC LIMIT 1",
-            (last,)).fetchone()[0]
         if pull is not None:
             factory_merged = _factory_merge_matches(
                 conn, ticket_id, last, pull, status)
+        note = message(factory_merged) if callable(message) else message
+        store.record_intervention(conn, last, "close_out", note)
+        ledger_text = conn.execute(
+            "SELECT text FROM ledger WHERE runId = ? ORDER BY id DESC LIMIT 1",
+            (last,)).fetchone()[0]
         store.set_question(conn, ticket_id, None)
         store.walk_ticket(conn, ticket_id, "merged")
         store.clear_merge_sha(conn, last)
@@ -341,8 +342,14 @@ def _close_merged_after_failure(target, conn, provider, ticket_id,
                                 identifier, run_id, pull, status):
     who = status.merged_by or "someone"
     short = status.merge_sha[:12] if status.merge_sha else "an unrecorded sha"
-    message = (f"Closed: {pull.url} merged on GitHub by {who} as {short}"
-               " after the run ended; no factory merge occurred.")
+
+    def message(factory_merged):
+        if factory_merged:
+            return (f"Closed: {pull.url} merged on GitHub by {who} as"
+                    f" {short} from the factory's merge request.")
+        return (f"Closed: {pull.url} merged on GitHub by {who} as {short}"
+                " after the run ended; no factory merge occurred.")
+
     try:
         with store.operate.acting_as("supervisor"):
             close_out_landed(target, conn, ticket_id, message, provider,
@@ -532,7 +539,6 @@ def _parked_pull_request(conn, ticket_id):
 
 
 _MERGE_EVENT_SKEW_MS = 5_000
-_QUEUE_ENQUEUE_MATCH_MS = 2_000
 
 
 def _settle_factory_merge(target, conn, run_id):
@@ -556,55 +562,6 @@ def _same_actor(actor, viewer):
             and bool(actor) and actor.lower() == viewer.lower())
 
 
-def _queue_stints(queue_events):
-    ordered = sorted(
-        ((ms, ev) for ev in queue_events
-         if (ms := pr_status._iso_ms(ev.at)) is not None),
-        key=lambda pair: pair[0])
-    stints = []
-    for ms, ev in ordered:
-        if ev.kind == merge_queue.ADDED:
-            stints.append([(ms, ev)])
-        elif stints:
-            stints[-1].append((ms, ev))
-    return stints
-
-
-def _landing_stint(stints):
-    if not stints:
-        return None
-    last = stints[-1]
-    merges = [ms for ms, ev in last if ev.kind == merge_queue.MERGED]
-    if not merges:
-        return None
-    merged_ms = merges[0]
-    for ms, ev in last:
-        if ev.kind != merge_queue.REMOVED:
-            continue
-        reason = (ev.reason or "").lower()
-        merge_own = (reason in ("", "merged")
-                     and abs(ms - merged_ms) <= merge_queue.MERGE_OWN_REMOVAL_MS)
-        if not merge_own and ms <= merged_ms:
-            return None
-    return last[0]
-
-
-def _enqueued_entry_landed(active, status):
-    expected_ms = pr_status._iso_ms(active.enqueued_at)
-    if expected_ms is None:
-        return False
-    stints = _queue_stints(status.queue_events)
-    landing = _landing_stint(stints)
-    if landing is None:
-        return False
-    added_ms, _ = landing
-    diff = abs(added_ms - expected_ms)
-    if diff > _QUEUE_ENQUEUE_MATCH_MS:
-        return False
-    return not any(
-        abs(stint[0][0] - expected_ms) <= diff for stint in stints[:-1])
-
-
 def _direct_merge_fact(status):
     merged_at = pr_status._iso_ms(status.merged_at)
     merged_by = status.merged_by
@@ -623,8 +580,8 @@ def _requested_merge_landed(active, status):
     if window is None:
         return False
     start_ms, end_ms = window
-    stints = _queue_stints(status.queue_events)
-    landing = _landing_stint(stints)
+    stints = merge_queue.queue_stints(status.queue_events)
+    landing = merge_queue.landing_stint(stints)
     if active.mode == "queue":
         if landing is None:
             return False
@@ -651,12 +608,9 @@ def _departure_event(active, status):
         if status.in_merge_queue is False:
             return "merge_queue_left", "no longer in the merge queue"
         if (status.in_merge_queue is True
-                and active.enqueued_at and status.queue_enqueued_at):
-            expected = pr_status._iso_ms(active.enqueued_at)
-            current = pr_status._iso_ms(status.queue_enqueued_at)
-            if (expected is not None and current is not None
-                    and abs(current - expected) > _QUEUE_ENQUEUE_MATCH_MS):
-                return "merge_queue_left", "replaced by another merge queue entry"
+                and merge_queue.same_enqueue_time(
+                    active.enqueued_at, status.queue_enqueued_at) is False):
+            return "merge_queue_left", "replaced by another merge queue entry"
         return None
     if active.kind != "pr_merge_requested":
         return None
@@ -677,39 +631,48 @@ def _note_queue_departure(conn, ticket_id, run_id, pull, status):
     if status.merged:
         return
     with store.transaction(conn):
-        active = store.follow_ups._active_factory_merge(conn, ticket_id)
-        if active is None or (active.pr_url is not None
-                              and active.pr_url != pull.url):
-            return
-        clear = _departure_event(active, status)
-        if clear is None:
-            return
-        kind, why = clear
-        store.record_event(
-            conn, run_id, kind, f"{pull.url} {why}",
-            level="detail", payload=json.dumps({"pr_url": pull.url}))
+        for active in store.follow_ups._active_factory_merges(conn, ticket_id):
+            if active.pr_url is not None and active.pr_url != pull.url:
+                continue
+            clear = _departure_event(active, status)
+            if clear is None:
+                continue
+            kind, why = clear
+            store.record_event(
+                conn, active.run_id, kind, f"{pull.url} {why}",
+                level="detail", payload=json.dumps({"pr_url": pull.url}))
+
+
+def _active_merge_matches(active, status):
+    if active.kind == "merge_queue_enqueued":
+        return merge_queue.enqueued_entry_landed(
+            active.enqueued_at, status.queue_events)
+    if active.kind == "pr_merge_requested":
+        return _requested_merge_landed(active, status)
+    return False
 
 
 def _factory_merge_matches(conn, ticket_id, run_id, pull, status):
     if status is None or not status.merged:
         return False
-    active = store.follow_ups._active_factory_merge(conn, ticket_id)
-    if active is None:
-        return False
-    if active.pr_url is not None and active.pr_url != pull.url:
-        return False
-    if not status.head_sha or not active.sha or status.head_sha != active.sha:
-        if active.kind == "merge_queue_enqueued" and status.head_sha and active.sha:
+    actives = store.follow_ups._active_factory_merges(conn, ticket_id)
+    for active in actives:
+        if active.pr_url is not None and active.pr_url != pull.url:
+            continue
+        if (status.head_sha and active.sha
+                and status.head_sha == active.sha
+                and _active_merge_matches(active, status)):
+            return True
+    for active in actives:
+        if (active.kind == "merge_queue_enqueued"
+                and (active.pr_url is None or active.pr_url == pull.url)
+                and status.head_sha and active.sha
+                and status.head_sha != active.sha):
             store.record_event(
                 conn, run_id, "merge_queue_left",
                 f"{pull.url} merged at {status.head_sha[:12]}, not enqueued sha"
                 f" {active.sha[:12]}",
                 level="detail", payload=json.dumps({"pr_url": pull.url}))
-        return False
-    if active.kind == "merge_queue_enqueued":
-        return _enqueued_entry_landed(active, status)
-    if active.kind == "pr_merge_requested":
-        return _requested_merge_landed(active, status)
     return False
 
 
