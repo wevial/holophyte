@@ -617,11 +617,6 @@ class LinearMergeTests(LoopRuns):
         self.assertEqual(code, 0, err_s.getvalue())
         return board, project_id, ledger_id
 
-    def _linear_follow_up(self, ledger_id):
-        with closing(open_store(self.project)) as conn:
-            return next(r for r in store.follow_ups.follow_ups_since(conn, 0)
-                        if r.id == ledger_id)
-
     def test_linear_key_rename_still_settles_linked_finding_on_merge(self):
         from loop_fixture import StubProvider, a_task
         board, project_id, ledger_id = self._seed_linear_link(
@@ -664,6 +659,54 @@ class LinearMergeTests(LoopRuns):
         row = self._linear_follow_up(ledger_id)
         self.assertEqual((row.state, row.addressed_by, row.being_fixed_by),
                          ("ledger", None, None))
+
+    def test_linear_parked_pr_custom_canceled_state_checks_github_and_unlinks(self):
+        from holophyte.host import reconcile
+        from holophyte.pr import pr_status
+        _, project_id, ledger_id = self._seed_linear_link(
+            "KO-132", "issue-park-cancel")
+        self._park_linear_pr(project_id, "KO-132", "issue-park-cancel", "a" * 40)
+
+        class WithdrawnLinear(Recording):
+            def fetch_task(self, identifier):
+                return {"id": identifier, "board_state": "Withdrawn",
+                        "board_state_type": "canceled", "column": "canceled"}
+
+            def closed_identifiers(self, identifiers):
+                return {i: "canceled" for i in identifiers}
+
+        board, reads = WithdrawnLinear(), []
+        def fake_status(target, pull):
+            reads.append(pull.url)
+            return pr_status.PullStatus(
+                merged=False, closed=False, in_merge_queue=False)
+        with closing(open_store(self.project)) as conn, \
+                patch.object(pr_status, "pull_status", side_effect=fake_status), \
+                patch("sys.stdout", io.StringIO()):
+            reconcile._reconcile_mirror(conn, project_id, board, self.project)
+        self.assertEqual(reads, [URL])
+        self.assertEqual(
+            self.read("SELECT status, boardState, boardStateType FROM tickets"
+                      " WHERE linearIdentifier = 'KO-132'"),
+            [("abandoned", "Withdrawn", "canceled")])
+        self.assertEqual(self._linear_follow_up(ledger_id).state, "ledger")
+
+        self._park_linear_pr(project_id, "KO-133", "issue-park-merged",
+                             "b" * 40, ledger_id=ledger_id)
+        merged = pr_status.PullStatus(
+            merged=True, closed=True, merge_sha="c" * 40, merged_by="octocat")
+        with closing(open_store(self.project)) as conn, \
+                patch.object(pr_status, "pull_status", return_value=merged), \
+                patch("holophyte.babysit.queue_eject.unlabel_ended_run"), \
+                patch("sys.stdout", io.StringIO()):
+            reconcile._reconcile_mirror(conn, project_id, board, self.project)
+        self.assertEqual(
+            self.read("SELECT status FROM tickets"
+                      " WHERE linearIdentifier = 'KO-133'"),
+            [("merged",)])
+        row = self._linear_follow_up(ledger_id)
+        self.assertEqual((row.state, row.being_fixed_by),
+                         ("being_fixed", "KO-133"))
 
 
 class AddressFollowUpTests(FollowUpCliCase):
@@ -1253,6 +1296,7 @@ class LinkFollowUpTests(FollowUpCliCase):
         self._assert_state(park_ledger, "ledger")
 
     def test_pr_merge_queue_timeout_refuses_cancel_and_settles_on_reconcile(self):
+        from holophyte.pr import pr_status
         self._finish_origin()
         fix_key, ledger_id, late_id, rev = self._linked_pair("Queue timeout")
         ticks = iter([0.0, 9999.0])
@@ -1262,7 +1306,10 @@ class LinkFollowUpTests(FollowUpCliCase):
             ticks=lambda: next(ticks), expect_park=True)
 
         before = list(self.conn.iterdump())
-        cancel = self._run_cancel(fix_key, rev, "cancel while queued")
+        still_queued = pr_status.PullStatus(
+            merged=False, closed=False, in_merge_queue=True)
+        with patch.object(pr_status, "pull_status", return_value=still_queued):
+            cancel = self._run_cancel(fix_key, rev, "cancel while queued")
         self.assertEqual(cancel[0], 1, cancel[1])
         self.assertIn("merge queue", cancel[1])
         self.assertEqual(list(self.conn.iterdump()), before)
@@ -1287,18 +1334,32 @@ class LinkFollowUpTests(FollowUpCliCase):
         self.run_loop(board=self.board)
         self._assert_state(retry_ledger, "addressed", addressed_by=retry_key)
 
-    def test_queue_timeout_departure_via_reconcile_allows_cancel(self):
+    def test_queue_timeout_ejection_allows_immediate_cancel_without_reconcile(self):
         from holophyte.pr import pr_status
         self._finish_origin()
-        fix_key, ledger_id = self._link_ledger("Queue timeout ejected")
+        fix_key, ledger_id, _, rev = self._linked_pair("Queue timeout ejected")
         ticks = iter([0.0, 9999.0])
         self._merge_queued(
             fix_key, "pr-timeout-eject",
             graphql=lambda *a, **k: self._q_resp(queued=True),
             ticks=lambda: next(ticks), expect_park=True)
-        self._reconcile_pulls(pr_status.PullStatus(
-            merged=False, closed=False, in_merge_queue=False))
-        self.cancel_ticket(fix_key, "ejected from queue")
+        before = list(self.conn.iterdump())
+        merged = pr_status.PullStatus(
+            merged=True, closed=True, merge_sha="4" * 40, merged_by="octocat")
+        with patch.object(pr_status, "pull_status", return_value=merged):
+            refused = self._run_cancel(fix_key, rev, "already merged")
+        self.assertEqual(refused[0], 1, refused[1])
+        self.assertIn("already merged", refused[1])
+        self.assertEqual(list(self.conn.iterdump()), before)
+        self._assert_state(ledger_id, "being_fixed", being_fixed_by=fix_key)
+        reads = []
+        def ejected(target, pull):
+            reads.append(pull.url)
+            return pr_status.PullStatus(
+                merged=False, closed=False, in_merge_queue=False)
+        with patch.object(pr_status, "pull_status", side_effect=ejected):
+            self.cancel_ticket(fix_key, "ejected from queue")
+        self.assertEqual(reads, [URL])
         self._assert_state(ledger_id, "ledger")
 
     def test_queue_timeout_keeps_cancel_guard_across_babysit_wake_until_merge(self):
@@ -1318,7 +1379,10 @@ class LinkFollowUpTests(FollowUpCliCase):
         self.assertEqual(self._ticket_run(fix_key, "t.status, r.outcome"),
                          ("ready", "abandoned"))
         before = list(self.conn.iterdump())
-        cancel = self._run_cancel(fix_key, rev, "cancel after babysit")
+        still_queued = pr_status.PullStatus(
+            merged=False, closed=False, in_merge_queue=True)
+        with patch.object(pr_status, "pull_status", return_value=still_queued):
+            cancel = self._run_cancel(fix_key, rev, "cancel after babysit")
         self.assertEqual(cancel[0], 1, cancel[1])
         self.assertIn("merge queue", cancel[1])
         self.assertEqual(list(self.conn.iterdump()), before)
@@ -1335,7 +1399,10 @@ class LinkFollowUpTests(FollowUpCliCase):
         fix_key, ledger_id, _, rev = self._linked_pair("Queue 502 merge")
         self._fail_queued_on_502(fix_key, "pr-502")
         self.assertEqual(self._ticket_run(fix_key, "r.outcome"), ("failed",))
-        cancel = self._run_cancel(fix_key, rev, "cancel after 502")
+        still_queued = pr_status.PullStatus(
+            merged=False, closed=False, in_merge_queue=True)
+        with patch.object(pr_status, "pull_status", return_value=still_queued):
+            cancel = self._run_cancel(fix_key, rev, "cancel after 502")
         self.assertEqual(cancel[0], 1, cancel[1])
         self.assertIn("merge queue", cancel[1])
         self._reconcile_pulls(pr_status.PullStatus(
@@ -1402,6 +1469,24 @@ class LinkFollowUpTests(FollowUpCliCase):
                     " AND json_extract(payload, '$.id') = ? ORDER BY id DESC LIMIT 1",
                     (kind, row_id)).fetchall()
                 self.assertTrue(called[0] <= at < released)
+
+    def test_link_on_v75_store_refuses_unknown_untouched_and_migrates_valid(self):
+        fix_key = self.file_ticket()
+        ledger_id = self.add_follow_up("guardrail", "v75 link", settle_as="ledger")
+        before = self._downgrade_store_v75()
+        code, _, err = self.run_holo("finding", "link", str(ledger_id), "NAT-999")
+        self.assertNotEqual(code, 0)
+        self.assertIn("not a ticket of this project", err)
+        with closing(sqlite3.connect(str(self.project.store_path))) as raw:
+            self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 75)
+            self.assertEqual(list(raw.iterdump()), before)
+        code, _, err = self.run_holo("finding", "link", str(ledger_id), fix_key)
+        self.assertEqual(code, 0, err)
+        self.conn = open_store(self.project)
+        self.assertEqual(
+            self.conn.execute("PRAGMA user_version").fetchone()[0],
+            store.schema.SCHEMA_VERSION)
+        self._assert_state(ledger_id, "being_fixed", being_fixed_by=fix_key)
 
 
 if __name__ == "__main__":

@@ -272,15 +272,21 @@ def _check_addressable(conn, follow_up_id, by, is_ticket, *,
     return row
 
 
+def _ticket_state_type_sql(conn):
+    columns = {col[1] for col in conn.execute("PRAGMA table_info(tickets)")}
+    return "t.boardStateType" if "boardStateType" in columns else "NULL"
+
+
 def _check_linkable(conn, follow_up_id, key):
     row, state, _, _ = _fetch_follow_up(conn, follow_up_id)
     if state not in _LINKABLE_STATES:
         raise AddressRefused(
             f"follow-up {follow_up_id} is {state}; only ledger, unfiled or"
             " linked follow-ups can be linked", state)
+    state_type_sql = _ticket_state_type_sql(conn)
     ticket = conn.execute(
         "SELECT t.id, t.status, t.boardColumn, t.boardState,"
-        " t.boardStateType,"
+        f" {state_type_sql},"
         " EXISTS (SELECT 1 FROM runs r WHERE r.ticketId = t.id"
         "         AND ((r.outcome = 'merged'"
         "               AND NOT EXISTS (SELECT 1 FROM runEvents e"

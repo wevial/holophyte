@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
 import sys
 from contextlib import closing
 from pathlib import Path
@@ -71,6 +72,34 @@ class LoopRuns(LoopFixture):
     def store_events(self, kind):
         with closing(open_store(self.project)) as conn:
             return events(conn, 1, kind)
+
+    def _linear_follow_up(self, ledger_id):
+        with closing(open_store(self.project)) as conn:
+            return next(r for r in store.follow_ups.follow_ups_since(conn, 0)
+                        if r.id == ledger_id)
+
+    def _park_linear_pr(self, project_id, identifier, issue_id, sha,
+                        ledger_id=None):
+        with closing(open_store(self.project)) as conn:
+            ticket = store.read.ticket_by_identifier(conn, identifier)
+            ticket_id = (ticket.id if ticket is not None else
+                         store.tickets.mirror_ticket(
+                             conn, project_id, linear_issue_id=issue_id,
+                             linear_identifier=identifier, title=identifier))
+            store.tickets.walk_ticket(conn, ticket_id, "in_flight")
+            run_id = store.claim(conn, project_id, ticket_id)
+            advance_phase(conn, run_id, "merge_gate")
+            store.park(conn, run_id, "awaiting_merge_approval",
+                       "awaiting approval", pr_url=URL, candidate_sha=sha)
+            store.tickets.transition(conn, ticket_id, "blocked_on_operator")
+        if ledger_id is not None:
+            err = io.StringIO()
+            with patch.object(sys, "stdout", io.StringIO()), \
+                    patch.object(sys, "stderr", err):
+                code = holo_cli.main([
+                    "finding", "link", str(ledger_id), identifier,
+                    "-p", str(self.target)])
+            self.assertEqual(code, 0, err.getvalue())
 
 
 class NativeProject(LoopRuns):
@@ -293,3 +322,12 @@ class FollowUpCliCase(NativeProject):
                 patch("sys.stdout", io.StringIO()):
             dispatch._dispatch(self.project, self.conn, pr_run, self.board,
                                {"id": key}, ticket.id, refresh=False)
+
+    def _downgrade_store_v75(self):
+        self.conn.execute("ALTER TABLE tickets DROP COLUMN boardStateType")
+        self.conn.execute("PRAGMA user_version = 75")
+        self.conn.commit()
+        self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        self.conn.close()
+        with closing(sqlite3.connect(str(self.project.store_path))) as raw:
+            return list(raw.iterdump())

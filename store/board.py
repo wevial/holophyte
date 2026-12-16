@@ -332,14 +332,15 @@ def _written_reason(key, sections):
 
 
 def cancel_ticket(conn, project_id, identifier, expected_revision, note,
-                  author="cli", now=None):
+                  author="cli", now=None, *, cleared_queue=None):
     """Cancel as a board does; a parked run with no merge ends abandoned."""
     if now is None:
         now = int(time.time() * 1000)
     with _transaction(conn):
         ticket_id, status, run_id, _text = _open_ticket(
             conn, project_id, identifier, expected_revision)
-        _refuse_merged_park(conn, ticket_id, identifier)
+        _refuse_merged_park(conn, ticket_id, identifier, now=now,
+                            cleared_queue=cleared_queue)
         revision = _record_column(conn, ticket_id, "canceled", "cancel", note,
                                   author, now)
         _rewire_dependents(conn, project_id, ticket_id, identifier, author, now)
@@ -434,7 +435,8 @@ def _ready_if_met(conn, ticket_id, depends, status_of):
         transition(conn, ticket_id, "ready")
 
 
-def _refuse_merged_park(conn, ticket_id, identifier):
+def _refuse_merged_park(conn, ticket_id, identifier, now=None,
+                        cleared_queue=None):
     row = conn.execute(
         "SELECT r.id, r.phase, r.mergeSha, r.prUrl FROM tickets t"
         " JOIN runs r ON r.id IN (t.activeRunId, t.lastRunId)"
@@ -455,17 +457,24 @@ def _refuse_merged_park(conn, ticket_id, identifier):
             else "is merging its pull request and cannot be canceled")
         raise FilingRefused([f"{identifier}'s run {run_id} {reason}; nothing changed"])
     queued = conn.execute(
-        "SELECT e.kind, e.runId FROM runEvents e"
+        "SELECT e.id, e.kind, e.runId FROM runEvents e"
         " JOIN runs r ON r.id = e.runId"
         " WHERE r.ticketId = ?"
         " AND e.kind IN ('merge_queue_enqueued', 'merge_queue_left')"
         " AND COALESCE(r.outcome, '') != 'merged'"
         " ORDER BY e.id DESC LIMIT 1",
         (ticket_id,)).fetchone()
-    if queued is not None and queued[0] == "merge_queue_enqueued":
-        raise FilingRefused([
-            f"{identifier}'s run {queued[1]} is in the merge queue and cannot"
-            " be canceled; nothing changed"])
+    if queued is not None and queued[1] == "merge_queue_enqueued":
+        if cleared_queue is not None and cleared_queue[0] == queued[0]:
+            _, pr_url, why = cleared_queue
+            record_event(
+                conn, queued[2], "merge_queue_left",
+                f"{pr_url} {why}", level="detail", now=now,
+                payload=json.dumps({"pr_url": pr_url}))
+        else:
+            raise FilingRefused([
+                f"{identifier}'s run {queued[2]} is in the merge queue and"
+                " cannot be canceled; nothing changed"])
 
 
 def _close_parked_run(conn, ticket_id, identifier, now):

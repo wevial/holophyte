@@ -14,6 +14,7 @@ from holophyte.board.projection import (
     refresh_board_states,
     release_lease_label,
 )
+from holophyte.board.provider import CLOSED_STATE_NAMES
 from holophyte.config.config_tables import merge_config
 from holophyte.config.project import worktree_path
 from holophyte.host import ci_wake
@@ -107,6 +108,12 @@ def _end_contradiction_park(conn, ticket, state):
                       f"Linear holds {ticket.linearIdentifier} {state}")
 
 
+def _is_canceled(ticket):
+    if ticket.boardStateType is not None:
+        return ticket.boardStateType == "canceled"
+    return CLOSED_STATE_NAMES.get(ticket.boardState) == "canceled"
+
+
 def _close_canceled(target, conn, provider, ticket_id):
     # Asked again first: a merge since this pass's read must land with its sha.
     verdict = _ask_before_cancel(target, conn, provider, ticket_id)
@@ -114,7 +121,7 @@ def _close_canceled(target, conn, provider, ticket_id):
         return verdict == "landed"
     with store.transaction(conn):
         ticket = store.read.ticket_by_id(conn, ticket_id)
-        if ticket is None or ticket.boardState != "Canceled" \
+        if ticket is None or not _is_canceled(ticket) \
                 or ticket.status != "blocked_on_operator" \
                 or ticket.activeRunId is not None:
             return False
@@ -154,7 +161,7 @@ def _close_canceled(target, conn, provider, ticket_id):
 def _ask_before_cancel(target, conn, provider, ticket_id):
     ticket = next((t for t in store.read.blocked_tickets(conn)
                    if t.id == ticket_id), None)
-    if ticket is None or ticket.boardState != "Canceled" \
+    if ticket is None or not _is_canceled(ticket) \
             or _parked_phase(conn, ticket.runId) is None:
         return "cancel"
     pull = pr_status.parse_pr_url(ticket.prUrl)

@@ -167,8 +167,11 @@ class NativeBoard:
     def cancel(self, identifier, revision, note):
         conn, project_id = self._write()
         with closing(conn):
-            revision = store.board.cancel_ticket(conn, project_id, identifier,
-                                                 revision, note, author="cli")
+            cleared = check_cancel_queue(
+                self.project, conn, project_id, identifier, revision)
+            revision = store.board.cancel_ticket(
+                conn, project_id, identifier, revision, note, author="cli",
+                cleared_queue=cleared)
             row = conn.execute(
                 "SELECT r.id FROM tickets t JOIN runs r ON r.id = t.activeRunId"
                 " WHERE t.projectId = ? AND t.linearIdentifier = ?"
@@ -188,6 +191,76 @@ class NativeBoard:
         if row is None:
             raise RuntimeError(f"no ticket {identifier!r} on native board {self.key}")
         return row[4]
+
+
+def _queued_pr_event(conn, project_id, identifier, expected_revision):
+    ticket = conn.execute(
+        "SELECT id, revision, boardColumn, status FROM tickets"
+        " WHERE projectId = ? AND linearIdentifier = ?",
+        (project_id, identifier)).fetchone()
+    if (ticket is None or ticket[1] != expected_revision
+            or ticket[2] == "canceled"
+            or ticket[3] in ("merged", "abandoned")):
+        return None
+    ticket_id = ticket[0]
+    blocked = conn.execute(
+        "SELECT 1 FROM tickets t"
+        " JOIN runs r ON r.id IN (t.activeRunId, t.lastRunId)"
+        " WHERE t.id = ? AND r.endedAt IS NULL"
+        " AND ((r.phase = 'blocked_on_operator'"
+        "       AND r.parkKind IS NOT 'contradiction')"
+        "      OR r.mergeSha IS NOT NULL"
+        "      OR r.phase = 'merging')",
+        (ticket_id,)).fetchone()
+    if blocked is not None:
+        return None
+    row = conn.execute(
+        "SELECT e.id, e.kind, e.payload, r.prUrl FROM runEvents e"
+        " JOIN runs r ON r.id = e.runId"
+        " WHERE r.ticketId = ?"
+        " AND e.kind IN ('merge_queue_enqueued', 'merge_queue_left')"
+        " AND COALESCE(r.outcome, '') != 'merged'"
+        " ORDER BY e.id DESC LIMIT 1",
+        (ticket_id,)).fetchone()
+    if row is None or row[1] != "merge_queue_enqueued":
+        return None
+    return row[0], _queued_pr_url(row[2], row[3])
+
+
+def _queued_pr_url(payload, fallback):
+    if payload:
+        try:
+            data = json.loads(payload)
+            if isinstance(data, dict) and data.get("pr_url"):
+                return data["pr_url"]
+        except ValueError:
+            pass
+    return fallback
+
+
+def check_cancel_queue(project, conn, project_id, identifier,
+                       expected_revision):
+    queued = _queued_pr_event(conn, project_id, identifier, expected_revision)
+    if queued is None:
+        return None
+    event_id, pr_url = queued
+    from holophyte.pr import pr_status
+    pull = pr_status.parse_pr_url(pr_url)
+    if pull is None:
+        return None
+    try:
+        status = pr_status.pull_status(project, pull)
+    except Exception:
+        return None
+    if status.merged:
+        raise store.board.FilingRefused([
+            f"{identifier}'s pull request {pull.url} already merged on GitHub"
+            " and cannot be canceled; nothing changed"])
+    if status.closed or status.in_merge_queue is False:
+        why = ("closed unmerged" if status.closed
+               else "no longer in the merge queue")
+        return event_id, pull.url, why
+    return None
 
 
 def _rewired(conn, project_id, identifier):
