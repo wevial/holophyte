@@ -59,10 +59,10 @@ def clear_merge_sha(conn, run_id):
         conn.execute("UPDATE runs SET mergeSha = NULL WHERE id = ?", (run_id,))
 
 
-def record_merge_landed(conn, run_id, merge_sha, now=None):
+def record_merge_landed(conn, run_id, merge_sha):
     if not isinstance(merge_sha, str) or not merge_sha:
         raise ValueError(f"merge_sha must be a non-empty string, got {merge_sha!r}")
-    from . import RunEnded, follow_ups
+    from . import RunEnded
 
     with _transaction(conn):
         row = conn.execute(
@@ -74,7 +74,6 @@ def record_merge_landed(conn, run_id, merge_sha, now=None):
             raise RunEnded(run_id, row[1], row[2])
         conn.execute("UPDATE runs SET mergeSha = ? WHERE id = ?",
                      (merge_sha, run_id))
-        return follow_ups.settle_linked_follow_ups(conn, run_id, now=now)
 
 
 def set_pull_request(conn, run_id, url, candidate_sha=None):

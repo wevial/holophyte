@@ -63,9 +63,6 @@ def land(run: Run, verify: bool):
     sha, started, budget_min, rnd = run.sha, run.started, run.budget_min, run.rnd
     merge_sha = _merge(project, conn, run_id, provider, task_id, task, branch,
                        wt, sha)
-    if conn is not None and run_id is not None:
-        retry_locked(
-            lambda: store.record_merge_landed(conn, run_id, merge_sha))
     # Still under the merge lock; a failure parks, since the merge has landed.
     _run_after(project, conn, run_id, provider, task_id, merge_sha,
                merge_config(project).after)

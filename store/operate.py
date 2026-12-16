@@ -82,9 +82,6 @@ def release(conn, run_id, outcome, reason=None, now=None,
             " WHERE id = ? AND activeRunId = ?",
             (run_id, ticket_id, run_id),
         )
-        if outcome == "merged":
-            from . import follow_ups
-            follow_ups.settle_linked_follow_ups(conn, run_id, now=now)
 
 
 class RequeueRefused(Exception):

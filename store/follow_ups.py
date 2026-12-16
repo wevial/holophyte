@@ -281,7 +281,10 @@ def _check_linkable(conn, follow_up_id, key):
         "              OR (r.endedAt IS NULL AND r.mergeSha IS NOT NULL)"
         "              OR (r.id = t.lastRunId AND r.endedAt IS NULL"
         "                  AND r.phase = 'blocked_on_operator'"
-        "                  AND r.parkKind IS NOT 'contradiction')))"
+        "                  AND r.parkKind IS NOT 'contradiction'))),"
+        " EXISTS (SELECT 1 FROM runs r WHERE r.ticketId = t.id"
+        "         AND r.endedAt IS NULL AND r.phase = 'merging'"
+        "         AND r.prUrl IS NULL)"
         " FROM tickets t WHERE t.projectId = ? AND t.linearIdentifier = ?",
         (row[13], key)).fetchone()
     if ticket is None:
@@ -290,6 +293,9 @@ def _check_linkable(conn, follow_up_id, key):
     if closed is not None:
         raise AddressRefused(
             f"{key} is {closed}; link an open ticket instead", closed)
+    if ticket[3]:
+        raise AddressRefused(
+            f"{key} is merging; wait for the merge to finish", "merging")
     return row
 
 
