@@ -656,12 +656,6 @@ def _begin_native_merge(conn, run_id, branch):
         stop_if_requested(conn, run_id, "merging")
 
 
-def _record_native_merge(conn, run_id, merge_sha):
-    if run_state.record_landed_merge(conn, run_id, merge_sha):
-        from holophyte.loop.follow_ups import settle_linked
-        settle_linked(conn, run_id)
-
-
 def _merge(project, conn, run_id, provider, task_id, task, branch, wt, sha):
     _refuse_merge_drift(conn, run_id, provider, task_id, branch, wt, sha,
                         sh(["git", "rev-parse", f"refs/heads/{branch}"], wt))
@@ -691,7 +685,7 @@ def _merge(project, conn, run_id, provider, task_id, task, branch, wt, sha):
     # Merged: a cleanup refusal below must not make this a failed run.
     merge_sha = sh(["git", "rev-parse", "HEAD"], project.path)
     if native:
-        _record_native_merge(conn, run_id, merge_sha)
+        run_state.record_landed_merge(conn, run_id, merge_sha)
     advance_generation(conn, run_id)
     retire_merged_worktree(project, conn, run_id, task_id, branch)
     return merge_sha

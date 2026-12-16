@@ -536,16 +536,6 @@ def _park_human(project, conn, run_id, provider, task_id, branch, sha, pull,
                 f" it:\n{quoted}", listed, reviewed=reviewed, park_kind="thread")
 
 
-def _record_native_pr_merge(project, conn, run_id, provider, merge_sha):
-    if conn is None or run_id is None:
-        return
-    native = (getattr(provider, "native", False) is True
-              or (provider is None and board_mode(project).kind == "native"))
-    if native and run_state.record_landed_merge(conn, run_id, merge_sha):
-        from holophyte.loop.follow_ups import settle_linked
-        settle_linked(conn, run_id)
-
-
 def _merge_pr(project, conn, run_id, provider, task_id, branch, wt, sha, beat_s,
               pull, reviewed=None, retry_conflicts=False):
     if not operator_notes.begin_merge(conn, run_id, pull.url, lambda: set_phase(
@@ -593,7 +583,10 @@ def _merge_pr(project, conn, run_id, provider, task_id, branch, wt, sha, beat_s,
                     f"GitHub refused the merge: {refused}", (),
                     reviewed=reviewed)
     print(f"[holo2] merged {pull.url} as {merge_sha[:12]}")
-    _record_native_pr_merge(project, conn, run_id, provider, merge_sha)
+    if conn is not None and run_id is not None and (
+            getattr(provider, "native", False) is True
+            or (provider is None and board_mode(project).kind == "native")):
+        run_state.record_landed_merge(conn, run_id, merge_sha)
     # Local main is not moved: the factory never pushes it.
     retire_merged_worktree(project, conn, run_id, task_id, branch)
     return merge_sha

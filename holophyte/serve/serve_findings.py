@@ -243,10 +243,9 @@ def _finding_error(follow_up_id, error):
     return 400, {"error": str(error)}
 
 
-def _preflight_call(path, follow_up_id, check):
-    conn = _open_preflight(path)
+def _call_finding(conn, follow_up_id, fn):
     try:
-        return check(conn), None
+        return fn(conn), None
     except (FollowUpNotFound, AddressRefused, ValueError) as failed:
         return None, _finding_error(follow_up_id, failed)
     finally:
@@ -259,8 +258,8 @@ def _run_finding_action(project, follow_up_id, preflight, apply, detail, *,
         return 503, no_store(project)
     board = board_for(project) if board_check is not None else None
     live_board = isinstance(board, LinearBoard)
-    _, failure = _preflight_call(
-        project.store_path, follow_up_id,
+    _, failure = _call_finding(
+        _open_preflight(project.store_path), follow_up_id,
         lambda conn: preflight(conn, live_board))
     if failure is not None:
         return failure
@@ -268,13 +267,11 @@ def _run_finding_action(project, follow_up_id, preflight, apply, detail, *,
         failure = board_check(project, board)
         if failure is not None:
             return failure
-    conn = open_store(project if prepare is None else prepare())
-    try:
-        row = apply(conn, live_board)
-    except (FollowUpNotFound, AddressRefused, ValueError) as failed:
-        return _finding_error(follow_up_id, failed)
-    finally:
-        conn.close()
+    row, failure = _call_finding(
+        open_store(project if prepare is None else prepare()), follow_up_id,
+        lambda conn: apply(conn, live_board))
+    if failure is not None:
+        return failure
     return 200, {"ok": True, "detail": detail(row), **follow_up_body(row)}
 
 
