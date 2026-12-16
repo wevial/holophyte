@@ -209,7 +209,7 @@ def _queued_pr_event(conn, project_id, identifier, expected_revision):
     active = store.follow_ups._active_factory_merge(conn, ticket_id)
     if active is None:
         return None
-    return active[0], active[3], active[5]
+    return active[0], active[2], active[3]
 
 
 def check_cancel_queue(project, conn, project_id, identifier,

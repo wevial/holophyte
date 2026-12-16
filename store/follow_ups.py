@@ -298,8 +298,7 @@ def _active_factory_merge(conn, ticket_id):
             pass
     mode = ("queue" if kind == "merge_queue_enqueued"
             else data.get("mode") or "queue")
-    return (event_id, kind, run_id, data.get("pr_url") or pr_url,
-            data.get("sha"), mode)
+    return event_id, run_id, data.get("pr_url") or pr_url, mode
 
 
 def _closed_ticket_state(status, column, merged_run):
@@ -340,10 +339,9 @@ def _check_linkable(conn, follow_up_id, key):
 
 
 def _link_preflight(conn, follow_up_id, key):
-    row, ticket_id = _check_linkable(conn, follow_up_id, key)
+    _, ticket_id = _check_linkable(conn, follow_up_id, key)
     active = _active_factory_merge(conn, ticket_id)
-    merge_pr = None if active is None else active[3]
-    return row, ticket_id, merge_pr
+    return None if active is None else active[2]
 
 
 def _check_unlinkable(conn, follow_up_id):
@@ -456,14 +454,6 @@ def unlink_ticket_follow_ups(conn, project_id, key, now=None, *,
                 " AND linearIdentifier = ?",
                 (project_id, key)).fetchone()
             ticket_id = None if found is None else found[0]
-        elif project_id is None or key is None:
-            found = conn.execute(
-                "SELECT projectId, linearIdentifier FROM tickets WHERE id = ?",
-                (ticket_id,)).fetchone()
-            if found is None:
-                return []
-            project_id = found[0] if project_id is None else project_id
-            key = found[1] if key is None else key
         return _record_linked_follow_ups(
             conn, project_id, ticket_id, key, "follow_up_unlinked",
             f"unlinked from {key} (ticket canceled)", now, key=key)

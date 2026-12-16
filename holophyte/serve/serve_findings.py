@@ -330,8 +330,7 @@ def link_finding_action(project, body, *, prepare=None):
         return error
     follow_up_id, key, note, _ = parsed
 
-    def check_live(proj, checked):
-        _, _, merge_pr = checked
+    def check_live(proj, merge_pr):
         if merge_pr is not None:
             return _verify_link_merge(proj, key, merge_pr)
         return None

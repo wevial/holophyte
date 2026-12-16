@@ -469,7 +469,7 @@ def _refuse_merged_park(conn, ticket_id, identifier, now=None,
         raise FilingRefused([f"{identifier}'s run {run_id} {reason}; nothing changed"])
     active = _active_factory_merge(conn, ticket_id)
     if active is not None:
-        event_id, kind, queued_run, _, _, mode = active
+        event_id, queued_run, _, mode = active
         if cleared_queue is not None and cleared_queue[0] == event_id:
             _, pr_url, why, clear_kind = cleared_queue
             record_event(
@@ -477,8 +477,7 @@ def _refuse_merged_park(conn, ticket_id, identifier, now=None,
                 f"{pr_url} {why}", level="detail", now=now,
                 payload=json.dumps({"pr_url": pr_url}))
         else:
-            what = ("is in the merge queue"
-                    if kind == "merge_queue_enqueued" or mode == "queue"
+            what = ("is in the merge queue" if mode == "queue"
                     else "has an unresolved merge request")
             raise FilingRefused([
                 f"{identifier}'s run {queued_run} {what} and"
