@@ -18,14 +18,13 @@ from holophyte.loop.gates import MergeParked
 from holophyte.redact import safe_print as print
 
 
-def retry_locked(step, attempts=3):
-    for attempt in range(attempts):
+def retry_locked(step):
+    for attempt in range(3):
         try:
             return step()
         except sqlite3.OperationalError as err:
             lower = str(err).lower()
-            if attempt + 1 == attempts or (
-                    "locked" not in lower and "busy" not in lower):
+            if attempt == 2 or ("locked" not in lower and "busy" not in lower):
                 raise
             time.sleep(0.05 * (attempt + 1))
 

@@ -301,12 +301,10 @@ def settle_linked(conn, run_id):
 
 
 def retry_unsettled_linked(conn, project_id):
-    if conn is None or project_id is None:
-        return []
     linked_keys = {
         row.being_fixed_by
         for row in store.follow_ups.follow_ups_since(conn, 0)
-        if row.state == "being_fixed" and row.being_fixed_by is not None
+        if row.being_fixed_by is not None
     }
     if not linked_keys:
         return []
