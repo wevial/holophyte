@@ -656,6 +656,12 @@ def _begin_native_merge(conn, run_id, branch):
         stop_if_requested(conn, run_id, "merging")
 
 
+def _record_native_merge(conn, run_id, merge_sha):
+    if run_state.record_landed_merge(conn, run_id, merge_sha):
+        from holophyte.loop.follow_ups import settle_linked
+        settle_linked(conn, run_id)
+
+
 def _merge(project, conn, run_id, provider, task_id, task, branch, wt, sha):
     _refuse_merge_drift(conn, run_id, provider, task_id, branch, wt, sha,
                         sh(["git", "rev-parse", f"refs/heads/{branch}"], wt))
@@ -670,7 +676,12 @@ def _merge(project, conn, run_id, provider, task_id, task, branch, wt, sha):
                             checked)
     commit_findings(project, f"FINDINGS: {task_id} review records")
 
-    _begin_native_merge(conn, run_id, branch)
+    native = getattr(provider, "native", False) is True
+    if native:
+        _begin_native_merge(conn, run_id, branch)
+    else:
+        set_phase(conn, run_id, "merging",
+                  f"--no-ff merge of {branch} into main")
     mr = subprocess.run(["git", "merge", "--no-ff", target, "-m",
                          f"Merge {branch}: {task}"], cwd=project.path,
                         capture_output=True, text=True)
@@ -679,11 +690,8 @@ def _merge(project, conn, run_id, provider, task_id, task, branch, wt, sha):
                                 branch, target)
     # Merged: a cleanup refusal below must not make this a failed run.
     merge_sha = sh(["git", "rev-parse", "HEAD"], project.path)
-    if conn is not None and run_id is not None:
-        from holophyte.loop.follow_ups import settle_linked
-        run_state.retry_locked(
-            lambda: store.record_merge_landed(conn, run_id, merge_sha))
-        settle_linked(conn, run_id)
+    if native:
+        _record_native_merge(conn, run_id, merge_sha)
     advance_generation(conn, run_id)
     retire_merged_worktree(project, conn, run_id, task_id, branch)
     return merge_sha

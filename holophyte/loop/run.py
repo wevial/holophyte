@@ -29,6 +29,22 @@ def retry_locked(step, attempts=3):
             time.sleep(0.05 * (attempt + 1))
 
 
+def record_landed_merge(conn, run_id, merge_sha):
+    if conn is None or run_id is None:
+        return False
+    try:
+        retry_locked(
+            lambda: store.record_merge_landed(conn, run_id, merge_sha))
+        return True
+    except sqlite3.OperationalError as err:
+        lower = str(err).lower()
+        if "locked" not in lower and "busy" not in lower:
+            raise
+        print(f"[holo2] landed merge {merge_sha[:12]} of run {run_id}"
+              f" not recorded yet: {err}")
+        return False
+
+
 @dataclass(frozen=True)
 class Run:
     project: Project
@@ -91,6 +107,10 @@ def _run_after(project, conn, run_id, provider, task_id, merge_sha, commands):
         why = (f"[merge] after command failed with exit {done.returncode}:"
                f" {cmd}\n{tail}")
         if conn is not None and run_id is not None:
+            if getattr(provider, "native", False) is True:
+                if record_landed_merge(conn, run_id, merge_sha):
+                    from holophyte.loop.follow_ups import settle_linked
+                    settle_linked(conn, run_id)
             ticket_id = store.read.run_snapshot(conn, run_id).ticketId
             if not block_ticket(conn, ticket_id, provider, why):
                 print(f"[holo2] {task_id} could not be moved to"
