@@ -6,6 +6,7 @@ Run: python3 -m unittest discover -s tests -p 'test_serve_findings*' -v
 from __future__ import annotations
 
 import io
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -695,6 +696,108 @@ class FindingsLinkActionTests(_FindingsActionCase):
         self.assertEqual(code, 200, linked)
         self.assertEqual((linked["state"], linked["being_fixed_by"]),
                          ("being_fixed", open_key))
+
+    def test_post_link_refuses_landed_unresolved_factory_merge_without_writes(self):
+        from holophyte.pr import pr_status
+        rows = self.seed_follow_ups()
+        fix_key = self.seed_ticket(48)
+        ticket = store.read.ticket_by_identifier(self.conn, fix_key)
+        store.tickets.transition(self.conn, ticket.id, "in_flight")
+        run_id = store.claim(self.conn, self.project_id, ticket.id)
+        store.set_phase(self.conn, run_id, "working", "work")
+        store.set_phase(self.conn, run_id, "verifying", "verify")
+        store.set_phase(self.conn, run_id, "reviewing", "review")
+        store.set_phase(self.conn, run_id, "merge_gate", "gate")
+        url = "https://github.com/example/repo/pull/48"
+        store.record_event(
+            self.conn, run_id, "merge_queue_enqueued", f"{url} enqueued",
+            level="detail", payload=json.dumps({"pr_url": url, "sha": "a" * 40}))
+        store.park(self.conn, run_id, "awaiting_merge_approval",
+                   "timed out in queue", pr_url=url, candidate_sha="a" * 40)
+        store.tickets.transition(self.conn, ticket.id, "blocked_on_operator")
+        self.start_with_actions(self.NATIVE)
+        before = list(self.conn.iterdump())
+
+        merged = pr_status.PullStatus(
+            merged=True, closed=True, merge_sha="b" * 40, merged_by="octocat")
+        with patch.object(pr_status, "pull_status", return_value=merged):
+            code, _, body = self.post_link({"id": rows["ledger"], "key": fix_key})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["state"], "merged")
+        self.assertEqual(list(self.conn.iterdump()), before)
+
+        with patch.object(pr_status, "pull_status",
+                          side_effect=RuntimeError("GitHub 502")):
+            code, _, body = self.post_link({"id": rows["ledger"], "key": fix_key})
+        self.assertEqual(code, 503, body)
+        self.assertEqual(list(self.conn.iterdump()), before)
+
+    def test_v75_linear_store_resolves_custom_board_states_before_linking(self):
+        import sqlite3
+        from contextlib import closing
+        rows = self.seed_follow_ups()
+        shipped_key = self.seed_ticket(49)
+        withdrawn_key = self.seed_ticket(50)
+        review_key = self.seed_ticket(51)
+        for key, state_name in ((shipped_key, "Shipped"),
+                                (withdrawn_key, "Withdrawn"),
+                                (review_key, "In Review")):
+            ticket = store.read.ticket_by_identifier(self.conn, key)
+            store.tickets.transition(self.conn, ticket.id, "in_flight")
+            run_id = store.claim(self.conn, self.project_id, ticket.id)
+            store.park(self.conn, run_id, "awaiting_merge_approval",
+                       "parked PR", pr_url="https://github.com/example/repo/pull/51",
+                       candidate_sha="a" * 40)
+            store.tickets.transition(self.conn, ticket.id, "blocked_on_operator")
+            store.set_board_state(self.conn, ticket.id, state_name)
+        self.conn.execute("ALTER TABLE tickets DROP COLUMN boardStateType")
+        self.conn.execute("PRAGMA user_version = 75")
+        self.conn.commit()
+        self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        self.conn.close()
+        with closing(sqlite3.connect(str(self.db))) as raw:
+            before = list(raw.iterdump())
+        self.start_with_actions('[board]\nproject_id = "proj-1"\nteam = "KO"\n')
+
+        states = {
+            shipped_key: {"state": "completed", "name": "Shipped", "column": None},
+            withdrawn_key: {"state": "canceled", "name": "Withdrawn",
+                            "column": "canceled"},
+            review_key: {"state": "open", "name": "In Review", "column": "ready"},
+        }
+        with patch.object(linear_provider, "states",
+                          side_effect=lambda ids, **k: {i: states[i] for i in ids}):
+            for key, expected_state in ((shipped_key, "merged"),
+                                        (withdrawn_key, "canceled")):
+                code, _, body = self.post_link({"id": rows["ledger"], "key": key})
+                self.assertEqual(code, 409, body)
+                self.assertEqual(body["state"], expected_state)
+                out, err = io.StringIO(), io.StringIO()
+                with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+                    cli_code = holo_cli.main([
+                        "finding", "link", str(rows["ledger"]), key,
+                        "-p", str(self.target)])
+                self.assertEqual(cli_code, 1, err.getvalue())
+                self.assertIn(expected_state, err.getvalue())
+
+        with patch.object(linear_provider, "states",
+                          side_effect=RuntimeError("LINEAR_API_KEY not set")):
+            code, _, body = self.post_link(
+                {"id": rows["ledger"], "key": shipped_key})
+            self.assertEqual(code, 503, body)
+
+        with closing(sqlite3.connect(str(self.db))) as raw:
+            self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 75)
+            self.assertEqual(list(raw.iterdump()), before)
+
+        with patch.object(linear_provider, "states",
+                          side_effect=lambda ids, **k: {i: states[i] for i in ids}):
+            code, _, linked = self.post_link(
+                {"id": rows["ledger"], "key": review_key})
+        self.assertEqual(code, 200, linked)
+        self.assertEqual((linked["state"], linked["being_fixed_by"]),
+                         ("being_fixed", review_key))
+        self.conn = store.open(str(self.db))
 
 
 if __name__ == "__main__":

@@ -37,6 +37,33 @@ def _reconcile_at_startup(target, conn, project, provider):
     _reconcile_mirror(conn, project, provider, target)
 
 
+def _reconcile_closed_ticket(target, conn, project, ticket, state):
+    to_status = RECONCILED_STATUS[state]
+    line = (f"[holo2] reconciled {ticket.linearIdentifier}:"
+            f" {ticket.status} -> {to_status} (Linear {state})")
+    with store.transaction(conn):
+        # Re-read under the lock: the row may have moved while the board was asked.
+        now = store.read.ticket_by_id(conn, ticket.id)
+        if now is None or now.status != ticket.status \
+                or now.activeRunId is not None:
+            print(f"[holo2] reconcile left {ticket.linearIdentifier}"
+                  f" alone: it moved while the board was asked")
+            return
+        if now.lastRunId is not None:
+            store.record_intervention(
+                conn, now.lastRunId, "reconcile",
+                f"Linear holds {ticket.linearIdentifier} {state};"
+                f" mirror walked {ticket.status} -> {to_status}",
+                source="supervisor", trigger=RECONCILE_TRIGGER[state])
+            _end_contradiction_park(conn, now, state)
+        else:
+            line += "; no run to record the intervention against"
+        _walk_reconciled(conn, project, ticket, to_status)
+    print(line)
+    if to_status == "abandoned" and target is not None:
+        _retire_abandoned(target, conn, now)
+
+
 def _reconcile_mirror(conn, project, provider, target=None):
     refresh_board_states(conn, project, provider)
     tickets = []
@@ -67,30 +94,10 @@ def _reconcile_mirror(conn, project, provider, target=None):
         if state not in RECONCILED_STATUS or story_claim.held_open(
                 conn, ticket.id, ticket.linearIdentifier, state):
             continue
-        to_status = RECONCILED_STATUS[state]
-        line = (f"[holo2] reconciled {ticket.linearIdentifier}:"
-                f" {ticket.status} -> {to_status} (Linear {state})")
-        with store.transaction(conn):
-            # Re-read under the lock: the row may have moved while the board was asked.
-            now = store.read.ticket_by_id(conn, ticket.id)
-            if now is None or now.status != ticket.status \
-                    or now.activeRunId is not None:
-                print(f"[holo2] reconcile left {ticket.linearIdentifier}"
-                      f" alone: it moved while the board was asked")
-                continue
-            if now.lastRunId is not None:
-                store.record_intervention(
-                    conn, now.lastRunId, "reconcile",
-                    f"Linear holds {ticket.linearIdentifier} {state};"
-                    f" mirror walked {ticket.status} -> {to_status}",
-                    source="supervisor", trigger=RECONCILE_TRIGGER[state])
-                _end_contradiction_park(conn, now, state)
-            else:
-                line += "; no run to record the intervention against"
-            _walk_reconciled(conn, project, ticket, to_status)
-        print(line)
-        if to_status == "abandoned" and target is not None:
-            _retire_abandoned(target, conn, now)
+        if state == "canceled" and not _allow_canceled_factory_merge(
+                target, conn, provider, ticket):
+            continue
+        _reconcile_closed_ticket(target, conn, project, ticket, state)
 
 
 def _walk_reconciled(conn, project, ticket, to_status):
@@ -180,9 +187,46 @@ def _ask_before_cancel(target, conn, provider, ticket_id):
         _land_github_merge(target, conn, provider, ticket, pull, status)
         return "landed"
     _note_queue_departure(conn, ticket.id, ticket.runId, pull, status)
+    if (status.in_merge_queue is True
+            or _active_factory_merge(conn, ticket.id) is not None):
+        print(f"[holo2] {ticket.linearIdentifier}: {pull.url} is still in"
+              " the merge queue; the run stays parked")
+        return "wait"
     if status.closed:
         _note_closed_pr(target, conn, provider, ticket, pull, status)
     return "cancel"
+
+
+def _allow_canceled_factory_merge(target, conn, provider, ticket):
+    active = _active_factory_merge(conn, ticket.id)
+    if active is None:
+        return True
+    _, _, active_run, pr_url, _, _ = active
+    pull = pr_status.parse_pr_url(pr_url)
+    if pull is None:
+        return True
+    if target is None or _budget_low():
+        return False
+    try:
+        status = pr_status.pull_status(target, pull)
+    except Exception as e:
+        print(f"[holo2] {ticket.linearIdentifier}: {pull.url} could not be"
+              f" read before its cancel ({e}); the ticket stays open")
+        return False
+    GITHUB_BUDGET.remember(status)
+    if status.merged:
+        if ticket.lastRunId is not None:
+            _close_merged_after_failure(
+                target, conn, provider, ticket.id,
+                ticket.linearIdentifier, ticket.lastRunId, pull, status)
+        return False
+    _note_queue_departure(conn, ticket.id, active_run, pull, status)
+    if (status.in_merge_queue is True
+            or _active_factory_merge(conn, ticket.id) is not None):
+        print(f"[holo2] {ticket.linearIdentifier}: {pull.url} is still in"
+              " the merge queue; cancel waits for GitHub")
+        return False
+    return True
 
 
 def _retire_abandoned(target, conn, ticket):
@@ -262,39 +306,71 @@ class CloseRefused(Exception):
     pass
 
 
-def _active_queue_enqueue(conn, ticket_id):
-    row = conn.execute(
-        "SELECT e.kind, e.runId FROM runEvents e"
-        " JOIN runs r ON r.id = e.runId"
-        " WHERE r.ticketId = ?"
-        " AND e.kind IN ('merge_queue_enqueued', 'merge_queue_left')"
-        " AND COALESCE(r.outcome, '') != 'merged'"
-        " ORDER BY e.id DESC LIMIT 1",
-        (ticket_id,)).fetchone()
-    return row[1] if row is not None and row[0] == "merge_queue_enqueued" else None
+def _active_factory_merge(conn, ticket_id):
+    return store.follow_ups._active_factory_merge(conn, ticket_id)
+
+
+def _factory_merge_matches(conn, ticket_id, run_id, pull=None, head_sha=None):
+    active = _active_factory_merge(conn, ticket_id)
+    if active is None:
+        return False
+    _, _, active_run, pr_url, sha, _ = active
+    if head_sha is not None and sha is not None and head_sha != sha:
+        url = pull.url if pull is not None else pr_url
+        store.record_event(
+            conn, run_id or active_run, "pr_merge_cleared",
+            f"{url} merged at {head_sha[:12]}, not factory sha {sha[:12]}",
+            level="detail", payload=json.dumps({"pr_url": url}))
+        return False
+    return True
+
+
+def _merge_departure_event(active, pull, status):
+    _, kind, _, _, sha, mode = active
+    if mode == "direct":
+        if status.in_merge_queue is True:
+            return None
+        why = ("closed unmerged" if status.closed
+               else "not merged after direct merge request")
+        return ("pr_merge_cleared", f"{pull.url} {why}",
+                {"pr_url": pull.url})
+    if kind == "pr_merge_requested" and status.in_merge_queue is True:
+        return ("merge_queue_enqueued",
+                f"{pull.url} confirmed in the merge queue",
+                {"pr_url": pull.url, "sha": sha})
+    if not (status.closed or status.in_merge_queue is False):
+        return None
+    why = ("closed unmerged" if status.closed
+           else "no longer in the merge queue")
+    return ("merge_queue_left", f"{pull.url} {why}", {"pr_url": pull.url})
 
 
 def _note_queue_departure(conn, ticket_id, run_id, pull, status):
-    if status.merged or not (status.closed or status.in_merge_queue is False):
+    if status.merged:
         return
     with store.transaction(conn):
-        if _active_queue_enqueue(conn, ticket_id) is None:
+        active = _active_factory_merge(conn, ticket_id)
+        if active is None:
             return
-        why = ("closed unmerged" if status.closed
-               else "no longer in the merge queue")
+        event = _merge_departure_event(active, pull, status)
+        if event is None:
+            return
+        event_kind, summary, payload = event
+        target_run = run_id if run_id is not None else active[2]
         store.record_event(
-            conn, run_id, "merge_queue_left",
-            f"{pull.url} {why}", level="detail",
-            payload=json.dumps({"pr_url": pull.url}))
+            conn, target_run, event_kind, summary, level="detail",
+            payload=json.dumps(payload))
 
 
-def close_out_landed(target, conn, ticket_id, message, provider, run_id=None):
+def close_out_landed(target, conn, ticket_id, message, provider, run_id=None,
+                     *, head_sha=None):
     with store.transaction(conn):
         ticket = store.read.ticket_by_id(conn, ticket_id)
         last = _closable_run(conn, ticket)
         if run_id is not None and last != run_id:
             raise CloseRefused("the last run moved while GitHub was asked")
-        queued_merge = _active_queue_enqueue(conn, ticket_id) is not None
+        factory_merge = _factory_merge_matches(
+            conn, ticket_id, last, head_sha=head_sha)
         store.record_intervention(conn, last, "close_out", message)
         ledger_text = conn.execute(
             "SELECT text FROM ledger WHERE runId = ? ORDER BY id DESC LIMIT 1",
@@ -302,7 +378,7 @@ def close_out_landed(target, conn, ticket_id, message, provider, run_id=None):
         store.set_question(conn, ticket_id, None)
         store.walk_ticket(conn, ticket_id, "merged")
         store.clear_merge_sha(conn, last)
-    if queued_merge:
+    if factory_merge:
         from holophyte.loop.follow_ups import settle_linked
         settle_linked(conn, last)
     release_lease_label(target, conn, ticket_id, provider, last)
@@ -386,7 +462,7 @@ def _close_merged_after_failure(target, conn, provider, ticket_id,
     try:
         with store.operate.acting_as("supervisor"):
             close_out_landed(target, conn, ticket_id, message, provider,
-                             run_id)
+                             run_id, head_sha=status.head_sha)
     except CloseRefused as refused:
         print(f"[holo2] {identifier}: {pull.url} is merged on GitHub but the"
               f" ticket cannot be closed out ({refused}); left alone")
@@ -592,11 +668,12 @@ def _land_github_merge(target, conn, provider, ticket, pull, status):
             f"{pull.url} merged on GitHub by {who} as {short}; the run is"
             " closed out as merged", source="human", trigger="manual",
             actor="supervisor")
-        queued_merge = _active_queue_enqueue(conn, ticket.id) is not None
+        factory_merge = _factory_merge_matches(
+            conn, ticket.id, run_id, pull, status.head_sha)
         store.release(conn, run_id, "merged", merge_sha=sha)
         store.set_question(conn, ticket.id, None)
         store.tickets.walk_ticket(conn, ticket.id, "merged")
-    if queued_merge:
+    if factory_merge:
         from holophyte.loop.follow_ups import settle_linked
         settle_linked(conn, run_id)
     mirror_push(conn, ticket.id, provider)
@@ -643,9 +720,12 @@ def _reject_pr(conn, run_id, pull, who, branch, sha):
         store.record_event(conn, run_id, "pull_request", reason)
         store.release(conn, run_id, "rejected", reason)
         ticket_id = store.read.run_snapshot(conn, run_id).ticketId
-        if _active_queue_enqueue(conn, ticket_id) is not None:
+        active = _active_factory_merge(conn, ticket_id)
+        if active is not None:
+            clear_kind = ("pr_merge_cleared" if active[5] == "direct"
+                          else "merge_queue_left")
             store.record_event(
-                conn, run_id, "merge_queue_left",
+                conn, run_id, clear_kind,
                 f"{pull.url} closed unmerged", level="detail",
                 payload=json.dumps({"pr_url": pull.url}))
         store.walk_ticket(conn, ticket_id, "blocked_on_operator")

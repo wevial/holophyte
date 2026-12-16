@@ -360,7 +360,22 @@ def _queue_mutation(target, pull, mutation, variables):
 
 
 def land_through_queue(target, conn, run_id, pull, sha):
-    since = enqueue_pull_request(target, pull, sha)
+    if conn is not None and run_id is not None:
+        store.record_event(
+            conn, run_id, "pr_merge_requested",
+            f"requesting merge queue enqueue of {pull.url} at {sha[:12]}",
+            level="detail",
+            payload=json.dumps({"pr_url": pull.url, "sha": sha,
+                                "mode": "queue"}))
+    try:
+        since = enqueue_pull_request(target, pull, sha)
+    except github.MergeRefused:
+        if conn is not None and run_id is not None:
+            store.record_event(
+                conn, run_id, "pr_merge_cleared",
+                f"{pull.url} enqueue refused by GitHub", level="detail",
+                payload=json.dumps({"pr_url": pull.url}))
+        raise
     if conn is not None and run_id is not None:
         store.record_event(conn, run_id, "merge_queue",
                            f"added {pull.url} to the merge queue at {sha[:12]}")

@@ -230,10 +230,13 @@ def _gone(conn, ticket, row, now, out, ask_ms):
 def _abortable(conn, run_id):
     if run_id is None or abort_requested(conn, run_id):
         return None
-    (phase,) = conn.execute("SELECT phase FROM runs WHERE id = ?",
-                            (run_id,)).fetchone()
+    phase, merge_sha = conn.execute(
+        "SELECT phase, mergeSha FROM runs WHERE id = ?",
+        (run_id,)).fetchone()
     # A run parked on its pull request is reconcile's _close_canceled() to end.
-    return None if phase in store.PARKED_PHASES else run_id
+    if phase in store.PARKED_PHASES or phase == "merging" or merge_sha is not None:
+        return None
+    return run_id
 
 
 def _abort_canceled(target, conn, board, ticket, run_id, out):

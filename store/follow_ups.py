@@ -272,12 +272,57 @@ def _check_addressable(conn, follow_up_id, by, is_ticket, *,
     return row
 
 
+_KNOWN_OPEN_BOARD_STATES = frozenset(
+    {"Todo", "In Progress", "Backlog", "Ready", "Triage"})
+_FACTORY_MERGE_ACTIVE = frozenset({"pr_merge_requested", "merge_queue_enqueued"})
+
+
+def _active_factory_merge(conn, ticket_id):
+    row = conn.execute(
+        "SELECT e.id, e.kind, e.runId, e.payload, r.prUrl FROM runEvents e"
+        " JOIN runs r ON r.id = e.runId"
+        " WHERE r.ticketId = ?"
+        " AND e.kind IN ('pr_merge_requested', 'merge_queue_enqueued',"
+        "                'merge_queue_left', 'pr_merge_cleared')"
+        " AND COALESCE(r.outcome, '') != 'merged'"
+        " ORDER BY e.id DESC LIMIT 1",
+        (ticket_id,)).fetchone()
+    if row is None or row[1] not in _FACTORY_MERGE_ACTIVE:
+        return None
+    event_id, kind, run_id, payload, pr_url = row
+    data = {}
+    if payload:
+        try:
+            parsed = json.loads(payload)
+            if isinstance(parsed, dict):
+                data = parsed
+        except ValueError:
+            pass
+    mode = ("queue" if kind == "merge_queue_enqueued"
+            else data.get("mode") or "queue")
+    return (event_id, kind, run_id, data.get("pr_url") or pr_url,
+            data.get("sha"), mode)
+
+
+def _closed_ticket_state(status, column, board_state, state_type, merged_run):
+    if (status == "merged" or merged_run or state_type == "completed"
+            or (state_type is None and board_state == "Done")):
+        return "merged"
+    if (column == "canceled" or state_type == "canceled"
+            or (state_type is None
+                and board_state in ("Canceled", "Cancelled", "Duplicate"))):
+        return "canceled"
+    return "abandoned" if status == "abandoned" else None
+
+
 def _ticket_state_type_sql(conn):
     columns = {col[1] for col in conn.execute("PRAGMA table_info(tickets)")}
     return "t.boardStateType" if "boardStateType" in columns else "NULL"
 
 
-def _check_linkable(conn, follow_up_id, key):
+def _check_linkable(conn, follow_up_id, key, *,
+                    allow_unverified_board_state=False,
+                    resolved_board_state=None):
     row, state, _, _ = _fetch_follow_up(conn, follow_up_id)
     if state not in _LINKABLE_STATES:
         raise AddressRefused(
@@ -301,18 +346,41 @@ def _check_linkable(conn, follow_up_id, key):
     if ticket is None:
         raise ValueError(f"{key!r} is not a ticket of this project")
     ticket_id, status, column, board_state, state_type, merged_run = ticket
-    closed = ("merged" if status == "merged" or merged_run
-              or state_type == "completed"
-              or (state_type is None and board_state == "Done")
-              else "canceled" if column == "canceled"
-              or state_type == "canceled"
-              or (state_type is None
-                  and board_state in ("Canceled", "Cancelled", "Duplicate"))
-              else "abandoned" if status == "abandoned" else None)
+    effective_type = (
+        state_type if state_type is not None
+        else resolved_board_state[1]
+        if (resolved_board_state is not None
+            and resolved_board_state[0] == board_state)
+        else None)
+    closed = _closed_ticket_state(
+        status, column, board_state, effective_type, merged_run)
     if closed is not None:
         raise AddressRefused(
             f"{key} is {closed}; link an open ticket instead", closed)
+    if (effective_type is None and board_state is not None
+            and board_state not in _KNOWN_OPEN_BOARD_STATES
+            and not allow_unverified_board_state):
+        raise AddressRefused(
+            f"{key} has unverified board state {board_state!r};"
+            " resolve its board state before linking", "unknown")
     return row, ticket_id
+
+
+def _link_preflight(conn, follow_up_id, key, *, live_board=False):
+    row, ticket_id = _check_linkable(
+        conn, follow_up_id, key, allow_unverified_board_state=live_board)
+    state_type_sql = _ticket_state_type_sql(conn)
+    board_state, state_type = conn.execute(
+        f"SELECT t.boardState, {state_type_sql} FROM tickets t WHERE t.id = ?",
+        (ticket_id,)).fetchone()
+    ambiguous = (
+        board_state
+        if (live_board and state_type is None and board_state is not None
+            and board_state not in _KNOWN_OPEN_BOARD_STATES)
+        else None)
+    active = _active_factory_merge(conn, ticket_id)
+    merge_pr = None if active is None else active[3]
+    return row, ticket_id, ambiguous, merge_pr
 
 
 def _check_unlinkable(conn, follow_up_id):
@@ -349,11 +417,14 @@ def address_follow_up(conn, follow_up_id, by, note=None, now=None, *,
     return WindowFollowUp(*row[:12], state="addressed", addressed_by=by)
 
 
-def link_follow_up(conn, follow_up_id, key, note=None, now=None):
+def link_follow_up(conn, follow_up_id, key, note=None, now=None, *,
+                   resolved_board_state=None):
     clean_note = _validate_link_inputs(follow_up_id, key, note)
     now = _now(now)
     with _transaction(conn):
-        row, ticket_id = _check_linkable(conn, follow_up_id, key)
+        row, ticket_id = _check_linkable(
+            conn, follow_up_id, key,
+            resolved_board_state=resolved_board_state)
         _record_follow_up_event(
             conn, row[1], follow_up_id, row[3], row[12],
             "follow_up_linked", f"linked to {key}", now,

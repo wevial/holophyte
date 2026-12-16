@@ -8,7 +8,6 @@ import io
 import sqlite3
 import sys
 import threading
-import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -28,6 +27,8 @@ from follow_up_fixture import (  # noqa: E402
     LoopRuns,
     NativeProject,
     Recording,
+    WithdrawnLinear,
+    event_at_under_lock,
     events,
 )
 from loop_fixture import VALID_BODY, LoopFixture  # noqa: E402
@@ -42,7 +43,6 @@ from holophyte.agents.fix_session import fix_turn  # noqa: E402
 from holophyte.board.native_board import NativeBoard  # noqa: E402
 from holophyte.board.projection import release_run  # noqa: E402
 from holophyte.config.project import state_dir  # noqa: E402
-from holophyte.holo import cli as holo_cli  # noqa: E402
 from holophyte.loop import dispatch  # noqa: E402
 from holophyte.loop.follow_ups import capture, settle  # noqa: E402
 from holophyte.loop.runs import open_store  # noqa: E402
@@ -561,66 +561,24 @@ class LinearMergeTests(LoopRuns):
 
     def test_linear_mirrored_ticket_links_and_settles_on_loop_merge(self):
         from loop_fixture import StubProvider, a_task
-        self.configure('[board]\nproject_id = "project-under-test"\n'
-                       'team = "team-under-test"\n')
-        board, task = Recording(key="KO-901"), a_task(2)
-        out = self.merge(board, Commit("origin"), REQUEST_CHANGES,
-                         Commit(FIX), APPROVE)
-        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)],
-                         out)
-        [(ledger_id,)] = self.read(
-            "SELECT id FROM followUps WHERE kind = 'guardrail'")
-        [(project_id,)] = self.read("SELECT id FROM projects")
-        with closing(open_store(self.project)) as conn:
-            store.tickets.mirror_ticket(
-                conn, project_id, linear_issue_id=task["issue_id"],
-                linear_identifier=task["id"], title=task["title"])
-        err_s = io.StringIO()
-        with patch.object(sys, "stdout", io.StringIO()), \
-                patch.object(sys, "stderr", err_s):
-            code = holo_cli.main(["finding", "link", str(ledger_id),
-                                  task["id"], "-p", str(self.target)])
-        self.assertEqual(code, 0, err_s.getvalue())
-        with closing(open_store(self.project)) as conn:
-            row = next(r for r in store.follow_ups.follow_ups_since(conn, 0)
-                       if r.id == ledger_id)
+        task = a_task(2)
+        board, _, ledger_id = self._seed_linear_link(
+            task["id"], task["issue_id"], FIX)
+        row = self._linear_follow_up(ledger_id)
         self.assertEqual((row.state, row.being_fixed_by),
                          ("being_fixed", task["id"]))
         with patch("holophyte.loop.merge_gate._begin_native_merge",
                    side_effect=AssertionError("native stop guard ran")):
             out = self.merge(board, Commit("linear fix"), APPROVE,
                              provider=StubProvider(task))
-        with closing(open_store(self.project)) as conn:
-            row = next(r for r in store.follow_ups.follow_ups_since(conn, 0)
-                       if r.id == ledger_id)
+        row = self._linear_follow_up(ledger_id)
         self.assertEqual((row.state, row.addressed_by, row.being_fixed_by),
                          ("addressed", task["id"], None), out)
-
-    def _seed_linear_link(self, task_id, issue_id):
-        self.configure('[board]\nproject_id = "project-under-test"\n'
-                       'team = "team-under-test"\n')
-        board = Recording(key="KO-901")
-        self.merge(board, Commit("origin"), REQUEST_CHANGES, Commit(FIX),
-                   APPROVE)
-        [(ledger_id,)] = self.read(
-            "SELECT id FROM followUps WHERE kind = 'guardrail'")
-        [(project_id,)] = self.read("SELECT id FROM projects")
-        with closing(open_store(self.project)) as conn:
-            store.tickets.mirror_ticket(
-                conn, project_id, linear_issue_id=issue_id,
-                linear_identifier=task_id, title="Linear fix")
-        err_s = io.StringIO()
-        with patch.object(sys, "stdout", io.StringIO()), \
-                patch.object(sys, "stderr", err_s):
-            code = holo_cli.main(["finding", "link", str(ledger_id),
-                                  task_id, "-p", str(self.target)])
-        self.assertEqual(code, 0, err_s.getvalue())
-        return board, project_id, ledger_id
 
     def test_linear_key_rename_still_settles_linked_finding_on_merge(self):
         from loop_fixture import StubProvider, a_task
         board, project_id, ledger_id = self._seed_linear_link(
-            "KO-132", "issue-rename")
+            "KO-132", "issue-rename", FIX)
         renamed = dict(a_task(7), id="NEW-7", issue_id="issue-rename")
         with closing(open_store(self.project)) as conn:
             store.tickets.mirror_ticket(
@@ -638,7 +596,7 @@ class LinearMergeTests(LoopRuns):
     def test_linear_reconcile_cancellation_unlinks_linked_finding(self):
         from holophyte.host import reconcile
         _, project_id, ledger_id = self._seed_linear_link(
-            "KO-132", "issue-cancel")
+            "KO-132", "issue-cancel", FIX)
 
         class CanceledLinear:
             def fetch_task(self, identifier):
@@ -664,17 +622,8 @@ class LinearMergeTests(LoopRuns):
         from holophyte.host import reconcile
         from holophyte.pr import pr_status
         _, project_id, ledger_id = self._seed_linear_link(
-            "KO-132", "issue-park-cancel")
+            "KO-132", "issue-park-cancel", FIX)
         self._park_linear_pr(project_id, "KO-132", "issue-park-cancel", "a" * 40)
-
-        class WithdrawnLinear(Recording):
-            def fetch_task(self, identifier):
-                return {"id": identifier, "board_state": "Withdrawn",
-                        "board_state_type": "canceled", "column": "canceled"}
-
-            def closed_identifiers(self, identifiers):
-                return {i: "canceled" for i in identifiers}
-
         board, reads = WithdrawnLinear(), []
         def fake_status(target, pull):
             reads.append(pull.url)
@@ -707,6 +656,48 @@ class LinearMergeTests(LoopRuns):
         row = self._linear_follow_up(ledger_id)
         self.assertEqual((row.state, row.being_fixed_by),
                          ("being_fixed", "KO-133"))
+
+    def test_linear_cancel_keeps_queued_pr_and_link_until_github_lands(self):
+        from holophyte.host import reconcile
+        from holophyte.pr import pr_status
+        _, project_id, ledger_id = self._seed_linear_link(
+            "KO-134", "issue-queued-cancel", FIX)
+        self._park_linear_pr(project_id, "KO-134", "issue-queued-cancel",
+                             "a" * 40, queued=True)
+        board, reads = WithdrawnLinear(), []
+        queued = pr_status.PullStatus(
+            merged=False, closed=False, in_merge_queue=True)
+        with closing(open_store(self.project)) as conn, \
+                patch.object(pr_status, "pull_status",
+                             side_effect=lambda _t, p: (reads.append(p.url),
+                                                        queued)[1]), \
+                patch("sys.stdout", io.StringIO()):
+            reconcile._reconcile_mirror(conn, project_id, board, self.project)
+        self.assertEqual(reads, [URL])
+        self.assertEqual(
+            self.read("SELECT status, boardStateType FROM tickets"
+                      " WHERE linearIdentifier = 'KO-134'"),
+            [("blocked_on_operator", "canceled")])
+        self.assertEqual(self._linear_follow_up(ledger_id).state, "being_fixed")
+
+        merged = pr_status.PullStatus(
+            merged=True, closed=True, merge_sha="d" * 40, merged_by="octocat")
+        with closing(open_store(self.project)) as conn, \
+                patch.object(pr_status, "pull_status",
+                             side_effect=lambda _t, p: (reads.append(p.url),
+                                                        merged)[1]), \
+                patch("holophyte.babysit.queue_eject.unlabel_ended_run"), \
+                patch("sys.stdout", io.StringIO()):
+            reconcile._reconcile_at_startup(
+                self.project, conn, project_id, board)
+        self.assertEqual(len(reads), 2)
+        self.assertEqual(
+            self.read("SELECT status FROM tickets"
+                      " WHERE linearIdentifier = 'KO-134'"),
+            [("merged",)])
+        row = self._linear_follow_up(ledger_id)
+        self.assertEqual((row.state, row.addressed_by, row.being_fixed_by),
+                         ("addressed", "KO-134", None))
 
 
 class AddressFollowUpTests(FollowUpCliCase):
@@ -823,42 +814,12 @@ class AddressFollowUpTests(FollowUpCliCase):
                                  before_bytes)
 
     def test_refusals_do_not_adopt_legacy_state_layout(self):
-        legacy_target = self.target.parent / "legacy-repo"
-        legacy_target.mkdir()
-        legacy_dir = self.target.parent / "legacy-repo.holophyte"
-        legacy_dir.mkdir()
-        (legacy_dir / "config.toml").write_text(NATIVE)
-        legacy_db = legacy_dir / "store.db"
-        conn = store.open(str(legacy_db))
-        self.addCleanup(conn.close)
-        store.init(conn)
-        project_id = store.tickets.ensure_project(
-            conn, "native:NAT", legacy_target)
-        key = store.board.file_ticket(conn, project_id, "NAT", VALID_BODY)
-        fix_key = store.board.file_ticket(conn, project_id, "NAT", VALID_BODY)
-        ticket = store.read.ticket_by_identifier(conn, key)
-        run_id = store.claim(conn, project_id, ticket.id)
-        ledger_id = store.follow_ups.record_follow_up(
-            conn, run_id, "f" * 40, "guardrail", True, "Keep legacy untouched",
-            fingerprint="legacy-ledger", now=1001)
-        store.follow_ups.settle_ledger(conn, ledger_id, now=2001)
-        filed_id = store.follow_ups.record_follow_up(
-            conn, run_id, "f" * 40, "feature", True, "Already filed",
-            fingerprint="legacy-filed", now=1002)
-        store.follow_ups.settle_filed(conn, filed_id, "NAT-90", now=2002)
+        (legacy_target, legacy_dir, legacy_db, conn,
+         fix_key, ledger_id, filed_id) = self._seed_legacy_store()
         before = list(conn.iterdump())
         current_dir = state_dir(legacy_target)
         self.assertFalse(current_dir.exists())
         self.assertTrue((legacy_dir / "store.db-wal").exists())
-
-        def run_legacy(*argv):
-            out, err = io.StringIO(), io.StringIO()
-            with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
-                try:
-                    code = holo_cli.main([*argv, "-p", str(legacy_target)])
-                except SystemExit as stop:
-                    code = stop.code if isinstance(stop.code, int) else 1
-            return code, out.getvalue(), err.getvalue()
 
         for argv, expected in (
                 (("finding", "address", str(ledger_id), "--by", "bad-ref"), 2),
@@ -866,7 +827,7 @@ class AddressFollowUpTests(FollowUpCliCase):
                 (("finding", "address", "9999", "--by", fix_key), 1),
                 (("finding", "address", str(filed_id), "--by", fix_key), 1)):
             with self.subTest(argv=argv):
-                code, _, _ = run_legacy(*argv)
+                code, _, _ = self._run_holo_project(*argv, target=legacy_target)
                 self.assertEqual(code, expected)
                 self.assertTrue(legacy_db.exists())
                 self.assertTrue((legacy_dir / "store.db-wal").exists())
@@ -876,8 +837,9 @@ class AddressFollowUpTests(FollowUpCliCase):
         self.assertEqual(list(conn.iterdump()), before)
         conn.close()
 
-        code, out, err = run_legacy(
-            "finding", "address", str(ledger_id), "--by", fix_key)
+        code, out, err = self._run_holo_project(
+            "finding", "address", str(ledger_id), "--by", fix_key,
+            target=legacy_target)
         self.assertEqual(code, 0, err)
         self.assertIn(fix_key, out)
         self.assertFalse(legacy_db.exists())
@@ -1261,10 +1223,13 @@ class LinkFollowUpTests(FollowUpCliCase):
         self._assert_state(ledger_id, "being_fixed", being_fixed_by=pr_key)
 
     def test_pr_merge_queue_poll_refuses_cancel_and_allows_link(self):
+        from holophyte.pr import pr_status
         fix_key, ledger_id, late_id, rev = self._linked_pair("PR merge queue")
         merge_sha, probed = "d" * 40, []
         polls = iter([self._q_resp(queued=True),
                       self._q_resp(merged=True, oid=merge_sha)])
+        still_queued = pr_status.PullStatus(
+            merged=False, closed=False, in_merge_queue=True)
         def snap():
             return tuple(self.read(sql) for sql in (
                 "SELECT id, status, boardColumn, revision FROM tickets",
@@ -1273,8 +1238,10 @@ class LinkFollowUpTests(FollowUpCliCase):
 
         def probe(_seconds):
             before = snap()
-            cancel, link = self._probe_cancel_and_link(
-                fix_key, rev, late_id, "queue cancel")
+            with patch.object(pr_status, "pull_status",
+                              return_value=still_queued):
+                cancel, link = self._probe_cancel_and_link(
+                    fix_key, rev, late_id, "queue cancel")
             probed.append((cancel, link, before, snap()))
 
         landed = self._merge_queued(
@@ -1310,11 +1277,11 @@ class LinkFollowUpTests(FollowUpCliCase):
             merged=False, closed=False, in_merge_queue=True)
         with patch.object(pr_status, "pull_status", return_value=still_queued):
             cancel = self._run_cancel(fix_key, rev, "cancel while queued")
-        self.assertEqual(cancel[0], 1, cancel[1])
-        self.assertIn("merge queue", cancel[1])
-        self.assertEqual(list(self.conn.iterdump()), before)
-        self.assertEqual(
-            self.run_holo("finding", "link", str(late_id), fix_key)[0], 0)
+            self.assertEqual(cancel[0], 1, cancel[1])
+            self.assertIn("merge queue", cancel[1])
+            self.assertEqual(list(self.conn.iterdump()), before)
+            self.assertEqual(
+                self.run_holo("finding", "link", str(late_id), fix_key)[0], 0)
         self._reconcile_pr(fix_key, "e" * 40)
         self._assert_state(ledger_id, "addressed", addressed_by=fix_key)
         self._assert_state(late_id, "addressed", addressed_by=fix_key)
@@ -1337,7 +1304,7 @@ class LinkFollowUpTests(FollowUpCliCase):
     def test_queue_timeout_ejection_allows_immediate_cancel_without_reconcile(self):
         from holophyte.pr import pr_status
         self._finish_origin()
-        fix_key, ledger_id, _, rev = self._linked_pair("Queue timeout ejected")
+        fix_key, ledger_id, late_id, rev = self._linked_pair("Queue timeout ejected")
         ticks = iter([0.0, 9999.0])
         self._merge_queued(
             fix_key, "pr-timeout-eject",
@@ -1348,10 +1315,14 @@ class LinkFollowUpTests(FollowUpCliCase):
             merged=True, closed=True, merge_sha="4" * 40, merged_by="octocat")
         with patch.object(pr_status, "pull_status", return_value=merged):
             refused = self._run_cancel(fix_key, rev, "already merged")
+            link = self.run_holo("finding", "link", str(late_id), fix_key)
         self.assertEqual(refused[0], 1, refused[1])
         self.assertIn("already merged", refused[1])
+        self.assertNotEqual(link[0], 0)
+        self.assertIn("merged", link[2])
         self.assertEqual(list(self.conn.iterdump()), before)
         self._assert_state(ledger_id, "being_fixed", being_fixed_by=fix_key)
+        self._assert_state(late_id, "ledger")
         reads = []
         def ejected(target, pull):
             reads.append(pull.url)
@@ -1426,6 +1397,53 @@ class LinkFollowUpTests(FollowUpCliCase):
         self.run_loop(board=self.board)
         self._assert_state(retry_ledger, "addressed", addressed_by=retry_key)
 
+    def test_lost_direct_merge_and_enqueue_502_preserve_guard_and_settle(self):
+        from holophyte.pr import pr_status
+        self._finish_origin()
+        dir_key, dir_ledger, late_id, dir_rev = self._linked_pair("Direct 502")
+        self._fail_pr_merge_on_502(dir_key, "pr-direct-502", queued=False)
+        before = list(self.conn.iterdump())
+        merged = pr_status.PullStatus(
+            merged=True, closed=True, merge_sha="5" * 40, merged_by="octocat")
+        with patch.object(pr_status, "pull_status", return_value=merged):
+            cancel, link = self._probe_cancel_and_link(
+                dir_key, dir_rev, late_id, "cancel direct 502")
+        self._assert_probe_refused(cancel, link, "already merged", "merged")
+        self.assertEqual(list(self.conn.iterdump()), before)
+        self._reconcile_pulls(merged)
+        self.assertEqual(self._ticket_run(dir_key, "t.status, r.outcome"),
+                         ("merged", "failed"))
+        self._assert_settled_pair(dir_ledger, late_id, dir_key)
+
+        enq_key, enq_ledger, _, enq_rev = self._linked_pair("Enqueue 502")
+        self._fail_pr_merge_on_502(
+            enq_key, "pr-enqueue-502", queued=True, fail_enqueue=True)
+        before = list(self.conn.iterdump())
+        still_queued = pr_status.PullStatus(
+            merged=False, closed=False, in_merge_queue=True)
+        with patch.object(pr_status, "pull_status", return_value=still_queued):
+            cancel = self._run_cancel(enq_key, enq_rev, "cancel enqueue 502")
+        self.assertEqual(cancel[0], 1, cancel[1])
+        self.assertIn("merge queue", cancel[1])
+        self.assertEqual(list(self.conn.iterdump()), before)
+        self._assert_state(enq_ledger, "being_fixed", being_fixed_by=enq_key)
+        self._reconcile_pulls(pr_status.PullStatus(
+            merged=True, closed=True, merge_sha="6" * 40, merged_by="octocat"))
+        self._assert_state(enq_ledger, "addressed", addressed_by=enq_key)
+
+        retry_key, retry_ledger = self._link_ledger("Direct 502 retry")
+        self._fail_pr_merge_on_502(retry_key, "pr-direct-502-retry", queued=False)
+        with patch.object(
+                store.follow_ups, "settle_linked_follow_ups",
+                side_effect=sqlite3.OperationalError("database is locked")):
+            self._reconcile_pulls(pr_status.PullStatus(
+                merged=True, closed=True, merge_sha="7" * 40,
+                merged_by="octocat"))
+        self._assert_state(retry_ledger, "being_fixed",
+                           being_fixed_by=retry_key)
+        self.run_loop(board=self.board)
+        self._assert_state(retry_ledger, "addressed", addressed_by=retry_key)
+
     def test_follow_up_events_capture_default_timestamp_before_writer_lock(self):
         fu = store.follow_ups
         fix_key, cancel_key = self.file_ticket(), self.file_ticket()
@@ -1437,8 +1455,6 @@ class LinkFollowUpTests(FollowUpCliCase):
         f3 = self.add_follow_up("guardrail", "Lock cancel", settle_as="ledger")
         fu.link_follow_up(self.conn, f2, fix_key)
         fu.link_follow_up(self.conn, f3, cancel_key)
-        locker = store.open(str(self.project.store_path))
-        self.addCleanup(locker.close)
         for kind, row_id, fn, args in (
                 ("follow_up_linked", f1, fu.link_follow_up, (f1, fix_key)),
                 ("follow_up_unlinked", f1, fu.unlink_follow_up, (f1,)),
@@ -1447,28 +1463,9 @@ class LinkFollowUpTests(FollowUpCliCase):
                 ("follow_up_unlinked", f3, fu.unlink_ticket_follow_ups,
                  (self.project_id, cancel_key))):
             with self.subTest(kind=kind, row_id=row_id):
-                locker.execute("BEGIN IMMEDIATE")
-                started, called, err = threading.Event(), [], []
-                def run_action(f=fn, a=args, s=started, ts=called, e=err):
-                    ts.append(int(time.time() * 1000))
-                    s.set()
-                    try:
-                        f(self.conn, *a)
-                    except BaseException as exc:
-                        e.append(exc)
-                worker = threading.Thread(target=run_action)
-                worker.start()
-                self.assertTrue(started.wait(5))
-                time.sleep(0.15)
-                released = int(time.time() * 1000)
-                locker.commit()
-                worker.join(5)
-                self.assertFalse(err, err)
-                [(at,)] = self.conn.execute(
-                    "SELECT at FROM runEvents WHERE kind = ?"
-                    " AND json_extract(payload, '$.id') = ? ORDER BY id DESC LIMIT 1",
-                    (kind, row_id)).fetchall()
-                self.assertTrue(called[0] <= at < released)
+                called, at, released = event_at_under_lock(
+                    self.project.store_path, self.conn, kind, row_id, fn, args)
+                self.assertTrue(called <= at < released)
 
     def test_link_on_v75_store_refuses_unknown_untouched_and_migrates_valid(self):
         fix_key = self.file_ticket()

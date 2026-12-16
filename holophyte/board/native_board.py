@@ -8,6 +8,7 @@ from pathlib import Path
 
 import store
 import store.board
+import store.follow_ups
 import store.tickets
 from holophyte.board.provider import GONE, parse_body, refuse_parent
 from store.read import claimable, open_readonly
@@ -214,28 +215,10 @@ def _queued_pr_event(conn, project_id, identifier, expected_revision):
         (ticket_id,)).fetchone()
     if blocked is not None:
         return None
-    row = conn.execute(
-        "SELECT e.id, e.kind, e.payload, r.prUrl FROM runEvents e"
-        " JOIN runs r ON r.id = e.runId"
-        " WHERE r.ticketId = ?"
-        " AND e.kind IN ('merge_queue_enqueued', 'merge_queue_left')"
-        " AND COALESCE(r.outcome, '') != 'merged'"
-        " ORDER BY e.id DESC LIMIT 1",
-        (ticket_id,)).fetchone()
-    if row is None or row[1] != "merge_queue_enqueued":
+    active = store.follow_ups._active_factory_merge(conn, ticket_id)
+    if active is None:
         return None
-    return row[0], _queued_pr_url(row[2], row[3])
-
-
-def _queued_pr_url(payload, fallback):
-    if payload:
-        try:
-            data = json.loads(payload)
-            if isinstance(data, dict) and data.get("pr_url"):
-                return data["pr_url"]
-        except ValueError:
-            pass
-    return fallback
+    return active[0], active[3], active[5]
 
 
 def check_cancel_queue(project, conn, project_id, identifier,
@@ -243,7 +226,7 @@ def check_cancel_queue(project, conn, project_id, identifier,
     queued = _queued_pr_event(conn, project_id, identifier, expected_revision)
     if queued is None:
         return None
-    event_id, pr_url = queued
+    event_id, pr_url, mode = queued
     from holophyte.pr import pr_status
     pull = pr_status.parse_pr_url(pr_url)
     if pull is None:
@@ -256,10 +239,14 @@ def check_cancel_queue(project, conn, project_id, identifier,
         raise store.board.FilingRefused([
             f"{identifier}'s pull request {pull.url} already merged on GitHub"
             " and cannot be canceled; nothing changed"])
+    if mode == "direct" and status.in_merge_queue is not True:
+        why = ("closed unmerged" if status.closed
+               else "not merged on GitHub")
+        return event_id, pull.url, why, "pr_merge_cleared"
     if status.closed or status.in_merge_queue is False:
         why = ("closed unmerged" if status.closed
                else "no longer in the merge queue")
-        return event_id, pull.url, why
+        return event_id, pull.url, why, "merge_queue_left"
     return None
 
 

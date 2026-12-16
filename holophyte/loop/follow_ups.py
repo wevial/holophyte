@@ -304,7 +304,8 @@ _LATEST_QUEUE_EVENT = (
     "SELECT e.kind FROM runEvents e"
     " JOIN runs er ON er.id = e.runId"
     " WHERE er.ticketId = t.id"
-    " AND e.kind IN ('merge_queue_enqueued', 'merge_queue_left')"
+    " AND e.kind IN ('pr_merge_requested', 'merge_queue_enqueued',"
+    "                'merge_queue_left', 'pr_merge_cleared')"
     " AND NOT EXISTS (SELECT 1 FROM runEvents rv"
     "                 WHERE rv.runId = er.id AND rv.kind = 'reverted')"
     " ORDER BY e.id DESC LIMIT 1")
@@ -330,9 +331,11 @@ def retry_unsettled_linked(conn, project_id):
         "       AND (r.prUrl IS NULL"
         "            OR EXISTS (SELECT 1 FROM runEvents e"
         "                       WHERE e.runId = r.id AND e.kind = ?)"
-        f"           OR ({_LATEST_QUEUE_EVENT}) = 'merge_queue_enqueued'))"
+        f"           OR ({_LATEST_QUEUE_EVENT}) IN ('pr_merge_requested',"
+        "                                           'merge_queue_enqueued')))"
         "      OR (t.status = 'merged' AND r.id = t.lastRunId"
-        f"         AND ({_LATEST_QUEUE_EVENT}) = 'merge_queue_enqueued'))"
+        f"         AND ({_LATEST_QUEUE_EVENT}) IN ('pr_merge_requested',"
+        "                                          'merge_queue_enqueued')))"
         " ORDER BY r.id",
         (project_id, *sorted(linked_keys), LINKED_SETTLE_FAILED))]
     return [run_id for run_id in runs if settle_linked(conn, run_id)]

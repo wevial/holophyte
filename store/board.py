@@ -10,7 +10,7 @@ from holophyte.tickets import ticket_criteria, ticket_template
 from holophyte.tickets.ticket_depends import rewrite_depends
 
 from . import RevisionMoved, record_event
-from .follow_ups import unlink_ticket_follow_ups
+from .follow_ups import _active_factory_merge, unlink_ticket_follow_ups
 from .notes import record_note
 from .operate import abort, record_intervention, release
 from .revisions import record_board_fields
@@ -456,24 +456,21 @@ def _refuse_merged_park(conn, ticket_id, identifier, now=None,
             else "is merging on main and cannot be canceled" if pr_url is None
             else "is merging its pull request and cannot be canceled")
         raise FilingRefused([f"{identifier}'s run {run_id} {reason}; nothing changed"])
-    queued = conn.execute(
-        "SELECT e.id, e.kind, e.runId FROM runEvents e"
-        " JOIN runs r ON r.id = e.runId"
-        " WHERE r.ticketId = ?"
-        " AND e.kind IN ('merge_queue_enqueued', 'merge_queue_left')"
-        " AND COALESCE(r.outcome, '') != 'merged'"
-        " ORDER BY e.id DESC LIMIT 1",
-        (ticket_id,)).fetchone()
-    if queued is not None and queued[1] == "merge_queue_enqueued":
-        if cleared_queue is not None and cleared_queue[0] == queued[0]:
-            _, pr_url, why = cleared_queue
+    active = _active_factory_merge(conn, ticket_id)
+    if active is not None:
+        event_id, kind, queued_run, _, _, mode = active
+        if cleared_queue is not None and cleared_queue[0] == event_id:
+            _, pr_url, why, clear_kind = cleared_queue
             record_event(
-                conn, queued[2], "merge_queue_left",
+                conn, queued_run, clear_kind,
                 f"{pr_url} {why}", level="detail", now=now,
                 payload=json.dumps({"pr_url": pr_url}))
         else:
+            what = ("is in the merge queue"
+                    if kind == "merge_queue_enqueued" or mode == "queue"
+                    else "has an unresolved merge request")
             raise FilingRefused([
-                f"{identifier}'s run {queued[2]} is in the merge queue and"
+                f"{identifier}'s run {queued_run} {what} and"
                 " cannot be canceled; nothing changed"])
 
 

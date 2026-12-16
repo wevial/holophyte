@@ -5,12 +5,20 @@ import json
 import os
 import sqlite3
 import sys
+import threading
+import time
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fake_agent import FakeAgent, no_agent_processes  # noqa: E402
+from fake_agent import (  # noqa: E402
+    APPROVE,
+    REQUEST_CHANGES,
+    Commit,
+    FakeAgent,
+    no_agent_processes,
+)
 from loop_fixture import VALID_BODY, LoopFixture  # noqa: E402
 
 import holophyte.cli.entry  # noqa: E402
@@ -56,6 +64,46 @@ class Recording(LinearBoard):
         return self.key
 
 
+class WithdrawnLinear(Recording):
+    def fetch_task(self, identifier):
+        return {"id": identifier, "board_state": "Withdrawn",
+                "board_state_type": "canceled", "column": "canceled"}
+
+    def closed_identifiers(self, identifiers):
+        return {i: "canceled" for i in identifiers}
+
+
+def event_at_under_lock(store_path, conn, kind, row_id, fn, args):
+    locker = store.open(str(store_path))
+    try:
+        locker.execute("BEGIN IMMEDIATE")
+        started, called, err = threading.Event(), [], []
+
+        def run_action():
+            called.append(int(time.time() * 1000))
+            started.set()
+            try:
+                fn(conn, *args)
+            except BaseException as exc:
+                err.append(exc)
+
+        worker = threading.Thread(target=run_action)
+        worker.start()
+        assert started.wait(5)
+        time.sleep(0.15)
+        released = int(time.time() * 1000)
+        locker.commit()
+        worker.join(5)
+        assert not err, err
+        [(at,)] = conn.execute(
+            "SELECT at FROM runEvents WHERE kind = ?"
+            " AND json_extract(payload, '$.id') = ? ORDER BY id DESC LIMIT 1",
+            (kind, row_id)).fetchall()
+        return called[0], at, released
+    finally:
+        locker.close()
+
+
 class LoopRuns(LoopFixture):
     def run_loop(self, *script, board=None):
         fake = FakeAgent(*script)
@@ -78,8 +126,52 @@ class LoopRuns(LoopFixture):
             return next(r for r in store.follow_ups.follow_ups_since(conn, 0)
                         if r.id == ledger_id)
 
+    def _seed_linear_link(self, task_id, issue_id, fix_commit):
+        self.configure('[board]\nproject_id = "project-under-test"\n'
+                       'team = "team-under-test"\n')
+        board = Recording(key="KO-901")
+        self.merge(board, Commit("origin"), REQUEST_CHANGES,
+                   Commit(fix_commit), APPROVE)
+        [(ledger_id,)] = self.read(
+            "SELECT id FROM followUps WHERE kind = 'guardrail'")
+        [(project_id,)] = self.read("SELECT id FROM projects")
+        with closing(open_store(self.project)) as conn:
+            store.tickets.mirror_ticket(
+                conn, project_id, linear_issue_id=issue_id,
+                linear_identifier=task_id, title="Linear fix")
+        code, _, err = self._run_holo_project(
+            "finding", "link", str(ledger_id), task_id)
+        self.assertEqual(code, 0, err)
+        return board, project_id, ledger_id
+
+    def _seed_legacy_store(self):
+        legacy_target = self.target.parent / "legacy-repo"
+        legacy_target.mkdir()
+        legacy_dir = self.target.parent / "legacy-repo.holophyte"
+        legacy_dir.mkdir()
+        (legacy_dir / "config.toml").write_text(NATIVE)
+        legacy_db = legacy_dir / "store.db"
+        conn = store.open(str(legacy_db))
+        self.addCleanup(conn.close)
+        store.init(conn)
+        project_id = store.tickets.ensure_project(
+            conn, "native:NAT", legacy_target)
+        key = store.board.file_ticket(conn, project_id, "NAT", VALID_BODY)
+        fix_key = store.board.file_ticket(conn, project_id, "NAT", VALID_BODY)
+        ticket = store.read.ticket_by_identifier(conn, key)
+        run_id = store.claim(conn, project_id, ticket.id)
+        ledger_id = store.follow_ups.record_follow_up(
+            conn, run_id, "f" * 40, "guardrail", True, "Keep legacy untouched",
+            fingerprint="legacy-ledger", now=1001)
+        store.follow_ups.settle_ledger(conn, ledger_id, now=2001)
+        filed_id = store.follow_ups.record_follow_up(
+            conn, run_id, "f" * 40, "feature", True, "Already filed",
+            fingerprint="legacy-filed", now=1002)
+        store.follow_ups.settle_filed(conn, filed_id, "NAT-90", now=2002)
+        return legacy_target, legacy_dir, legacy_db, conn, fix_key, ledger_id, filed_id
+
     def _park_linear_pr(self, project_id, identifier, issue_id, sha,
-                        ledger_id=None):
+                        ledger_id=None, *, queued=False, board_state=None):
         with closing(open_store(self.project)) as conn:
             ticket = store.read.ticket_by_identifier(conn, identifier)
             ticket_id = (ticket.id if ticket is not None else
@@ -89,9 +181,16 @@ class LoopRuns(LoopFixture):
             store.tickets.walk_ticket(conn, ticket_id, "in_flight")
             run_id = store.claim(conn, project_id, ticket_id)
             advance_phase(conn, run_id, "merge_gate")
+            if queued:
+                store.record_event(
+                    conn, run_id, "merge_queue_enqueued",
+                    f"{URL} enqueued at {sha[:12]}", level="detail",
+                    payload=json.dumps({"pr_url": URL, "sha": sha}))
             store.park(conn, run_id, "awaiting_merge_approval",
                        "awaiting approval", pr_url=URL, candidate_sha=sha)
             store.tickets.transition(conn, ticket_id, "blocked_on_operator")
+            if board_state is not None:
+                store.set_board_state(conn, ticket_id, board_state)
         if ledger_id is not None:
             err = io.StringIO()
             with patch.object(sys, "stdout", io.StringIO()), \
@@ -100,6 +199,25 @@ class LoopRuns(LoopFixture):
                     "finding", "link", str(ledger_id), identifier,
                     "-p", str(self.target)])
             self.assertEqual(code, 0, err.getvalue())
+
+    def _run_holo_project(self, *argv, target=None):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+            try:
+                code = holo_cli.main(
+                    [*argv, "-p", str(self.target if target is None else target)])
+            except SystemExit as stop:
+                code = stop.code if isinstance(stop.code, int) else 1
+        return code, out.getvalue(), err.getvalue()
+
+    def _downgrade_project_v75(self):
+        with closing(open_store(self.project)) as conn:
+            conn.execute("ALTER TABLE tickets DROP COLUMN boardStateType")
+            conn.execute("PRAGMA user_version = 75")
+            conn.commit()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        with closing(sqlite3.connect(str(self.project.store_path))) as raw:
+            return list(raw.iterdump())
 
 
 class NativeProject(LoopRuns):
@@ -301,7 +419,8 @@ class FollowUpCliCase(NativeProject):
                     self.project, self.conn, pr_run, self.board, key, branch,
                     wt, sha, 0.01, pull)
 
-    def _fail_queued_on_502(self, key, suffix):
+    def _fail_pr_merge_on_502(self, key, suffix, *, queued=False,
+                              fail_enqueue=False):
         from holophyte.loop.gates import InfraFailure
         from holophyte.pr import github, merge_queue, pr_status, pullrequest
         pr_run, branch, wt, sha = self._start_pr_run(key, suffix)
@@ -313,15 +432,26 @@ class FollowUpCliCase(NativeProject):
                 self.project, self.conn, pr_run, self.board, key, branch, wt,
                 sha, 0.01, pull)
 
-        with patch.object(merge_queue, "merge_queue_required", return_value=True), \
-                patch.object(merge_queue, "enqueue_pull_request",
-                             return_value="2026-12-16T00:00:00Z"), \
+        enqueue_patch = (
+            patch.object(merge_queue, "enqueue_pull_request",
+                         side_effect=InfraFailure("GitHub 502"))
+            if fail_enqueue else
+            patch.object(merge_queue, "enqueue_pull_request",
+                         return_value="2026-12-16T00:00:00Z"))
+        with patch.object(merge_queue, "merge_queue_required",
+                          return_value=queued), \
+                enqueue_patch, \
+                patch.object(github, "merge_pull_request",
+                             side_effect=InfraFailure("GitHub 502")), \
                 patch.object(github, "graphql",
                              side_effect=InfraFailure("GitHub 502")), \
                 patch("holophyte.loop.pipeline.run_task", side_effect=run_502), \
                 patch("sys.stdout", io.StringIO()):
             dispatch._dispatch(self.project, self.conn, pr_run, self.board,
                                {"id": key}, ticket.id, refresh=False)
+
+    def _fail_queued_on_502(self, key, suffix):
+        self._fail_pr_merge_on_502(key, suffix, queued=True)
 
     def _downgrade_store_v75(self):
         self.conn.execute("ALTER TABLE tickets DROP COLUMN boardStateType")

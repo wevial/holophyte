@@ -536,6 +536,25 @@ def _park_human(project, conn, run_id, provider, task_id, branch, sha, pull,
                 f" it:\n{quoted}", listed, reviewed=reviewed, park_kind="thread")
 
 
+def _direct_merge_pr(project, conn, run_id, pull, sha):
+    if conn is not None and run_id is not None:
+        store.record_event(
+            conn, run_id, "pr_merge_requested",
+            f"requesting direct merge of {pull.url} at {sha[:12]}",
+            level="detail",
+            payload=json.dumps({"pr_url": pull.url, "sha": sha,
+                                "mode": "direct"}))
+    try:
+        return github.merge_pull_request(project, pull, sha)
+    except github.MergeRefused:
+        if conn is not None and run_id is not None:
+            store.record_event(
+                conn, run_id, "pr_merge_cleared",
+                f"{pull.url} merge refused by GitHub", level="detail",
+                payload=json.dumps({"pr_url": pull.url}))
+        raise
+
+
 def _merge_pr(project, conn, run_id, provider, task_id, branch, wt, sha, beat_s,
               pull, reviewed=None, retry_conflicts=False):
     if not operator_notes.begin_merge(conn, run_id, pull.url, lambda: set_phase(
@@ -568,7 +587,7 @@ def _merge_pr(project, conn, run_id, provider, task_id, branch, wt, sha, beat_s,
             merge_sha = (merge_queue.land_through_queue(project, conn, run_id,
                                                         pull, sha)
                          if merge_queue.merge_queue_required(project, pull)
-                         else github.merge_pull_request(project, pull, sha))
+                         else _direct_merge_pr(project, conn, run_id, pull, sha))
     except merge_queue.QueueLeft as left:
         removed = merge_queue.red_group(project, conn, run_id, pull, left)
         if removed is not None:

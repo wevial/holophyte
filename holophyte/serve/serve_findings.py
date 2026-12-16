@@ -29,8 +29,8 @@ from store.follow_ups import (
     AddressRefused,
     FollowUpNotFound,
     _check_addressable,
-    _check_linkable,
     _check_unlinkable,
+    _link_preflight,
     _validate_id,
     _validate_inputs,
     _validate_link_inputs,
@@ -251,19 +251,69 @@ def _call_finding(conn, follow_up_id, fn):
         conn.close()
 
 
+def _verify_link_board_state(project, board, key, board_state):
+    try:
+        answer = board.states([key]).get(key)
+    except (RuntimeError, OSError, json.JSONDecodeError) as failed:
+        message = outbound(
+            f"could not verify {key}'s board state {board_state!r}"
+            f" on the board: {failed}",
+            known_secrets(project.config()))
+        return None, (503, {"error": message})
+    state = None if answer is None else answer.get("state")
+    if state == "completed":
+        return None, (409, {
+            "error": f"{key} is merged; link an open ticket instead",
+            "state": "merged"})
+    if state == "canceled":
+        return None, (409, {
+            "error": f"{key} is canceled; link an open ticket instead",
+            "state": "canceled"})
+    if state != "open":
+        return None, (409, {
+            "error": f"{key} is abandoned; link an open ticket instead",
+            "state": "abandoned"})
+    return (board_state, "open"), None
+
+
+def _verify_link_merge(project, key, pr_url):
+    from holophyte.pr import pr_status
+    pull = pr_status.parse_pr_url(pr_url)
+    if pull is None:
+        return None
+    try:
+        status = pr_status.pull_status(project, pull)
+    except Exception as failed:
+        message = outbound(
+            f"could not verify {key}'s pull request {pull.url}"
+            f" on GitHub: {failed}",
+            known_secrets(project.config()))
+        return 503, {"error": message}
+    if status.merged:
+        return 409, {
+            "error": f"{key} is merged; link an open ticket instead",
+            "state": "merged"}
+    return None
+
+
 def _run_finding_action(project, follow_up_id, preflight, apply, detail, *,
-                        board_check=None, prepare=None):
+                        board_check=None, live_check=None, prepare=None):
     if not project.store_path.exists():
         return 503, no_store(project)
-    board = board_for(project) if board_check is not None else None
+    board = (board_for(project)
+             if board_check is not None or live_check is not None else None)
     live_board = isinstance(board, LinearBoard)
-    _, failure = _call_finding(
+    checked, failure = _call_finding(
         _open_preflight(project.store_path), follow_up_id,
         lambda conn: preflight(conn, live_board))
     if failure is not None:
         return failure
-    if live_board and (failure := board_check(project, board)) is not None:
-        return failure
+    if live_board and board_check is not None:
+        if (failure := board_check(project, board)) is not None:
+            return failure
+    if live_check is not None:
+        if (failure := live_check(project, board, checked)) is not None:
+            return failure
     row, failure = _call_finding(
         open_store(project if prepare is None else prepare()), follow_up_id,
         lambda conn: apply(conn, live_board))
@@ -300,11 +350,29 @@ def link_finding_action(project, body, *, prepare=None):
     if error is not None:
         return error
     follow_up_id, key, note, _ = parsed
+    resolved = []
+
+    def check_live(proj, board, checked):
+        _, _, ambiguous, merge_pr = checked
+        if ambiguous is not None:
+            state, failure = _verify_link_board_state(
+                proj, board, key, ambiguous)
+            if failure is not None:
+                return failure
+            resolved.append(state)
+        if merge_pr is not None:
+            return _verify_link_merge(proj, key, merge_pr)
+        return None
+
     return _run_finding_action(
         project, follow_up_id,
-        lambda conn, _: _check_linkable(conn, follow_up_id, key),
-        lambda conn, _: link_follow_up(conn, follow_up_id, key, note=note),
+        lambda conn, live: _link_preflight(
+            conn, follow_up_id, key, live_board=live),
+        lambda conn, _: link_follow_up(
+            conn, follow_up_id, key, note=note,
+            resolved_board_state=resolved[0] if resolved else None),
         lambda row: f"follow-up {row.id} linked to {row.being_fixed_by}",
+        live_check=check_live,
         prepare=prepare)
 
 
