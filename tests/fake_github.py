@@ -119,11 +119,11 @@ class FakeGitHub:
         if "enqueuePullRequest" in body:
             return out('{"data":{"enqueuePullRequest":{"mergeQueueEntry":'
                        f'{{"enqueuedAt":"{self.enqueued_at}"}}}}}}}}')
-        if "isInMergeQueue" in body:
-            return self.served(self.queue)
         if "mergedBy" in body:
             return out('{"data":{"repository":{"pullRequest":'
                        '{"state":"OPEN","merged":false}}}}')
+        if "isInMergeQueue" in body:
+            return self.served(self.queue)
         if "PullRequestReviewThread" in body:
             return self.next_page()
         if "headRefName" in body:
