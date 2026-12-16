@@ -1,5 +1,6 @@
 import json
 import re
+import sqlite3
 import subprocess
 from dataclasses import replace
 from time import monotonic
@@ -556,6 +557,27 @@ def _direct_merge_pr(project, conn, run_id, pull, sha, *, track_merge=False):
         raise
 
 
+def _land_pr_merge(project, conn, run_id, pull, sha, beat_s, native):
+    merge_sha = None
+    try:
+        with heartbeat_while(conn, run_id, beat_s):
+            # A queue on main lands the PR itself, main and PR tested together.
+            merge_sha = (merge_queue.land_through_queue(
+                             project, conn, run_id, pull, sha,
+                             track_merge=native)
+                         if merge_queue.merge_queue_required(project, pull)
+                         else _direct_merge_pr(project, conn, run_id, pull,
+                                               sha, track_merge=native))
+            if native and merge_sha:
+                run_state.note_landed_merge(run_id, merge_sha)
+    except sqlite3.OperationalError as err:
+        if not (native and merge_sha and run_state.is_locked_error(err)):
+            raise
+        print(f"[holo2] heartbeat after merge {merge_sha[:12]} of run {run_id}"
+              f" failed: {err}")
+    return merge_sha
+
+
 def _merge_pr(project, conn, run_id, provider, task_id, branch, wt, sha, beat_s,
               pull, reviewed=None, retry_conflicts=False):
     if not operator_notes.begin_merge(conn, run_id, pull.url, lambda: set_phase(
@@ -585,14 +607,8 @@ def _merge_pr(project, conn, run_id, provider, task_id, branch, wt, sha, beat_s,
     native = (getattr(provider, "native", False) is True
               or (provider is None and board_mode(project).kind == "native"))
     try:
-        with heartbeat_while(conn, run_id, beat_s):
-            # A queue on main lands the PR itself, main and PR tested together.
-            merge_sha = (merge_queue.land_through_queue(
-                             project, conn, run_id, pull, sha,
-                             track_merge=native)
-                         if merge_queue.merge_queue_required(project, pull)
-                         else _direct_merge_pr(project, conn, run_id, pull,
-                                               sha, track_merge=native))
+        merge_sha = _land_pr_merge(
+            project, conn, run_id, pull, sha, beat_s, native)
     except merge_queue.QueueLeft as left:
         removed = merge_queue.red_group(project, conn, run_id, pull, left)
         if removed is not None:

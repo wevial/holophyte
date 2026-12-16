@@ -1,3 +1,5 @@
+import contextlib
+import contextvars
 import sqlite3
 import subprocess
 import time
@@ -17,8 +19,28 @@ from holophyte.loop import follow_ups
 from holophyte.loop.gates import MergeParked
 from holophyte.redact import safe_print as print
 
+_LANDED_MERGES: contextvars.ContextVar[dict[int, str] | None] = (
+    contextvars.ContextVar("_LANDED_MERGES", default=None))
 
-def _is_locked_error(err):
+
+@contextlib.contextmanager
+def track_landed_merges():
+    landed = {}
+    token = _LANDED_MERGES.set(landed)
+    try:
+        yield landed
+    finally:
+        _LANDED_MERGES.reset(token)
+
+
+def note_landed_merge(run_id, merge_sha):
+    landed = _LANDED_MERGES.get()
+    if (landed is not None and run_id is not None
+            and isinstance(merge_sha, str) and merge_sha):
+        landed[run_id] = merge_sha
+
+
+def is_locked_error(err):
     lower = str(err).lower()
     return "locked" in lower or "busy" in lower
 
@@ -28,19 +50,20 @@ def retry_locked(step):
         try:
             return step()
         except sqlite3.OperationalError as err:
-            if attempt == 2 or not _is_locked_error(err):
+            if attempt == 2 or not is_locked_error(err):
                 raise
             time.sleep(0.05 * (attempt + 1))
 
 
 def record_landed_merge(conn, run_id, merge_sha):
+    note_landed_merge(run_id, merge_sha)
     if conn is None or run_id is None:
         return
     try:
         retry_locked(
             lambda: store.record_merge_landed(conn, run_id, merge_sha))
     except sqlite3.OperationalError as err:
-        if not _is_locked_error(err):
+        if not is_locked_error(err):
             raise
         print(f"[holo2] landed merge {merge_sha[:12]} of run {run_id}"
               f" not recorded yet: {err}")

@@ -435,24 +435,35 @@ def _ready_if_met(conn, ticket_id, depends, status_of):
         transition(conn, ticket_id, "ready")
 
 
+def _merged_or_merging_run(conn, ticket_id):
+    return conn.execute(
+        "SELECT r.id, r.phase, r.mergeSha, r.prUrl, r.outcome FROM tickets t"
+        " JOIN runs r ON r.ticketId = t.id"
+        " WHERE t.id = ?"
+        " AND ((r.id IN (t.activeRunId, t.lastRunId)"
+        "       AND r.endedAt IS NULL"
+        "       AND ((r.phase = 'blocked_on_operator'"
+        "             AND r.parkKind IS NOT 'contradiction')"
+        "            OR r.mergeSha IS NOT NULL"
+        "            OR r.phase = 'merging'))"
+        "      OR (r.outcome = 'merged'"
+        "          AND NOT EXISTS (SELECT 1 FROM runEvents e"
+        "                          WHERE e.runId = r.id"
+        "                          AND e.kind = 'reverted')))"
+        " ORDER BY r.id DESC LIMIT 1",
+        (ticket_id,)).fetchone()
+
+
 def _refuse_merged_park(conn, ticket_id, identifier, now=None,
                         cleared_queue=None):
-    row = conn.execute(
-        "SELECT r.id, r.phase, r.mergeSha, r.prUrl FROM tickets t"
-        " JOIN runs r ON r.id IN (t.activeRunId, t.lastRunId)"
-        " WHERE t.id = ? AND r.endedAt IS NULL"
-        " AND ((r.phase = 'blocked_on_operator'"
-        "       AND r.parkKind IS NOT 'contradiction')"
-        "      OR r.mergeSha IS NOT NULL"
-        "      OR r.phase = 'merging')",
-        (ticket_id,)).fetchone()
+    row = _merged_or_merging_run(conn, ticket_id)
     if row is not None:
-        run_id, phase, merge_sha, pr_url = row
+        run_id, phase, merge_sha, pr_url, outcome = row
         reason = (
             "is parked blocked_on_operator after its merge landed and cannot"
             " end abandoned" if phase == "blocked_on_operator"
             else "has already landed its merge on main and cannot be canceled"
-            if merge_sha is not None
+            if merge_sha is not None or outcome == "merged"
             else "is merging on main and cannot be canceled" if pr_url is None
             else "is merging its pull request and cannot be canceled")
         raise FilingRefused([f"{identifier}'s run {run_id} {reason}; nothing changed"])

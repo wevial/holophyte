@@ -5,6 +5,7 @@ Run: python3 -m unittest discover -s tests -p 'test_follow_ups.py' -v
 from __future__ import annotations
 
 import io
+import json
 import sqlite3
 import sys
 import threading
@@ -32,8 +33,6 @@ from follow_up_fixture import (  # noqa: E402
 )
 from loop_fixture import VALID_BODY, LoopFixture  # noqa: E402
 
-import holophyte.cli.entry  # noqa: E402
-import holophyte.loop.implement  # noqa: E402
 import store  # noqa: E402
 import store.board  # noqa: E402
 import store.follow_ups  # noqa: E402
@@ -998,22 +997,161 @@ class LinkFollowUpTests(FollowUpCliCase):
         self._assert_settled_pair(ledger_id, late_id, fix_key)
 
     def test_persistent_record_merge_landed_lock_still_merges_and_addresses(self):
+        from holophyte.loop import merge_gate
         fix_key, ledger_id = self._link_ledger("Locked mergeSha write")
-        before_main, calls = self.git("rev-parse", "main").strip(), 0
+        before_main = self.git("rev-parse", "main").strip()
+        real_record = store.record_merge_landed
+        real_advance = merge_gate.advance_generation
+        locker = store.open(str(self.project.store_path))
+        self.addCleanup(locker.close)
+        locked, record_calls, advance_errors = False, 0, []
 
-        def always_locked(*args, **kwargs):
-            nonlocal calls
-            calls += 1
-            raise sqlite3.OperationalError("database is locked")
+        def lock_on_record(conn, *args, **kwargs):
+            nonlocal locked, record_calls
+            record_calls += 1
+            if not locked:
+                conn.execute("PRAGMA busy_timeout = 20")
+                locker.execute("BEGIN IMMEDIATE")
+                locked = True
+            return real_record(conn, *args, **kwargs)
 
-        with patch.object(store, "record_merge_landed", side_effect=always_locked):
-            out = self.run_loop(Commit("land under merge-sha lock"), APPROVE,
-                                board=self.board)
+        def advance_then_unlock(conn, *args, **kwargs):
+            nonlocal locked
+            try:
+                return real_advance(conn, *args, **kwargs)
+            except sqlite3.OperationalError as err:
+                advance_errors.append(err)
+                raise
+            finally:
+                if locked:
+                    locker.commit()
+                    locked = False
+
+        try:
+            with patch.object(store, "record_merge_landed",
+                              side_effect=lock_on_record), \
+                    patch.object(merge_gate, "advance_generation",
+                                 side_effect=advance_then_unlock):
+                out = self.run_loop(Commit("land under merge-sha lock"),
+                                    APPROVE, board=self.board)
+        finally:
+            if locked:
+                locker.rollback()
         after_main = self.git("rev-parse", "main").strip()
-        self.assertGreaterEqual(calls, 3)
+        self.assertEqual(record_calls, 3)
+        self.assertEqual(len(advance_errors), 1)
         self.assertNotEqual(after_main, before_main, out)
         self.assertEqual(self._ticket_run(fix_key, "r.outcome, r.mergeSha, t.status"),
                          ("merged", after_main, "merged"), out)
+        self._assert_state(ledger_id, "addressed", addressed_by=fix_key)
+
+    def test_pr_merge_heartbeat_lock_preserves_sha_and_settles_linked_finding(self):
+        from holophyte.pr import github, merge_queue, pr_status, pullrequest
+        fix_key, ledger_id = self._link_ledger("PR heartbeat lock")
+        pr_run, branch, wt, sha = self._start_pr_run(fix_key, "pr-hb-lock")
+        ticket = store.read.ticket_by_identifier(self.conn, fix_key)
+        pull = pr_status.parse_pr_url(URL)
+        merge_sha = "9" * 40
+        locker = store.open(str(self.project.store_path))
+        self.addCleanup(locker.close)
+        real_heartbeat = store.heartbeat
+        locked, hb_errors = False, []
+
+        def merge_then_lock(*_a, **_k):
+            nonlocal locked
+            self.conn.execute("PRAGMA busy_timeout = 20")
+            locker.execute("BEGIN IMMEDIATE")
+            locked = True
+            return merge_sha
+
+        def beat_then_unlock(conn, *args, **kwargs):
+            nonlocal locked
+            try:
+                return real_heartbeat(conn, *args, **kwargs)
+            except sqlite3.OperationalError as err:
+                hb_errors.append(err)
+                raise
+            finally:
+                if locked:
+                    locker.commit()
+                    locked = False
+
+        def run_pr_merge(*_a, **_k):
+            return pullrequest._merge_pr(
+                self.project, self.conn, pr_run, self.board, fix_key, branch,
+                wt, sha, 60, pull)
+
+        try:
+            with patch.object(merge_queue, "merge_queue_required",
+                              return_value=False), \
+                    patch.object(github, "merge_pull_request",
+                                 side_effect=merge_then_lock), \
+                    patch.object(store, "heartbeat",
+                                 side_effect=beat_then_unlock), \
+                    patch("holophyte.loop.pipeline.run_task",
+                          side_effect=run_pr_merge), \
+                    patch("sys.stdout", io.StringIO()):
+                landed = dispatch._dispatch(
+                    self.project, self.conn, pr_run, self.board,
+                    {"id": fix_key}, ticket.id, refresh=False)
+        finally:
+            if locked:
+                locker.rollback()
+        self.assertEqual(landed, merge_sha)
+        self.assertEqual(len(hb_errors), 1)
+        self.assertEqual(
+            self._ticket_run(fix_key, "r.outcome, r.mergeSha, t.status"),
+            ("merged", merge_sha, "merged"))
+        self._assert_state(ledger_id, "addressed", addressed_by=fix_key)
+
+    def test_cancel_refused_after_pr_merge_run_release_before_ticket_close_out(self):
+        from holophyte.pr import github, merge_queue, pr_status, pullrequest
+        fix_key, ledger_id, _, rev = self._linked_pair("Cancel after release")
+        pr_run, branch, wt, sha = self._start_pr_run(fix_key, "pr-post-rel")
+        ticket = store.read.ticket_by_identifier(self.conn, fix_key)
+        pull = pr_status.parse_pr_url(URL)
+        merge_sha = "8" * 40
+        real_settle = store.follow_ups.settle_linked_follow_ups
+        probed = []
+
+        def settle_with_cancel_probe(conn, run_id, *args, **kwargs):
+            ended, outcome, status = self._ticket_run(
+                fix_key, "r.endedAt, r.outcome, t.status")
+            if ended is None:
+                raise sqlite3.OperationalError("database is locked")
+            before = list(self.conn.iterdump())
+            cancel = self._run_cancel(fix_key, rev, "cancel after release")
+            probed.append((outcome, status, cancel, before,
+                           list(self.conn.iterdump())))
+            return real_settle(conn, run_id, *args, **kwargs)
+
+        def run_pr_merge(*_a, **_k):
+            return pullrequest._merge_pr(
+                self.project, self.conn, pr_run, self.board, fix_key, branch,
+                wt, sha, 60, pull)
+
+        with patch.object(merge_queue, "merge_queue_required",
+                          return_value=False), \
+                patch.object(github, "merge_pull_request",
+                             return_value=merge_sha), \
+                patch.object(store.follow_ups, "settle_linked_follow_ups",
+                             side_effect=settle_with_cancel_probe), \
+                patch("holophyte.loop.pipeline.run_task",
+                      side_effect=run_pr_merge), \
+                patch("sys.stdout", io.StringIO()):
+            landed = dispatch._dispatch(
+                self.project, self.conn, pr_run, self.board,
+                {"id": fix_key}, ticket.id, refresh=False)
+        self.assertEqual(landed, merge_sha)
+        [(outcome, status, cancel, before_dump, after_dump)] = probed
+        self.assertEqual((outcome, status), ("merged", "in_flight"))
+        self.assertEqual(cancel[0], 1, cancel[1])
+        self.assertIn("already landed", cancel[1])
+        self.assertEqual(after_dump, before_dump)
+        self.assertEqual(
+            self._ticket_run(
+                fix_key, "r.outcome, r.mergeSha, t.status, t.boardColumn"),
+            ("merged", merge_sha, "merged", "ready"))
         self._assert_state(ledger_id, "addressed", addressed_by=fix_key)
 
     def test_cancel_before_git_merge_aborts_without_advancing_main(self):
@@ -1065,6 +1203,7 @@ class LinkFollowUpTests(FollowUpCliCase):
         self._assert_state(late_id, "addressed", addressed_by=fix_key)
 
     def test_persistent_settlement_lock_keeps_landed_merge_and_retries_later(self):
+        from holophyte.pr import github, merge_queue, pr_status, pullrequest
         fix_key, ledger_id = self._link_ledger("Persistent lock recovery")
         before_main = self.git("rev-parse", "main").strip()
         with patch.object(
@@ -1080,7 +1219,35 @@ class LinkFollowUpTests(FollowUpCliCase):
         self.run_loop(board=self.board)
         self._assert_state(ledger_id, "addressed", addressed_by=fix_key)
 
+        self._finish_origin()
+        pr_key, pr_ledger = self._link_ledger("Persistent PR lock recovery")
+        pr_run, branch, wt, sha = self._start_pr_run(pr_key, "pr-retry-lock")
+        ticket = store.read.ticket_by_identifier(self.conn, pr_key)
+        pull = pr_status.parse_pr_url(URL)
+        merge_sha = "7" * 40
+        with patch.object(merge_queue, "merge_queue_required",
+                          return_value=False), \
+                patch.object(github, "merge_pull_request",
+                             return_value=merge_sha), \
+                patch.object(
+                    store.follow_ups, "settle_linked_follow_ups",
+                    side_effect=sqlite3.OperationalError("database is locked")), \
+                patch("holophyte.loop.pipeline.run_task",
+                      side_effect=lambda *_a, **_k: pullrequest._merge_pr(
+                          self.project, self.conn, pr_run, self.board, pr_key,
+                          branch, wt, sha, 60, pull)), \
+                patch("sys.stdout", io.StringIO()):
+            dispatch._dispatch(self.project, self.conn, pr_run, self.board,
+                               {"id": pr_key}, ticket.id, refresh=False)
+        self.assertEqual(
+            self._ticket_run(pr_key, "r.outcome, r.mergeSha, t.status"),
+            ("merged", merge_sha, "merged"))
+        self._assert_state(pr_ledger, "being_fixed", being_fixed_by=pr_key)
+        self.run_loop(board=self.board)
+        self._assert_state(pr_ledger, "addressed", addressed_by=pr_key)
+
     def test_parked_pr_reconciliation_does_not_settle_linked_finding(self):
+        from holophyte.host import reconcile
         self._finish_origin()
         pr_key, ledger_id = self._link_ledger("Parked PR out of scope")
         pr_ticket = store.read.ticket_by_identifier(self.conn, pr_key)
@@ -1095,8 +1262,34 @@ class LinkFollowUpTests(FollowUpCliCase):
             f"SELECT outcome, mergeSha FROM runs WHERE id = {pr_run}"),
             [("merged", "b" * 40)])
         self._assert_state(ledger_id, "being_fixed", being_fixed_by=pr_key)
+
+        q_key, q_ledger = self._link_ledger("Queue timeout out of scope")
+        ticks = iter([0.0, 9999.0])
+        self._merge_queued(
+            q_key, "pr-timeout-reconcile",
+            graphql=lambda *a, **k: self._q_resp(queued=True),
+            ticks=lambda: next(ticks), expect_park=True)
+        self._reconcile_pr(q_key, "e" * 40)
+        self._assert_state(q_ledger, "being_fixed", being_fixed_by=q_key)
+
+        fail_key, fail_ledger = self._link_ledger("Failed PR out of scope")
+        fail_run, *_ = self._start_pr_run(fail_key, "pr-failed-reconcile")
+        fail_ticket = store.read.ticket_by_identifier(self.conn, fail_key)
+        store.record_event(
+            self.conn, fail_run, "pr_merge_requested", "requested",
+            level="detail", payload=json.dumps({"pr_url": URL, "mode": "direct"}))
+        store.record_ledger(self.conn, fail_run, "failure", "failed")
+        store.release(self.conn, fail_run, "failed", "502")
+        with store.operate.acting_as("supervisor"):
+            reconcile.close_out_landed(
+                self.project, self.conn, fail_ticket.id,
+                "merged outside loop", self.board, fail_run)
+        self._assert_state(fail_ledger, "being_fixed", being_fixed_by=fail_key)
+
         self.run_loop(board=self.board)
         self._assert_state(ledger_id, "being_fixed", being_fixed_by=pr_key)
+        self._assert_state(q_ledger, "being_fixed", being_fixed_by=q_key)
+        self._assert_state(fail_ledger, "being_fixed", being_fixed_by=fail_key)
 
     def test_pr_merge_queue_poll_refuses_cancel_and_allows_link(self):
         from holophyte.pr import pr_status
@@ -1138,45 +1331,6 @@ class LinkFollowUpTests(FollowUpCliCase):
         self.cancel_ticket(park_key, "dequeued")
         self._assert_state(park_ledger, "ledger")
 
-    def test_pr_merge_queue_timeout_refuses_cancel_and_settles_on_reconcile(self):
-        from holophyte.pr import pr_status
-        self._finish_origin()
-        fix_key, ledger_id, late_id, rev = self._linked_pair("Queue timeout")
-        ticks = iter([0.0, 9999.0])
-        self._merge_queued(
-            fix_key, "pr-timeout",
-            graphql=lambda *a, **k: self._q_resp(queued=True),
-            ticks=lambda: next(ticks), expect_park=True)
-
-        before = list(self.conn.iterdump())
-        still_queued = pr_status.PullStatus(
-            merged=False, closed=False, in_merge_queue=True)
-        with patch.object(pr_status, "pull_status", return_value=still_queued):
-            cancel = self._run_cancel(fix_key, rev, "cancel while queued")
-            self.assertEqual(cancel[0], 1, cancel[1])
-            self.assertIn("merge queue", cancel[1])
-            self.assertEqual(list(self.conn.iterdump()), before)
-            self.assertEqual(
-                self.run_holo("finding", "link", str(late_id), fix_key)[0], 0)
-        self._reconcile_pr(fix_key, "e" * 40)
-        self._assert_state(ledger_id, "addressed", addressed_by=fix_key)
-        self._assert_state(late_id, "addressed", addressed_by=fix_key)
-
-        retry_key, retry_ledger = self._link_ledger("Queue timeout retry")
-        ticks2 = iter([0.0, 9999.0])
-        self._merge_queued(
-            retry_key, "pr-timeout-retry",
-            graphql=lambda *a, **k: self._q_resp(queued=True),
-            ticks=lambda: next(ticks2), expect_park=True)
-        with patch.object(
-                store.follow_ups, "settle_linked_follow_ups",
-                side_effect=sqlite3.OperationalError("database is locked")):
-            self._reconcile_pr(retry_key, "f" * 40)
-        self._assert_state(retry_ledger, "being_fixed",
-                           being_fixed_by=retry_key)
-        self.run_loop(board=self.board)
-        self._assert_state(retry_ledger, "addressed", addressed_by=retry_key)
-
     def test_queue_timeout_ejection_allows_immediate_cancel_without_reconcile(self):
         from holophyte.pr import pr_status
         self._finish_origin()
@@ -1208,117 +1362,6 @@ class LinkFollowUpTests(FollowUpCliCase):
             self.cancel_ticket(fix_key, "ejected from queue")
         self.assertEqual(reads, [URL])
         self._assert_state(ledger_id, "ledger")
-
-    def test_queue_timeout_keeps_cancel_guard_across_babysit_wake_until_merge(self):
-        from holophyte.pr import pr_status
-        self._finish_origin()
-        fix_key, ledger_id, _, rev = self._linked_pair("Queue babysit wake")
-        ticks = iter([0.0, 9999.0])
-        self._merge_queued(
-            fix_key, "pr-babysit",
-            graphql=lambda *a, **k: self._q_resp(queued=True),
-            ticks=lambda: next(ticks), expect_park=True)
-        out = io.StringIO()
-        with patch.object(sys, "stdout", out):
-            code = holophyte.cli.entry.cli(
-                [str(self.target), "--babysit", fix_key, "--note", "wake"])
-        self.assertIn(code, (0, None), out.getvalue())
-        self.assertEqual(self._ticket_run(fix_key, "t.status, r.outcome"),
-                         ("ready", "abandoned"))
-        before = list(self.conn.iterdump())
-        still_queued = pr_status.PullStatus(
-            merged=False, closed=False, in_merge_queue=True)
-        with patch.object(pr_status, "pull_status", return_value=still_queued):
-            cancel = self._run_cancel(fix_key, rev, "cancel after babysit")
-        self.assertEqual(cancel[0], 1, cancel[1])
-        self.assertIn("merge queue", cancel[1])
-        self.assertEqual(list(self.conn.iterdump()), before)
-        self._assert_state(ledger_id, "being_fixed", being_fixed_by=fix_key)
-        self._reconcile_pulls(pr_status.PullStatus(
-            merged=True, closed=True, merge_sha="1" * 40, merged_by="octocat"))
-        self.assertEqual(self._ticket_run(fix_key, "t.status, r.outcome"),
-                         ("merged", "abandoned"))
-        self._assert_state(ledger_id, "addressed", addressed_by=fix_key)
-
-    def test_queue_poll_502_failure_reconciles_merge_and_settles_linked_finding(self):
-        from holophyte.pr import pr_status
-        self._finish_origin()
-        fix_key, ledger_id, _, rev = self._linked_pair("Queue 502 merge")
-        self._fail_queued_on_502(fix_key, "pr-502")
-        self.assertEqual(self._ticket_run(fix_key, "r.outcome"), ("failed",))
-        still_queued = pr_status.PullStatus(
-            merged=False, closed=False, in_merge_queue=True)
-        with patch.object(pr_status, "pull_status", return_value=still_queued):
-            cancel = self._run_cancel(fix_key, rev, "cancel after 502")
-        self.assertEqual(cancel[0], 1, cancel[1])
-        self.assertIn("merge queue", cancel[1])
-        self._reconcile_pulls(pr_status.PullStatus(
-            merged=True, closed=True, merge_sha="2" * 40, merged_by="octocat"))
-        self.assertEqual(self._ticket_run(fix_key, "t.status, r.outcome"),
-                         ("merged", "failed"))
-        self._assert_state(ledger_id, "addressed", addressed_by=fix_key)
-
-        retry_key, retry_ledger = self._link_ledger("Queue 502 retry")
-        self._fail_queued_on_502(retry_key, "pr-502-retry")
-        with patch.object(
-                store.follow_ups, "settle_linked_follow_ups",
-                side_effect=sqlite3.OperationalError("database is locked")):
-            self._reconcile_pulls(pr_status.PullStatus(
-                merged=True, closed=True, merge_sha="3" * 40,
-                merged_by="octocat"))
-        self.assertEqual(self._ticket_run(retry_key, "t.status, r.outcome"),
-                         ("merged", "failed"))
-        self._assert_state(retry_ledger, "being_fixed",
-                           being_fixed_by=retry_key)
-        self.run_loop(board=self.board)
-        self._assert_state(retry_ledger, "addressed", addressed_by=retry_key)
-
-    def test_lost_direct_merge_and_enqueue_502_preserve_guard_and_settle(self):
-        from holophyte.pr import pr_status
-        self._finish_origin()
-        dir_key, dir_ledger, late_id, dir_rev = self._linked_pair("Direct 502")
-        self._fail_pr_merge_on_502(dir_key, "pr-direct-502", queued=False)
-        before = list(self.conn.iterdump())
-        merged = pr_status.PullStatus(
-            merged=True, closed=True, merge_sha="5" * 40, merged_by="octocat")
-        with patch.object(pr_status, "pull_status", return_value=merged):
-            cancel, link = self._probe_cancel_and_link(
-                dir_key, dir_rev, late_id, "cancel direct 502")
-        self._assert_probe_refused(cancel, link, "already merged", "merged")
-        self.assertEqual(list(self.conn.iterdump()), before)
-        self._reconcile_pulls(merged)
-        self.assertEqual(self._ticket_run(dir_key, "t.status, r.outcome"),
-                         ("merged", "failed"))
-        self._assert_settled_pair(dir_ledger, late_id, dir_key)
-
-        enq_key, enq_ledger, _, enq_rev = self._linked_pair("Enqueue 502")
-        self._fail_pr_merge_on_502(
-            enq_key, "pr-enqueue-502", queued=True, fail_enqueue=True)
-        before = list(self.conn.iterdump())
-        still_queued = pr_status.PullStatus(
-            merged=False, closed=False, in_merge_queue=True)
-        with patch.object(pr_status, "pull_status", return_value=still_queued):
-            cancel = self._run_cancel(enq_key, enq_rev, "cancel enqueue 502")
-        self.assertEqual(cancel[0], 1, cancel[1])
-        self.assertIn("merge queue", cancel[1])
-        self.assertEqual(list(self.conn.iterdump()), before)
-        self._assert_state(enq_ledger, "being_fixed", being_fixed_by=enq_key)
-        self._reconcile_pulls(pr_status.PullStatus(
-            merged=True, closed=True, merge_sha="6" * 40, merged_by="octocat"))
-        self._assert_state(enq_ledger, "addressed", addressed_by=enq_key)
-
-        retry_key, retry_ledger = self._link_ledger("Direct 502 retry")
-        self._fail_pr_merge_on_502(retry_key, "pr-direct-502-retry", queued=False)
-        with patch.object(
-                store.follow_ups, "settle_linked_follow_ups",
-                side_effect=sqlite3.OperationalError("database is locked")):
-            self._reconcile_pulls(pr_status.PullStatus(
-                merged=True, closed=True, merge_sha="7" * 40,
-                merged_by="octocat"))
-        self._assert_state(retry_ledger, "being_fixed",
-                           being_fixed_by=retry_key)
-        self.run_loop(board=self.board)
-        self._assert_state(retry_ledger, "addressed", addressed_by=retry_key)
 
     def test_follow_up_events_capture_default_timestamp_before_writer_lock(self):
         fu = store.follow_ups

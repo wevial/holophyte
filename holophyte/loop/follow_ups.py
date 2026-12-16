@@ -300,17 +300,6 @@ def settle_linked(conn, run_id):
         return False
 
 
-_LATEST_QUEUE_EVENT = (
-    "SELECT e.kind FROM runEvents e"
-    " JOIN runs er ON er.id = e.runId"
-    " WHERE er.ticketId = t.id"
-    " AND e.kind IN ('pr_merge_requested', 'merge_queue_enqueued',"
-    "                'merge_queue_left', 'pr_merge_cleared')"
-    " AND NOT EXISTS (SELECT 1 FROM runEvents rv"
-    "                 WHERE rv.runId = er.id AND rv.kind = 'reverted')"
-    " ORDER BY e.id DESC LIMIT 1")
-
-
 def retry_unsettled_linked(conn, project_id):
     linked_keys = {
         row.being_fixed_by
@@ -326,16 +315,15 @@ def retry_unsettled_linked(conn, project_id):
         f" WHERE r.projectId = ? AND t.linearIdentifier IN ({placeholders})"
         " AND NOT EXISTS (SELECT 1 FROM runEvents e"
         "                 WHERE e.runId = r.id AND e.kind = 'reverted')"
-        " AND (((r.outcome = 'merged'"
-        "        OR (r.outcome IS NULL AND r.mergeSha IS NOT NULL))"
-        "       AND (r.prUrl IS NULL"
-        "            OR EXISTS (SELECT 1 FROM runEvents e"
-        "                       WHERE e.runId = r.id AND e.kind = ?)"
-        f"           OR ({_LATEST_QUEUE_EVENT}) IN ('pr_merge_requested',"
-        "                                           'merge_queue_enqueued')))"
-        "      OR (t.status = 'merged' AND r.id = t.lastRunId"
-        f"         AND ({_LATEST_QUEUE_EVENT}) IN ('pr_merge_requested',"
-        "                                          'merge_queue_enqueued')))"
+        " AND ((r.outcome IS NULL AND r.mergeSha IS NOT NULL)"
+        "      OR (r.outcome = 'merged'"
+        "          AND (r.prUrl IS NULL"
+        "               OR EXISTS (SELECT 1 FROM runEvents e"
+        "                          WHERE e.runId = r.id AND e.kind = ?)"
+        "               OR NOT EXISTS (SELECT 1 FROM interventions i"
+        "                              WHERE i.runId = r.id"
+        "                              AND i.\"action\" = 'approve'"
+        "                              AND i.actor = 'supervisor'))))"
         " ORDER BY r.id",
         (project_id, *sorted(linked_keys), LINKED_SETTLE_FAILED))]
     return [run_id for run_id in runs if settle_linked(conn, run_id)]

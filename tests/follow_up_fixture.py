@@ -25,7 +25,6 @@ import store.follow_ups  # noqa: E402
 import store.tickets  # noqa: E402
 from holophyte.board.provider import LinearBoard, board_for  # noqa: E402
 from holophyte.holo import cli as holo_cli  # noqa: E402
-from holophyte.loop import dispatch  # noqa: E402
 from holophyte.loop.runs import open_store  # noqa: E402
 from tests.phase_fixture import advance_phase, finish_run  # noqa: E402
 
@@ -297,16 +296,6 @@ class FollowUpCliCase(NativeProject):
                 self.project, self.conn, self.board, blocked,
                 pr_status.parse_pr_url(URL), status)
 
-    def _reconcile_pulls(self, status):
-        from holophyte.host import reconcile
-        from holophyte.pr import pr_status
-        with patch.object(pr_status, "pull_status", return_value=status), \
-                patch("holophyte.babysit.queue_eject.unlabel_ended_run"), \
-                patch("sys.stdout", io.StringIO()):
-            reconcile._reconcile_pull_requests(
-                self.project, self.conn, self.project_id, self.board,
-                failed_asked={})
-
     def _q_resp(self, merged=False, queued=False, oid=None):
         return {"repository": {"pullRequest": {
             "state": "MERGED" if merged else "OPEN", "merged": merged,
@@ -340,37 +329,3 @@ class FollowUpCliCase(NativeProject):
                 return pullrequest._merge_pr(
                     self.project, self.conn, pr_run, self.board, key, branch,
                     wt, sha, 0.01, pull)
-
-    def _fail_pr_merge_on_502(self, key, suffix, *, queued=False,
-                              fail_enqueue=False):
-        from holophyte.loop.gates import InfraFailure
-        from holophyte.pr import github, merge_queue, pr_status, pullrequest
-        pr_run, branch, wt, sha = self._start_pr_run(key, suffix)
-        ticket = store.read.ticket_by_identifier(self.conn, key)
-        pull = pr_status.parse_pr_url(URL)
-
-        def run_502(*_a, **_k):
-            return pullrequest._merge_pr(
-                self.project, self.conn, pr_run, self.board, key, branch, wt,
-                sha, 0.01, pull)
-
-        enqueue_patch = (
-            patch.object(merge_queue, "enqueue_pull_request",
-                         side_effect=InfraFailure("GitHub 502"))
-            if fail_enqueue else
-            patch.object(merge_queue, "enqueue_pull_request",
-                         return_value="2026-12-16T00:00:00Z"))
-        with patch.object(merge_queue, "merge_queue_required",
-                          return_value=queued), \
-                enqueue_patch, \
-                patch.object(github, "merge_pull_request",
-                             side_effect=InfraFailure("GitHub 502")), \
-                patch.object(github, "graphql",
-                             side_effect=InfraFailure("GitHub 502")), \
-                patch("holophyte.loop.pipeline.run_task", side_effect=run_502), \
-                patch("sys.stdout", io.StringIO()):
-            dispatch._dispatch(self.project, self.conn, pr_run, self.board,
-                               {"id": key}, ticket.id, refresh=False)
-
-    def _fail_queued_on_502(self, key, suffix):
-        self._fail_pr_merge_on_502(key, suffix, queued=True)

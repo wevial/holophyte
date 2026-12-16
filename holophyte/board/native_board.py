@@ -204,16 +204,7 @@ def _queued_pr_event(conn, project_id, identifier, expected_revision):
             or ticket[3] in ("merged", "abandoned")):
         return None
     ticket_id = ticket[0]
-    blocked = conn.execute(
-        "SELECT 1 FROM tickets t"
-        " JOIN runs r ON r.id IN (t.activeRunId, t.lastRunId)"
-        " WHERE t.id = ? AND r.endedAt IS NULL"
-        " AND ((r.phase = 'blocked_on_operator'"
-        "       AND r.parkKind IS NOT 'contradiction')"
-        "      OR r.mergeSha IS NOT NULL"
-        "      OR r.phase = 'merging')",
-        (ticket_id,)).fetchone()
-    if blocked is not None:
+    if store.board._merged_or_merging_run(conn, ticket_id) is not None:
         return None
     active = store.follow_ups._active_factory_merge(conn, ticket_id)
     if active is None:
