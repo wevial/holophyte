@@ -684,7 +684,8 @@ def _merge(project, conn, run_id, provider, task_id, task, branch, wt, sha):
                                 branch, target)
     # Merged: a cleanup refusal below must not make this a failed run.
     merge_sha = sh(["git", "rev-parse", "HEAD"], project.path)
-    run_state.record_landed_merge(conn, run_id, merge_sha)
+    if native:
+        run_state.record_landed_merge(conn, run_id, merge_sha)
     advance_generation(conn, run_id)
     retire_merged_worktree(project, conn, run_id, task_id, branch)
     return merge_sha

@@ -562,6 +562,7 @@ class FindingsLinkActionTests(_FindingsActionCase):
         code, _, listed = self.request(
             "GET", f"/findings?since={self.now - 7 * DAY}")
         self.assertEqual(code, 200)
+        self.assertTrue(listed["linkable"])
         by_id = {row["id"]: row for row in listed["follow_ups"]}
         self.assertEqual((by_id[rows["ledger"]]["state"],
                           by_id[rows["ledger"]]["being_fixed_by"]),
@@ -616,86 +617,29 @@ class FindingsLinkActionTests(_FindingsActionCase):
 
         self.assertEqual(list(self.conn.iterdump()), before)
 
-    def test_post_link_allows_mirrored_linear_and_refuses_closed_or_unknown(self):
+    def test_post_link_and_cli_refuse_linear_project_without_writes(self):
         rows = self.seed_follow_ups()
         open_key = self.seed_ticket(42)
-        done_key = self.seed_ticket(43)
-        canceled_key = self.seed_ticket(44)
-        store.set_board_state(
-            self.conn, store.read.ticket_by_identifier(self.conn, done_key).id,
-            "Done")
-        store.set_board_state(
-            self.conn,
-            store.read.ticket_by_identifier(self.conn, canceled_key).id,
-            "Canceled")
         self.start_with_actions('[board]\nproject_id = "proj-1"\nteam = "KO"\n')
         before = list(self.conn.iterdump())
-
-        for key, expected in ((done_key, 409), (canceled_key, 409),
-                              ("KO-999999", 400)):
-            with self.subTest(key=key):
-                code, _, _ = self.post_link({"id": rows["ledger"], "key": key})
-                self.assertEqual(code, expected)
-        self.assertEqual(list(self.conn.iterdump()), before)
-
-        code, _, linked = self.post_link(
-            {"id": rows["ledger"], "key": open_key})
-        self.assertEqual(code, 200)
-        self.assertEqual((linked["state"], linked["being_fixed_by"]),
-                         ("being_fixed", open_key))
 
         code, _, listed = self.request(
             "GET", f"/findings?since={self.now - 7 * DAY}")
         self.assertEqual(code, 200)
-        self.assertNotIn("linkable", listed)
-        by_id = {row["id"]: row for row in listed["follow_ups"]}
-        self.assertEqual((by_id[rows["ledger"]]["state"],
-                          by_id[rows["ledger"]]["being_fixed_by"]),
-                         ("being_fixed", open_key))
+        self.assertFalse(listed["linkable"])
 
-    def test_post_link_refuses_custom_completed_linear_state_after_observation(self):
-        from holophyte.board import board_sync
-        from holophyte.config.project import Project
-        rows = self.seed_follow_ups()
-        shipped_key = self.seed_ticket(45)
-        wontfix_key = self.seed_ticket(46)
-        open_key = self.seed_ticket(47)
-        store.hold(self.conn, self.project_id, "paused for observation")
-        cfg = '[board]\nmode = "store"\nproject_id = "proj-1"\nteam = "KO"\n'
-        self.start_with_actions(cfg)
+        code, _, body = self.post_link({"id": rows["ledger"], "key": open_key})
+        self.assertEqual(code, 409)
+        self.assertIn("native-board", body["error"])
 
-        class ObservedBoard:
-            native = False
-
-            def states(self, identifiers):
-                return {
-                    shipped_key: {"state": "completed", "name": "Shipped",
-                                  "column": None},
-                    wontfix_key: {"state": "canceled", "name": "Won't Fix",
-                                  "column": "canceled"},
-                    open_key: {"state": "open", "name": "In Review",
-                               "column": "ready"},
-                }
-
-        board_sync.observe_board(
-            Project.locate(self.target), self.conn, self.project_id,
-            ObservedBoard(), self.now, io.StringIO(), {}, 0)
-        before = list(self.conn.iterdump())
-
-        for key, expected_state in ((shipped_key, "merged"),
-                                    (wontfix_key, "canceled")):
-            with self.subTest(key=key):
-                code, _, body = self.post_link(
-                    {"id": rows["ledger"], "key": key})
-                self.assertEqual(code, 409, body)
-                self.assertEqual(body["state"], expected_state)
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+            cli_code = holo_cli.main([
+                "finding", "link", str(rows["ledger"]), open_key,
+                "-p", str(self.target)])
+        self.assertEqual(cli_code, 1, err.getvalue())
+        self.assertIn("native-board", err.getvalue())
         self.assertEqual(list(self.conn.iterdump()), before)
-
-        code, _, linked = self.post_link(
-            {"id": rows["ledger"], "key": open_key})
-        self.assertEqual(code, 200, linked)
-        self.assertEqual((linked["state"], linked["being_fixed_by"]),
-                         ("being_fixed", open_key))
 
     def test_post_link_refuses_landed_unresolved_factory_merge_without_writes(self):
         from holophyte.pr import pr_status
@@ -731,73 +675,6 @@ class FindingsLinkActionTests(_FindingsActionCase):
             code, _, body = self.post_link({"id": rows["ledger"], "key": fix_key})
         self.assertEqual(code, 503, body)
         self.assertEqual(list(self.conn.iterdump()), before)
-
-    def test_v75_linear_store_resolves_custom_board_states_before_linking(self):
-        import sqlite3
-        from contextlib import closing
-        rows = self.seed_follow_ups()
-        shipped_key = self.seed_ticket(49)
-        withdrawn_key = self.seed_ticket(50)
-        review_key = self.seed_ticket(51)
-        for key, state_name in ((shipped_key, "Shipped"),
-                                (withdrawn_key, "Withdrawn"),
-                                (review_key, "In Review")):
-            ticket = store.read.ticket_by_identifier(self.conn, key)
-            store.tickets.transition(self.conn, ticket.id, "in_flight")
-            run_id = store.claim(self.conn, self.project_id, ticket.id)
-            store.park(self.conn, run_id, "awaiting_merge_approval",
-                       "parked PR", pr_url="https://github.com/example/repo/pull/51",
-                       candidate_sha="a" * 40)
-            store.tickets.transition(self.conn, ticket.id, "blocked_on_operator")
-            store.set_board_state(self.conn, ticket.id, state_name)
-        self.conn.execute("ALTER TABLE tickets DROP COLUMN boardStateType")
-        self.conn.execute("PRAGMA user_version = 75")
-        self.conn.commit()
-        self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        self.conn.close()
-        with closing(sqlite3.connect(str(self.db))) as raw:
-            before = list(raw.iterdump())
-        self.start_with_actions('[board]\nproject_id = "proj-1"\nteam = "KO"\n')
-
-        states = {
-            shipped_key: {"state": "completed", "name": "Shipped", "column": None},
-            withdrawn_key: {"state": "canceled", "name": "Withdrawn",
-                            "column": "canceled"},
-            review_key: {"state": "open", "name": "In Review", "column": "ready"},
-        }
-        with patch.object(linear_provider, "states",
-                          side_effect=lambda ids, **k: {i: states[i] for i in ids}):
-            for key, expected_state in ((shipped_key, "merged"),
-                                        (withdrawn_key, "canceled")):
-                code, _, body = self.post_link({"id": rows["ledger"], "key": key})
-                self.assertEqual(code, 409, body)
-                self.assertEqual(body["state"], expected_state)
-                out, err = io.StringIO(), io.StringIO()
-                with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
-                    cli_code = holo_cli.main([
-                        "finding", "link", str(rows["ledger"]), key,
-                        "-p", str(self.target)])
-                self.assertEqual(cli_code, 1, err.getvalue())
-                self.assertIn(expected_state, err.getvalue())
-
-        with patch.object(linear_provider, "states",
-                          side_effect=RuntimeError("LINEAR_API_KEY not set")):
-            code, _, body = self.post_link(
-                {"id": rows["ledger"], "key": shipped_key})
-            self.assertEqual(code, 503, body)
-
-        with closing(sqlite3.connect(str(self.db))) as raw:
-            self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 75)
-            self.assertEqual(list(raw.iterdump()), before)
-
-        with patch.object(linear_provider, "states",
-                          side_effect=lambda ids, **k: {i: states[i] for i in ids}):
-            code, _, linked = self.post_link(
-                {"id": rows["ledger"], "key": review_key})
-        self.assertEqual(code, 200, linked)
-        self.assertEqual((linked["state"], linked["being_fixed_by"]),
-                         ("being_fixed", review_key))
-        self.conn = store.open(str(self.db))
 
 
 if __name__ == "__main__":

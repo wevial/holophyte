@@ -536,8 +536,9 @@ def _park_human(project, conn, run_id, provider, task_id, branch, sha, pull,
                 f" it:\n{quoted}", listed, reviewed=reviewed, park_kind="thread")
 
 
-def _direct_merge_pr(project, conn, run_id, pull, sha):
-    if conn is not None and run_id is not None:
+def _direct_merge_pr(project, conn, run_id, pull, sha, *, track_merge=False):
+    track = track_merge and conn is not None and run_id is not None
+    if track:
         store.record_event(
             conn, run_id, "pr_merge_requested",
             f"requesting direct merge of {pull.url} at {sha[:12]}",
@@ -547,7 +548,7 @@ def _direct_merge_pr(project, conn, run_id, pull, sha):
     try:
         return github.merge_pull_request(project, pull, sha)
     except github.MergeRefused:
-        if conn is not None and run_id is not None:
+        if track:
             store.record_event(
                 conn, run_id, "pr_merge_cleared",
                 f"{pull.url} merge refused by GitHub", level="detail",
@@ -581,13 +582,17 @@ def _merge_pr(project, conn, run_id, provider, task_id, branch, wt, sha, beat_s,
     if held:
         _park_on_pr(project, conn, run_id, provider, task_id, branch, sha, pull,
                     held, (), reviewed=reviewed)
+    native = (getattr(provider, "native", False) is True
+              or (provider is None and board_mode(project).kind == "native"))
     try:
         with heartbeat_while(conn, run_id, beat_s):
             # A queue on main lands the PR itself, main and PR tested together.
-            merge_sha = (merge_queue.land_through_queue(project, conn, run_id,
-                                                        pull, sha)
+            merge_sha = (merge_queue.land_through_queue(
+                             project, conn, run_id, pull, sha,
+                             track_merge=native)
                          if merge_queue.merge_queue_required(project, pull)
-                         else _direct_merge_pr(project, conn, run_id, pull, sha))
+                         else _direct_merge_pr(project, conn, run_id, pull,
+                                               sha, track_merge=native))
     except merge_queue.QueueLeft as left:
         removed = merge_queue.red_group(project, conn, run_id, pull, left)
         if removed is not None:
@@ -602,7 +607,7 @@ def _merge_pr(project, conn, run_id, provider, task_id, branch, wt, sha, beat_s,
                     f"GitHub refused the merge: {refused}", (),
                     reviewed=reviewed)
     print(f"[holo2] merged {pull.url} as {merge_sha[:12]}")
-    if conn is not None and run_id is not None:
+    if native and conn is not None and run_id is not None:
         run_state.record_landed_merge(conn, run_id, merge_sha)
     # Local main is not moved: the factory never pushes it.
     retire_merged_worktree(project, conn, run_id, task_id, branch)

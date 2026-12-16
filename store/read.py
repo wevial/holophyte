@@ -90,32 +90,23 @@ class Ticket:
     lastRunId: int | None
     blockedQuestion: str | None = None
     boardState: str | None = None
-    boardStateType: str | None = None
     pushState: str | None = None
     pushFrom: str | None = None
     pushAt: int | None = None
 
 
-def _ticket_state_type_sql(conn, alias=""):
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(tickets)")}
-    return f"{alias}boardStateType" if "boardStateType" in columns else "NULL"
-
-
 def ticket_by_id(conn, ticket_id):
-    state_type = _ticket_state_type_sql(conn)
     row = conn.execute(
         "SELECT id, linearIssueId, linearIdentifier, status,"
         " activeRunId, lastRunId, blockedQuestion, boardState,"
-        f" {state_type}, pushState, pushFrom, pushAt FROM tickets"
-        " WHERE id = ?",
+        " pushState, pushFrom, pushAt FROM tickets WHERE id = ?",
         (ticket_id,)).fetchone()
     if row is None:
         return None
     return Ticket(id=row[0], linearIssueId=row[1], linearIdentifier=row[2],
                   status=row[3], activeRunId=row[4], lastRunId=row[5],
                   blockedQuestion=row[6], boardState=row[7],
-                  boardStateType=row[8], pushState=row[9], pushFrom=row[10],
-                  pushAt=row[11])
+                  pushState=row[8], pushFrom=row[9], pushAt=row[10])
 
 
 @dataclass(frozen=True)
@@ -143,7 +134,6 @@ class BlockedTicket:
     title: str | None = None
     ticketUrl: str | None = None
     boardState: str | None = None
-    boardStateType: str | None = None
     outcome: str | None = None
     reviewRoundCount: int = 0
     waitsOn: tuple[tuple[str, str | None], ...] = ()
@@ -152,7 +142,6 @@ class BlockedTicket:
 def blocked_tickets(conn, project_id=None):
     columns = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
     pr_state = "r.prSeenState" if "prSeenState" in columns else "NULL AS prSeenState"
-    state_type = _ticket_state_type_sql(conn, "t.")
     where, params = "t.status = 'blocked_on_operator'", ()
     if project_id is not None:
         where += " AND t.projectId = ?"
@@ -168,7 +157,7 @@ def blocked_tickets(conn, project_id=None):
         " (SELECT COUNT(*) FROM reviewRounds rr WHERE rr.runId = r.id"
         " AND rr.verdict != 'error'),"
         " t.projectId, t.dependsOn,"
-        f" {_pr_seen_media_sql(columns)}, {state_type}"
+        f" {_pr_seen_media_sql(columns)}"
         " FROM tickets t LEFT JOIN runs r ON r.id = t.lastRunId"
         f" WHERE {where} ORDER BY t.id", params).fetchall()
     deps = _dependency_rows(conn) if any(
@@ -178,8 +167,7 @@ def blocked_tickets(conn, project_id=None):
                           askedMs=row[4] if row[4] is not None else row[5],
                           prUrl=row[6], prSeenChecks=row[7],
                           prSeenReview=row[8], prSeenThreads=row[9], ticketUrl=row[10],
-                          boardState=row[11], boardStateType=row[28],
-                          parkKind=row[12],
+                          boardState=row[11], parkKind=row[12],
                           prSeenTitle=row[13], title=row[14], outcome=row[15],
                           prSeenOpenThreads=row[16],
                           prSeenOpenThreadsFloor=row[17], prSeenState=row[18],

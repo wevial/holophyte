@@ -3,7 +3,6 @@ import contextlib
 from datetime import datetime, timezone
 
 import store
-import store.follow_ups
 import store.read
 import store.tickets
 from holophyte import deadline
@@ -164,8 +163,7 @@ def _record(conn, ticket, answer, now, out, ask_ms):
         if closed and row[4] is None:
             return None, None
         store.set_board_state(conn, ticket.id, answer["name"],
-                              column=answer["column"],
-                              state_type=answer["state"])
+                              column=answer["column"])
         run = None
         if not closed:
             store.set_gone_since(conn, ticket.id, None)
@@ -230,13 +228,10 @@ def _gone(conn, ticket, row, now, out, ask_ms):
 def _abortable(conn, run_id):
     if run_id is None or abort_requested(conn, run_id):
         return None
-    phase, merge_sha = conn.execute(
-        "SELECT phase, mergeSha FROM runs WHERE id = ?",
-        (run_id,)).fetchone()
+    (phase,) = conn.execute("SELECT phase FROM runs WHERE id = ?",
+                            (run_id,)).fetchone()
     # A run parked on its pull request is reconcile's _close_canceled() to end.
-    if phase in store.PARKED_PHASES or phase == "merging" or merge_sha is not None:
-        return None
-    return run_id
+    return None if phase in store.PARKED_PHASES else run_id
 
 
 def _abort_canceled(target, conn, board, ticket, run_id, out):
@@ -272,8 +267,6 @@ def _retire(conn, ticket, row, now, out):
     else:
         line += "; no run to record the intervention against"
     store.tickets.walk_ticket(conn, ticket.id, "abandoned")
-    store.follow_ups.unlink_ticket_follow_ups(
-        conn, None, identifier, now=now, ticket_id=ticket.id)
     print(line, file=out)
 
 

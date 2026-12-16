@@ -84,8 +84,7 @@ CREATE TABLE IF NOT EXISTS tickets (
     pushFrom             TEXT,
     pushAt               INTEGER,
     goneSince            INTEGER,
-    parentTicketId       INTEGER REFERENCES tickets (id), -- the story it serves
-    boardStateType       TEXT
+    parentTicketId       INTEGER REFERENCES tickets (id)  -- the story it serves
 );
 
 CREATE TABLE IF NOT EXISTS ticketCriteria (

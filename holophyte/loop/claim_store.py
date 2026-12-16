@@ -47,10 +47,10 @@ def sync_board(target, conn, project, provider, now=None,
     from holophyte.admission import held_line
     from holophyte.host.supervisor import linear_budget_low
     from holophyte.loop.dispatch import _mirror_queue
-    from holophyte.loop.follow_ups import retry_unsettled_linked
-    retry_unsettled_linked(conn, project)
     if getattr(provider, "native", False) is True:
+        from holophyte.loop.follow_ups import retry_unsettled_linked
         freshness.recheck_stale(target, conn, project, provider)
+        retry_unsettled_linked(conn, project)
         with store.transaction(conn):
             store.board.resolve_dependencies(conn, project)
         return SYNCED

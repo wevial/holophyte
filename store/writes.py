@@ -3,12 +3,11 @@ import time
 from .schema import _transaction
 
 
-def set_board_state(conn, ticket_id, state, column=None, state_type=None):
+def set_board_state(conn, ticket_id, state, column=None):
     with _transaction(conn):
         conn.execute("UPDATE tickets SET boardState = ?,"
-                     " boardColumn = COALESCE(?, boardColumn),"
-                     " boardStateType = ? WHERE id = ?",
-                     (state, column, state_type, ticket_id))
+                     " boardColumn = COALESCE(?, boardColumn) WHERE id = ?",
+                     (state, column, ticket_id))
 
 
 def set_gone_since(conn, ticket_id, at):

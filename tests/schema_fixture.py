@@ -26,7 +26,7 @@ DOCUMENTED_COLUMNS = {
         # the daemon serves the contract the run worked from (KO-328).
         "body",
         # Claim-time Linear issue URL for console ticket links (KO-478).
-        "url", "boardState", "boardStateType",
+        "url", "boardState",
         # Board-owned fields, the current revision and a pending push (KO-733).
         "boardColumn", "priority", "labels", "filedAt", "boardUpdatedAt",
         "revision", "pushState", "pushFrom", "pushAt", "goneSince",

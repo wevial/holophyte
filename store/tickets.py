@@ -231,7 +231,6 @@ def mirror_ticket(
     body="",
     url=None,
     board_state=None,
-    board_state_type=None,
     priority=None,
     labels=None,
     board_column=None,
@@ -263,16 +262,14 @@ def mirror_ticket(
                 "INSERT INTO tickets"
                 " (projectId, linearIssueId, linearIdentifier, title, body,"
                 "  status, acceptanceCriteria, verificationCommands, timeBoxMs,"
-                "  affinity, dependsOn, mirroredAt, url, boardState,"
-                "  boardStateType, priority, labels, boardColumn, filedAt,"
-                "  boardUpdatedAt)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "  affinity, dependsOn, mirroredAt, url, boardState, priority,"
+                "  labels, boardColumn, filedAt, boardUpdatedAt)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     project_id, linear_issue_id, linear_identifier, title,
                     body, derived, criteria, commands, time_box_ms, affinity,
                     "[]" if depends is None else depends, now, url, board_state,
-                    board_state_type, priority,
-                    "[]" if labels is None else labels, board_column,
+                    priority, "[]" if labels is None else labels, board_column,
                     filed_at, board_updated_at,
                 ),
             ).lastrowid
@@ -290,8 +287,7 @@ def mirror_ticket(
                 " status = ?, acceptanceCriteria = ?, verificationCommands = ?,"
                 " timeBoxMs = ?, affinity = ?,"
                 " dependsOn = COALESCE(?, dependsOn), mirroredAt = ?,"
-                " url = ?, boardState = ?, boardStateType = ?,"
-                " priority = COALESCE(?, priority),"
+                " url = ?, boardState = ?, priority = COALESCE(?, priority),"
                 " labels = COALESCE(?, labels),"
                 " boardColumn = COALESCE(?, boardColumn),"
                 " filedAt = COALESCE(?, filedAt),"
@@ -300,8 +296,8 @@ def mirror_ticket(
                 (
                     linear_identifier, title, body, status, criteria, commands,
                     time_box_ms, affinity, depends, now, url, board_state,
-                    board_state_type, priority, labels, board_column, filed_at,
-                    board_updated_at, ticket_id,
+                    priority, labels, board_column, filed_at, board_updated_at,
+                    ticket_id,
                 ),
             )
         if row is None or row[3:] != (body, criteria, commands):

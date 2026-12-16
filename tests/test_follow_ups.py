@@ -27,7 +27,6 @@ from follow_up_fixture import (  # noqa: E402
     LoopRuns,
     NativeProject,
     Recording,
-    WithdrawnLinear,
     event_at_under_lock,
     events,
 )
@@ -559,145 +558,22 @@ class LinearMergeTests(LoopRuns):
             "SELECT kind, settledAt FROM followUps ORDER BY id"),
             [("feature", None), ("guardrail", None)])
 
-    def test_linear_mirrored_ticket_links_and_settles_on_loop_merge(self):
-        from loop_fixture import StubProvider, a_task
-        task = a_task(2)
-        board, _, ledger_id = self._seed_linear_link(
-            task["id"], task["issue_id"], FIX)
-        row = self._linear_follow_up(ledger_id)
-        self.assertEqual((row.state, row.being_fixed_by),
-                         ("being_fixed", task["id"]))
+    def test_linear_local_merge_skips_native_merge_guard_and_linked_settlement(self):
+        board = Recording(key="KO-901")
         with patch("holophyte.loop.merge_gate._begin_native_merge",
-                   side_effect=AssertionError("native stop guard ran")):
-            out = self.merge(board, Commit("linear fix"), APPROVE,
-                             provider=StubProvider(task))
-        row = self._linear_follow_up(ledger_id)
-        self.assertEqual((row.state, row.addressed_by, row.being_fixed_by),
-                         ("addressed", task["id"], None), out)
+                   side_effect=AssertionError("native stop guard ran")), \
+                patch.object(store, "record_merge_landed",
+                             side_effect=AssertionError("landed write ran")), \
+                patch("holophyte.loop.follow_ups.settle_linked",
+                      side_effect=AssertionError("linked settlement ran")), \
+                patch("holophyte.loop.dispatch.settle_linked",
+                      side_effect=AssertionError("dispatch linked ran")), \
+                patch("holophyte.loop.follow_ups.retry_unsettled_linked",
+                      side_effect=AssertionError("linked retry ran")):
+            out = self.merge(board, Commit("linear work"), APPROVE)
 
-    def test_linear_key_rename_still_settles_linked_finding_on_merge(self):
-        from loop_fixture import StubProvider, a_task
-        board, project_id, ledger_id = self._seed_linear_link(
-            "KO-132", "issue-rename", FIX)
-        renamed = dict(a_task(7), id="NEW-7", issue_id="issue-rename")
-        with closing(open_store(self.project)) as conn:
-            store.tickets.mirror_ticket(
-                conn, project_id, linear_issue_id="issue-rename",
-                linear_identifier="NEW-7", title=renamed["title"])
-        row = self._linear_follow_up(ledger_id)
-        self.assertEqual((row.state, row.being_fixed_by),
-                         ("being_fixed", "NEW-7"))
-        out = self.merge(board, Commit("renamed fix"), APPROVE,
-                         provider=StubProvider(renamed))
-        row = self._linear_follow_up(ledger_id)
-        self.assertEqual((row.state, row.addressed_by, row.being_fixed_by),
-                         ("addressed", "NEW-7", None), out)
-
-    def test_linear_reconcile_cancellation_unlinks_linked_finding(self):
-        from holophyte.host import reconcile
-        _, project_id, ledger_id = self._seed_linear_link(
-            "KO-132", "issue-cancel", FIX)
-
-        class CanceledLinear:
-            def fetch_task(self, identifier):
-                return {"id": identifier, "board_state": "Canceled",
-                        "board_state_type": "canceled", "column": "canceled"}
-
-            def closed_identifiers(self, identifiers):
-                return {"KO-132": "canceled"}
-
-        with closing(open_store(self.project)) as conn, \
-                patch("sys.stdout", io.StringIO()):
-            reconcile._reconcile_mirror(
-                conn, project_id, CanceledLinear(), self.project)
-        self.assertEqual(
-            self.read("SELECT status, boardState FROM tickets"
-                      " WHERE linearIdentifier = 'KO-132'"),
-            [("abandoned", "Canceled")])
-        row = self._linear_follow_up(ledger_id)
-        self.assertEqual((row.state, row.addressed_by, row.being_fixed_by),
-                         ("ledger", None, None))
-
-    def test_linear_parked_pr_custom_canceled_state_checks_github_and_unlinks(self):
-        from holophyte.host import reconcile
-        from holophyte.pr import pr_status
-        _, project_id, ledger_id = self._seed_linear_link(
-            "KO-132", "issue-park-cancel", FIX)
-        self._park_linear_pr(project_id, "KO-132", "issue-park-cancel", "a" * 40)
-        board, reads = WithdrawnLinear(), []
-        def fake_status(target, pull):
-            reads.append(pull.url)
-            return pr_status.PullStatus(
-                merged=False, closed=False, in_merge_queue=False)
-        with closing(open_store(self.project)) as conn, \
-                patch.object(pr_status, "pull_status", side_effect=fake_status), \
-                patch("sys.stdout", io.StringIO()):
-            reconcile._reconcile_mirror(conn, project_id, board, self.project)
-        self.assertEqual(reads, [URL])
-        self.assertEqual(
-            self.read("SELECT status, boardState, boardStateType FROM tickets"
-                      " WHERE linearIdentifier = 'KO-132'"),
-            [("abandoned", "Withdrawn", "canceled")])
-        self.assertEqual(self._linear_follow_up(ledger_id).state, "ledger")
-
-        self._park_linear_pr(project_id, "KO-133", "issue-park-merged",
-                             "b" * 40, ledger_id=ledger_id)
-        merged = pr_status.PullStatus(
-            merged=True, closed=True, merge_sha="c" * 40, merged_by="octocat")
-        with closing(open_store(self.project)) as conn, \
-                patch.object(pr_status, "pull_status", return_value=merged), \
-                patch("holophyte.babysit.queue_eject.unlabel_ended_run"), \
-                patch("sys.stdout", io.StringIO()):
-            reconcile._reconcile_mirror(conn, project_id, board, self.project)
-        self.assertEqual(
-            self.read("SELECT status FROM tickets"
-                      " WHERE linearIdentifier = 'KO-133'"),
-            [("merged",)])
-        row = self._linear_follow_up(ledger_id)
-        self.assertEqual((row.state, row.being_fixed_by),
-                         ("being_fixed", "KO-133"))
-
-    def test_linear_cancel_keeps_queued_pr_and_link_until_github_lands(self):
-        from holophyte.host import reconcile
-        from holophyte.pr import pr_status
-        _, project_id, ledger_id = self._seed_linear_link(
-            "KO-134", "issue-queued-cancel", FIX)
-        self._park_linear_pr(project_id, "KO-134", "issue-queued-cancel",
-                             "a" * 40, queued=True)
-        board, reads = WithdrawnLinear(), []
-        queued = pr_status.PullStatus(
-            merged=False, closed=False, in_merge_queue=True)
-        with closing(open_store(self.project)) as conn, \
-                patch.object(pr_status, "pull_status",
-                             side_effect=lambda _t, p: (reads.append(p.url),
-                                                        queued)[1]), \
-                patch("sys.stdout", io.StringIO()):
-            reconcile._reconcile_mirror(conn, project_id, board, self.project)
-        self.assertEqual(reads, [URL])
-        self.assertEqual(
-            self.read("SELECT status, boardStateType FROM tickets"
-                      " WHERE linearIdentifier = 'KO-134'"),
-            [("blocked_on_operator", "canceled")])
-        self.assertEqual(self._linear_follow_up(ledger_id).state, "being_fixed")
-
-        merged = pr_status.PullStatus(
-            merged=True, closed=True, merge_sha="d" * 40, merged_by="octocat")
-        with closing(open_store(self.project)) as conn, \
-                patch.object(pr_status, "pull_status",
-                             side_effect=lambda _t, p: (reads.append(p.url),
-                                                        merged)[1]), \
-                patch("holophyte.babysit.queue_eject.unlabel_ended_run"), \
-                patch("sys.stdout", io.StringIO()):
-            reconcile._reconcile_at_startup(
-                self.project, conn, project_id, board)
-        self.assertEqual(len(reads), 2)
-        self.assertEqual(
-            self.read("SELECT status FROM tickets"
-                      " WHERE linearIdentifier = 'KO-134'"),
-            [("merged",)])
-        row = self._linear_follow_up(ledger_id)
-        self.assertEqual((row.state, row.addressed_by, row.being_fixed_by),
-                         ("addressed", "KO-134", None))
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)],
+                         out)
 
 
 class AddressFollowUpTests(FollowUpCliCase):
@@ -1466,24 +1342,6 @@ class LinkFollowUpTests(FollowUpCliCase):
                 called, at, released = event_at_under_lock(
                     self.project.store_path, self.conn, kind, row_id, fn, args)
                 self.assertTrue(called <= at < released)
-
-    def test_link_on_v75_store_refuses_unknown_untouched_and_migrates_valid(self):
-        fix_key = self.file_ticket()
-        ledger_id = self.add_follow_up("guardrail", "v75 link", settle_as="ledger")
-        before = self._downgrade_store_v75()
-        code, _, err = self.run_holo("finding", "link", str(ledger_id), "NAT-999")
-        self.assertNotEqual(code, 0)
-        self.assertIn("not a ticket of this project", err)
-        with closing(sqlite3.connect(str(self.project.store_path))) as raw:
-            self.assertEqual(raw.execute("PRAGMA user_version").fetchone()[0], 75)
-            self.assertEqual(list(raw.iterdump()), before)
-        code, _, err = self.run_holo("finding", "link", str(ledger_id), fix_key)
-        self.assertEqual(code, 0, err)
-        self.conn = open_store(self.project)
-        self.assertEqual(
-            self.conn.execute("PRAGMA user_version").fetchone()[0],
-            store.schema.SCHEMA_VERSION)
-        self._assert_state(ledger_id, "being_fixed", being_fixed_by=fix_key)
 
 
 if __name__ == "__main__":

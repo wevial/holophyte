@@ -16,7 +16,7 @@ from .ddl import _INTERVENTIONS_DDL, INDEXES, SCHEMA
 
 # Both literals, never expressions: `fetched_schema()` in
 # holophyte/loop/pool_handoff.py reads them with `ast.literal_eval`.
-SCHEMA_VERSION = 76
+SCHEMA_VERSION = 75
 
 # The oldest version whose builds can still read and write a store at
 # SCHEMA_VERSION. On each bump keep it for an additive change, else raise it
@@ -307,7 +307,6 @@ ADDED_COLUMNS = (
     ("reviewRounds", "reply", "reply TEXT"),
     ("runs", "pipelineId", "pipelineId INTEGER REFERENCES pipelines (id)"),
     ("reviewRounds", "consolidatedBy", "consolidatedBy TEXT"),
-    ("tickets", "boardStateType", "boardStateType TEXT"),
 )
 
 

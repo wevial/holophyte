@@ -1377,7 +1377,8 @@ from history.
    "reason": "implementer: criterion C4 cannot be met as written: the export has no header field",
    "at": 1788452000000, "revision": 2, "revised_ms": 1788452600000,
    "requeue_note": "C4 now names the export's columns"}
- ]}
+ ],
+ "linkable": false}
 ```
 
 Review findings across runs, from `since` on, in one read: what the
@@ -1410,7 +1411,9 @@ named their row reads `ledger` for a `guardrail` and `superseded` for a
 merging) when `state` is `addressed`, and null otherwise; `being_fixed_by` is
 the open ticket key recorded by `POST /actions/finding-link` (or `holo finding
 link`) when `state` is `being_fixed`, and null otherwise; an older daemon
-leaves both out. The route serves rows, not
+leaves both out. `linkable` is true when the project uses a native board
+(`[board] kind = "native"`) and therefore accepts `POST /actions/finding-link`,
+and false otherwise; an older daemon leaves it out. The route serves rows, not
 fates: which group a finding falls
 in is the console's to work out.
 
@@ -2356,7 +2359,7 @@ board cannot be reached to verify a ticket key, is 503.
 ## `POST /actions/finding-link`
 
 Opened by `[serve] actions = true` ([The daemon's actions](daemon.md)),
-behind its token. It
+behind its token, for native-board projects (`[board] kind = "native"`). It
 links a follow-up in state `ledger`, `unfiled` or
 `being_fixed` to an open ticket of the project (not merged or canceled),
 recording a `follow_up_linked` event on the follow-up's run with the follow-up
@@ -2374,7 +2377,7 @@ answers 200 with `ok: true`, `detail`, `action`, `recorded` (null) and every
 field of the updated follow-up body (`state`: `"being_fixed"`,
 `being_fixed_by`: `key`, `addressed_by`: null).
 
-A missing or non-positive
+A non-native project is 409 with `{"error": ...}`. A missing or non-positive
 `id`, a missing, malformed or unknown `key`, or a
 non-string `note` is 400 with `{"error": ...}`. An unknown follow-up `id` is
 404 with `{"error": "no such follow-up", "id": ..., "detail": ...}`. A

@@ -3,7 +3,6 @@ from __future__ import annotations
 import io
 import json
 import os
-import sqlite3
 import sys
 import threading
 import time
@@ -12,13 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fake_agent import (  # noqa: E402
-    APPROVE,
-    REQUEST_CHANGES,
-    Commit,
-    FakeAgent,
-    no_agent_processes,
-)
+from fake_agent import FakeAgent, no_agent_processes  # noqa: E402
 from loop_fixture import VALID_BODY, LoopFixture  # noqa: E402
 
 import holophyte.cli.entry  # noqa: E402
@@ -62,15 +55,6 @@ class Recording(LinearBoard):
         if self.refusal is not None:
             raise self.refusal
         return self.key
-
-
-class WithdrawnLinear(Recording):
-    def fetch_task(self, identifier):
-        return {"id": identifier, "board_state": "Withdrawn",
-                "board_state_type": "canceled", "column": "canceled"}
-
-    def closed_identifiers(self, identifiers):
-        return {i: "canceled" for i in identifiers}
 
 
 def event_at_under_lock(store_path, conn, kind, row_id, fn, args):
@@ -121,29 +105,6 @@ class LoopRuns(LoopFixture):
         with closing(open_store(self.project)) as conn:
             return events(conn, 1, kind)
 
-    def _linear_follow_up(self, ledger_id):
-        with closing(open_store(self.project)) as conn:
-            return next(r for r in store.follow_ups.follow_ups_since(conn, 0)
-                        if r.id == ledger_id)
-
-    def _seed_linear_link(self, task_id, issue_id, fix_commit):
-        self.configure('[board]\nproject_id = "project-under-test"\n'
-                       'team = "team-under-test"\n')
-        board = Recording(key="KO-901")
-        self.merge(board, Commit("origin"), REQUEST_CHANGES,
-                   Commit(fix_commit), APPROVE)
-        [(ledger_id,)] = self.read(
-            "SELECT id FROM followUps WHERE kind = 'guardrail'")
-        [(project_id,)] = self.read("SELECT id FROM projects")
-        with closing(open_store(self.project)) as conn:
-            store.tickets.mirror_ticket(
-                conn, project_id, linear_issue_id=issue_id,
-                linear_identifier=task_id, title="Linear fix")
-        code, _, err = self._run_holo_project(
-            "finding", "link", str(ledger_id), task_id)
-        self.assertEqual(code, 0, err)
-        return board, project_id, ledger_id
-
     def _seed_legacy_store(self):
         legacy_target = self.target.parent / "legacy-repo"
         legacy_target.mkdir()
@@ -170,36 +131,6 @@ class LoopRuns(LoopFixture):
         store.follow_ups.settle_filed(conn, filed_id, "NAT-90", now=2002)
         return legacy_target, legacy_dir, legacy_db, conn, fix_key, ledger_id, filed_id
 
-    def _park_linear_pr(self, project_id, identifier, issue_id, sha,
-                        ledger_id=None, *, queued=False, board_state=None):
-        with closing(open_store(self.project)) as conn:
-            ticket = store.read.ticket_by_identifier(conn, identifier)
-            ticket_id = (ticket.id if ticket is not None else
-                         store.tickets.mirror_ticket(
-                             conn, project_id, linear_issue_id=issue_id,
-                             linear_identifier=identifier, title=identifier))
-            store.tickets.walk_ticket(conn, ticket_id, "in_flight")
-            run_id = store.claim(conn, project_id, ticket_id)
-            advance_phase(conn, run_id, "merge_gate")
-            if queued:
-                store.record_event(
-                    conn, run_id, "merge_queue_enqueued",
-                    f"{URL} enqueued at {sha[:12]}", level="detail",
-                    payload=json.dumps({"pr_url": URL, "sha": sha}))
-            store.park(conn, run_id, "awaiting_merge_approval",
-                       "awaiting approval", pr_url=URL, candidate_sha=sha)
-            store.tickets.transition(conn, ticket_id, "blocked_on_operator")
-            if board_state is not None:
-                store.set_board_state(conn, ticket_id, board_state)
-        if ledger_id is not None:
-            err = io.StringIO()
-            with patch.object(sys, "stdout", io.StringIO()), \
-                    patch.object(sys, "stderr", err):
-                code = holo_cli.main([
-                    "finding", "link", str(ledger_id), identifier,
-                    "-p", str(self.target)])
-            self.assertEqual(code, 0, err.getvalue())
-
     def _run_holo_project(self, *argv, target=None):
         out, err = io.StringIO(), io.StringIO()
         with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
@@ -209,15 +140,6 @@ class LoopRuns(LoopFixture):
             except SystemExit as stop:
                 code = stop.code if isinstance(stop.code, int) else 1
         return code, out.getvalue(), err.getvalue()
-
-    def _downgrade_project_v75(self):
-        with closing(open_store(self.project)) as conn:
-            conn.execute("ALTER TABLE tickets DROP COLUMN boardStateType")
-            conn.execute("PRAGMA user_version = 75")
-            conn.commit()
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        with closing(sqlite3.connect(str(self.project.store_path))) as raw:
-            return list(raw.iterdump())
 
 
 class NativeProject(LoopRuns):
@@ -452,12 +374,3 @@ class FollowUpCliCase(NativeProject):
 
     def _fail_queued_on_502(self, key, suffix):
         self._fail_pr_merge_on_502(key, suffix, queued=True)
-
-    def _downgrade_store_v75(self):
-        self.conn.execute("ALTER TABLE tickets DROP COLUMN boardStateType")
-        self.conn.execute("PRAGMA user_version = 75")
-        self.conn.commit()
-        self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        self.conn.close()
-        with closing(sqlite3.connect(str(self.project.store_path))) as raw:
-            return list(raw.iterdump())

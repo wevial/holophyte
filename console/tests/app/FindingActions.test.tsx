@@ -65,7 +65,7 @@ interface Post {
  *  `/status` without `actions` when `actions` is null, or with
  *  `projectDaemon` the project's own daemon at DEMO; each POST recorded in
  *  `posts` and answered by `answer`. */
-function daemon(opts: { runs: FindingsRun[]; followUps?: FollowUpRow[]; actions: boolean | null; live?: Status["runs"]; projectDaemon?: boolean; answer?: (post: Post) => Promise<Response> }) {
+function daemon(opts: { runs: FindingsRun[]; followUps?: FollowUpRow[]; actions: boolean | null; linkable?: boolean; live?: Status["runs"]; projectDaemon?: boolean; answer?: (post: Post) => Promise<Response> }) {
   const posts: Post[] = [];
   const base = opts.projectDaemon ? DEMO : PROJECT;
   const { actions: _served, ...rest } = working;
@@ -82,7 +82,7 @@ function daemon(opts: { runs: FindingsRun[]; followUps?: FollowUpRow[]; actions:
     if (!opts.projectDaemon && url === `${DEMO}/attention`) return Response.json({ level: "none", now: NOW, items: [] });
     if (url === `${base}/status`) return Response.json(status());
     if (url === `${base}/attention`) return Response.json({ level: "none", now: NOW, project: "/srv/dev/demo", items: [] });
-    if (url.startsWith(`${base}/findings?`)) return Response.json({ ...pinned, since: 0, runs: opts.runs, follow_ups: opts.followUps ?? [] });
+    if (url.startsWith(`${base}/findings?`)) return Response.json({ ...pinned, since: 0, runs: opts.runs, follow_ups: opts.followUps ?? [], linkable: opts.linkable ?? true });
     return new Response("not found", { status: 404 });
   };
   return { fetch, posts };
@@ -527,4 +527,38 @@ test("after a findings outage during which an external unlink restores the ledge
   expect(buttonOf(row, /^Link ticket$/)).toBeDefined();
   expect(buttonOf(row, /^Mark addressed$/)).toBeDefined();
   expect(buttonOf(row, /^Unlink$/)).toBeUndefined();
+});
+
+test("a non-linkable project omits Link ticket while keeping Mark addressed and Unlink", async () => {
+  const unfiled = followUp(12, "Retry the board sync on timeout", { kind: "feature", state: "unfiled", error: "board refused" });
+  const linked = followUp(16, "Guard the empty diff check", { kind: "guardrail", state: "being_fixed", being_fixed_by: "DEMO-2" });
+  const opts: Parameters<typeof daemon>[0] = {
+    runs: [],
+    followUps: [ledgerFollowUp, unfiled, linked],
+    actions: true,
+    linkable: false,
+    answer: async () => {
+      opts.followUps = [ledgerFollowUp, unfiled, { ...linked, state: "ledger", being_fixed_by: null }];
+      return Response.json({ action: "finding-unlink", ok: true, detail: "follow-up 16 unlinked", ...linked, state: "ledger", being_fixed_by: null });
+    },
+  };
+  await mount(daemon(opts).fetch);
+
+  const ledgerRow = unfold("Follow-ups", "Fail the export test");
+  expect(buttonOf(ledgerRow, /^Mark addressed$/)).toBeDefined();
+  expect(buttonOf(ledgerRow, /^Link ticket$/)).toBeUndefined();
+
+  const unfiledRow = unfold("Follow-ups", "Retry the board sync");
+  expect(buttonOf(unfiledRow, /^Mark addressed$/)).toBeDefined();
+  expect(buttonOf(unfiledRow, /^Link ticket$/)).toBeUndefined();
+
+  const linkedRow = unfold("Follow-ups", "Guard the empty diff check");
+  expect(buttonOf(linkedRow, /^Unlink$/)).toBeDefined();
+  await act(async () => {
+    fireEvent.click(buttonOf(linkedRow, /^Unlink$/)!);
+    await settle();
+  });
+  for (let step = 0; step < 3; step += 1) await act(settle);
+  expect(buttonOf(linkedRow, /^Mark addressed$/)).toBeDefined();
+  expect(buttonOf(linkedRow, /^Link ticket$/)).toBeUndefined();
 });
