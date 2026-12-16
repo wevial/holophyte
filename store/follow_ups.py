@@ -264,7 +264,7 @@ def _check_linkable(conn, follow_up_id, key):
             f"follow-up {follow_up_id} is {state}; only ledger, unfiled or"
             " linked follow-ups can be linked", state)
     ticket = conn.execute(
-        "SELECT t.status, t.boardColumn,"
+        "SELECT t.status, t.boardColumn, t.boardState,"
         " EXISTS (SELECT 1 FROM runs r WHERE r.ticketId = t.id"
         "         AND ((r.outcome = 'merged'"
         "               AND NOT EXISTS (SELECT 1 FROM runEvents e"
@@ -273,23 +273,20 @@ def _check_linkable(conn, follow_up_id, key):
         "              OR (r.endedAt IS NULL AND r.mergeSha IS NOT NULL)"
         "              OR (r.id = t.lastRunId AND r.endedAt IS NULL"
         "                  AND r.phase = 'blocked_on_operator'"
-        "                  AND r.parkKind IS NOT 'contradiction'))),"
-        " EXISTS (SELECT 1 FROM runs r WHERE r.ticketId = t.id"
-        "         AND r.endedAt IS NULL AND r.phase = 'merging')"
+        "                  AND r.parkKind IS NOT 'contradiction')))"
         " FROM tickets t WHERE t.projectId = ? AND t.linearIdentifier = ?",
         (row[13], key)).fetchone()
     if ticket is None:
         raise ValueError(f"{key!r} is not a ticket of this project")
-    status, column, merged_run, merging = ticket
+    status, column, board_state, merged_run = ticket
     closed = ("merged" if status == "merged" or merged_run
+              or board_state == "Done"
               else "canceled" if column == "canceled"
+              or board_state in ("Canceled", "Cancelled", "Duplicate")
               else "abandoned" if status == "abandoned" else None)
     if closed is not None:
         raise AddressRefused(
             f"{key} is {closed}; link an open ticket instead", closed)
-    if merging:
-        raise AddressRefused(
-            f"{key} is merging; wait for the merge to finish", "merging")
     return row
 
 

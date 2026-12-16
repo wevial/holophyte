@@ -544,6 +544,12 @@ def _land_github_merge(target, conn, provider, ticket, pull, status):
         store.release(conn, run_id, "merged", merge_sha=sha)
         store.set_question(conn, ticket.id, None)
         store.tickets.walk_ticket(conn, ticket.id, "merged")
+        queued_merge = conn.execute(
+            "SELECT 1 FROM runEvents WHERE runId = ?"
+            " AND kind = 'merge_queue_parked'", (run_id,)).fetchone() is not None
+    if queued_merge:
+        from holophyte.loop.follow_ups import settle_linked
+        settle_linked(conn, run_id)
     mirror_push(conn, ticket.id, provider)
     close_reverted(conn, run_id, provider)
     from holophyte.babysit.queue_eject import unlabel_ended_run

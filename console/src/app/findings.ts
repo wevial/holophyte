@@ -48,8 +48,8 @@ export const HOST_ONLY = "Only a host daemon files tickets";
 export type RowAction =
   | { kind: "steer"; base: string; ticket: string; note: string; off: string | null }
   | { kind: "file"; base: string; body: string; off: string | null }
-  | { kind: "address"; base: string; id: number; linkable: boolean; off: string | null }
-  | { kind: "unlink"; base: string; id: number; key: string; linkable: boolean; off: string | null };
+  | { kind: "address"; base: string; id: number; off: string | null }
+  | { kind: "unlink"; base: string; id: number; key: string; off: string | null };
 
 /** One folding row of the page, built from a finding, a follow-up or an advisory thread. */
 export interface FindingRowView {
@@ -286,15 +286,15 @@ function sourceOf(row: FollowUpRow, run: FindingsRun | undefined): Finding | und
   return findings.find((finding) => findingPath(finding) === row.path && (row.line == null || finding.line === row.line));
 }
 
-function followUpRow(project: string, base: string, row: FollowUpRow, run: FindingsRun | undefined, actions: boolean, linkable: boolean, read: number): FindingRowView {
+function followUpRow(project: string, base: string, row: FollowUpRow, run: FindingsRun | undefined, actions: boolean, read: number): FindingRowView {
   const source = sourceOf(row, run);
   const { title, text } = titled(row.text);
   const addressable = row.state === "ledger" || row.state === "unfiled";
   const off = actions ? null : ACTIONS_OFF;
   const action: RowAction | null = addressable
-    ? { kind: "address", base, id: row.id, linkable, off }
+    ? { kind: "address", base, id: row.id, off }
     : row.state === "being_fixed"
-      ? { kind: "unlink", base, id: row.id, key: row.being_fixed_by ?? "the ticket", linkable, off }
+      ? { kind: "unlink", base, id: row.id, key: row.being_fixed_by ?? "the ticket", off }
       : null;
   return {
     key: `${base} follow-up ${row.id}`,
@@ -381,10 +381,9 @@ function addHost(page: FindingsPage, host: Host, answer: Findings, window: Findi
       page.followUps.push({ pending: false, at: newestRound(run), row: advisoryRow(project, host.base, run, advisory, index, actions, read) });
     });
   }
-  const linkable = answer.linkable === true;
   for (const row of answer.follow_ups) {
     const run = answer.runs.find((each) => each.run === row.run);
-    page.followUps.push({ pending: row.state === "pending", at: row.created_ms, row: followUpRow(project, host.base, row, run, actions, linkable, read) });
+    page.followUps.push({ pending: row.state === "pending", at: row.created_ms, row: followUpRow(project, host.base, row, run, actions, read) });
     if (row.kind === "feature" && row.state === "pending") page.drafts += 1;
   }
   for (const defect of answer.ticket_defects) page.defects.push({ ...defect, project, base: host.base, actions });

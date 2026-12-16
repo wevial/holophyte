@@ -98,9 +98,10 @@ RUNS_PAGE = 100
 
 
 class QueueLeft(Exception):
-    def __init__(self, why, since=None):
+    def __init__(self, why, since=None, still_queued=False):
         super().__init__(why)
         self.since = since
+        self.still_queued = still_queued
 
 
 class QueueRemoved(Exception):
@@ -382,7 +383,8 @@ def land_through_queue(target, conn, run_id, pull, sha):
         remaining = deadline - monotonic()
         if remaining <= 0:
             raise QueueLeft(f"the pull request was {where} after"
-                            f" [merge] check_wait_sec = {wait_s}s")
+                            f" [merge] check_wait_sec = {wait_s}s",
+                            still_queued=True)
         print(f"[holo2] {pull.url} is {where}; waiting {github.CHECK_POLL_S}s")
         stop_if_requested(conn, run_id, "merge_gate")
         github.SLEEP(min(github.CHECK_POLL_S, remaining))

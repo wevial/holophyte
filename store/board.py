@@ -441,7 +441,11 @@ def _refuse_merged_park(conn, ticket_id, identifier):
         " AND ((r.phase = 'blocked_on_operator'"
         "       AND r.parkKind IS NOT 'contradiction')"
         "      OR r.mergeSha IS NOT NULL"
-        "      OR r.phase = 'merging')",
+        "      OR r.phase = 'merging'"
+        "      OR (r.phase = 'awaiting_merge_approval'"
+        "          AND EXISTS (SELECT 1 FROM runEvents e"
+        "                      WHERE e.runId = r.id"
+        "                      AND e.kind = 'merge_queue_parked')))",
         (ticket_id,)).fetchone()
     if row is None:
         return
@@ -451,6 +455,8 @@ def _refuse_merged_park(conn, ticket_id, identifier):
         " end abandoned" if phase == "blocked_on_operator"
         else "has already landed its merge on main and cannot be canceled"
         if merge_sha is not None
+        else "is in the merge queue and cannot be canceled"
+        if phase == "awaiting_merge_approval"
         else "is merging on main and cannot be canceled" if pr_url is None
         else "is merging its pull request and cannot be canceled")
     raise FilingRefused([f"{identifier}'s run {run_id} {reason}; nothing changed"])

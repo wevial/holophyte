@@ -313,13 +313,14 @@ def retry_unsettled_linked(conn, project_id):
         "SELECT r.id FROM runs r"
         " JOIN tickets t ON t.id = r.ticketId"
         f" WHERE r.projectId = ? AND t.linearIdentifier IN ({placeholders})"
-        " AND r.mergeSha IS NOT NULL"
-        " AND (r.outcome IS NULL OR r.outcome = 'merged')"
+        " AND (r.outcome = 'merged'"
+        "      OR (r.outcome IS NULL AND r.mergeSha IS NOT NULL))"
         " AND NOT EXISTS (SELECT 1 FROM runEvents e"
         "                 WHERE e.runId = r.id AND e.kind = 'reverted')"
         " AND (r.prUrl IS NULL"
         "      OR EXISTS (SELECT 1 FROM runEvents e"
-        "                 WHERE e.runId = r.id AND e.kind = ?))"
+        "                 WHERE e.runId = r.id"
+        "                 AND e.kind IN (?, 'merge_queue_parked')))"
         " ORDER BY r.id",
         (project_id, *sorted(linked_keys), LINKED_SETTLE_FAILED))]
     return [run_id for run_id in runs if settle_linked(conn, run_id)]

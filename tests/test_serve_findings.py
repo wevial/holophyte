@@ -561,7 +561,6 @@ class FindingsLinkActionTests(_FindingsActionCase):
         code, _, listed = self.request(
             "GET", f"/findings?since={self.now - 7 * DAY}")
         self.assertEqual(code, 200)
-        self.assertTrue(listed["linkable"])
         by_id = {row["id"]: row for row in listed["follow_ups"]}
         self.assertEqual((by_id[rows["ledger"]]["state"],
                           by_id[rows["ledger"]]["being_fixed_by"]),
@@ -616,21 +615,42 @@ class FindingsLinkActionTests(_FindingsActionCase):
 
         self.assertEqual(list(self.conn.iterdump()), before)
 
-    def test_post_link_refuses_linear_project_and_findings_reports_not_linkable(self):
+    def test_post_link_allows_mirrored_linear_and_refuses_closed_or_unknown(self):
         rows = self.seed_follow_ups()
         open_key = self.seed_ticket(42)
+        done_key = self.seed_ticket(43)
+        canceled_key = self.seed_ticket(44)
+        store.set_board_state(
+            self.conn, store.read.ticket_by_identifier(self.conn, done_key).id,
+            "Done")
+        store.set_board_state(
+            self.conn,
+            store.read.ticket_by_identifier(self.conn, canceled_key).id,
+            "Canceled")
         self.start_with_actions('[board]\nproject_id = "proj-1"\nteam = "KO"\n')
         before = list(self.conn.iterdump())
+
+        for key, expected in ((done_key, 409), (canceled_key, 409),
+                              ("KO-999999", 400)):
+            with self.subTest(key=key):
+                code, _, _ = self.post_link({"id": rows["ledger"], "key": key})
+                self.assertEqual(code, expected)
+        self.assertEqual(list(self.conn.iterdump()), before)
+
+        code, _, linked = self.post_link(
+            {"id": rows["ledger"], "key": open_key})
+        self.assertEqual(code, 200)
+        self.assertEqual((linked["state"], linked["being_fixed_by"]),
+                         ("being_fixed", open_key))
 
         code, _, listed = self.request(
             "GET", f"/findings?since={self.now - 7 * DAY}")
         self.assertEqual(code, 200)
-        self.assertFalse(listed["linkable"])
-
-        code, _, body = self.post_link({"id": rows["ledger"], "key": open_key})
-        self.assertEqual(code, 409)
-        self.assertIn("native-board", body["error"])
-        self.assertEqual(list(self.conn.iterdump()), before)
+        self.assertNotIn("linkable", listed)
+        by_id = {row["id"]: row for row in listed["follow_ups"]}
+        self.assertEqual((by_id[rows["ledger"]]["state"],
+                          by_id[rows["ledger"]]["being_fixed_by"]),
+                         ("being_fixed", open_key))
 
 
 if __name__ == "__main__":

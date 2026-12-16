@@ -574,7 +574,8 @@ def _merge_pr(project, conn, run_id, provider, task_id, branch, wt, sha, beat_s,
         if removed is not None:
             raise removed from None
         _park_on_pr(project, conn, run_id, provider, task_id, branch, sha, pull,
-                    str(left), (), reviewed=reviewed)
+                    str(left), (), reviewed=reviewed,
+                    queued_merge=left.still_queued)
     except github.MergeRefused as refused:
         if (retry_conflicts and "405" in str(refused)
                 and "merge conflicts" in str(refused).lower()):
@@ -583,9 +584,7 @@ def _merge_pr(project, conn, run_id, provider, task_id, branch, wt, sha, beat_s,
                     f"GitHub refused the merge: {refused}", (),
                     reviewed=reviewed)
     print(f"[holo2] merged {pull.url} as {merge_sha[:12]}")
-    if conn is not None and run_id is not None and (
-            getattr(provider, "native", False) is True
-            or (provider is None and board_mode(project).kind == "native")):
+    if conn is not None and run_id is not None:
         run_state.record_landed_merge(conn, run_id, merge_sha)
     # Local main is not moved: the factory never pushes it.
     retire_merged_worktree(project, conn, run_id, task_id, branch)
@@ -635,7 +634,7 @@ def _landed_pr(conn, run_id, provider, task_id, task, branch, url, merge_sha,
 
 def _park_on_pr(project, conn, run_id, provider, task_id, branch, sha, pull,
                 why, threads, reviewed=None, park_kind="pull_request",
-                held=False, approval=None, ready=False):
+                held=False, approval=None, ready=False, queued_merge=False):
     """Delayed updatedAt bumps alone cannot trigger another pass."""
     from holophyte.babysit.babysit_steps import record_step
     record_step(conn, run_id, "parked")
@@ -661,6 +660,11 @@ def _park_on_pr(project, conn, run_id, provider, task_id, branch, sha, pull,
                                    f"the approval of {sha} waits with the park",
                                    level="detail",
                                    payload=json.dumps({"sha": sha}))
+            if queued_merge:
+                store.record_event(
+                    conn, run_id, "merge_queue_parked",
+                    f"{pull.url} remained in the merge queue when polling"
+                    " timed out", level="detail")
             seen_before = any(
                 earlier < run_id
                 for earlier, _ in store.read.pull_request_runs(conn, run_id))
