@@ -284,10 +284,11 @@ const followUp = (id: number, text: string, facts: Partial<FollowUpRow>): Follow
 });
 
 const ledgerFollowUp = followUp(11, "Fail the export test when a column is renamed", { kind: "guardrail", state: "ledger" });
+const unfiledFollowUp = followUp(12, "Retry the board sync on timeout", { kind: "feature", state: "unfiled", error: "board refused" });
+const filedFollowUp = followUp(13, "Cache the board read", { kind: "feature", state: "filed", filed_as: "DEMO-20" });
+const linkedFollowUp = followUp(16, "Guard the empty diff check", { kind: "guardrail", state: "being_fixed", being_fixed_by: "DEMO-2" });
 
 test("a ledger follow-up offers Mark addressed, saves a reference through /actions/finding-address and stamps the addressed fate; filed and other rows show no action", async () => {
-  const unfiled = followUp(12, "Retry the board sync on timeout", { kind: "feature", state: "unfiled", error: "board refused" });
-  const filed = followUp(13, "Cache the board read", { kind: "feature", state: "filed", filed_as: "DEMO-20" });
   const pending = followUp(14, "Trim the log tail", { kind: "guardrail", state: "pending", settled_ms: null });
   const already = followUp(15, "Pin the schema version", { kind: "guardrail", state: "addressed", addressed_by: "DEMO-9" });
 
@@ -295,7 +296,7 @@ test("a ledger follow-up offers Mark addressed, saves a reference through /actio
   const held = new Promise<Response>((resolve) => (release = resolve));
   const { fetch, posts } = daemon({
     runs: [],
-    followUps: [ledgerFollowUp, unfiled, filed, pending, already],
+    followUps: [ledgerFollowUp, unfiledFollowUp, filedFollowUp, pending, already],
     actions: true,
     answer: () => held,
   });
@@ -372,15 +373,11 @@ test("a refused Mark addressed keeps the inline input and fate line and toasts t
 });
 
 test("a ledger follow-up offers Link ticket, saves a key through /actions/finding-link and shows being fixed with an Unlink action", async () => {
-  const unfiled = followUp(12, "Retry the board sync on timeout", { kind: "feature", state: "unfiled", error: "board refused" });
-  const filed = followUp(13, "Cache the board read", { kind: "feature", state: "filed", filed_as: "DEMO-20" });
-  const linked = followUp(16, "Guard the empty diff check", { kind: "guardrail", state: "being_fixed", being_fixed_by: "DEMO-2" });
-
   let release: (response: Response) => void = () => {};
   let held = new Promise<Response>((resolve) => (release = resolve));
   const opts: Parameters<typeof daemon>[0] = {
     runs: [],
-    followUps: [ledgerFollowUp, unfiled, filed, linked],
+    followUps: [ledgerFollowUp, unfiledFollowUp, filedFollowUp, linkedFollowUp],
     actions: true,
     answer: () => held,
   };
@@ -418,7 +415,7 @@ test("a ledger follow-up offers Link ticket, saves a key through /actions/findin
   expect(buttonOf(ledgerRow, /^Saving…$/)).toBeDefined();
 
   await act(async () => {
-    opts.followUps = [{ ...ledgerFollowUp, state: "being_fixed", being_fixed_by: "DEMO-2" }, unfiled, filed, linked];
+    opts.followUps = [{ ...ledgerFollowUp, state: "being_fixed", being_fixed_by: "DEMO-2" }, unfiledFollowUp, filedFollowUp, linkedFollowUp];
     release(Response.json({ action: "finding-link", ok: true, detail: "follow-up 11 linked to DEMO-2", ...ledgerFollowUp, state: "being_fixed", being_fixed_by: "DEMO-2" }));
     await settle();
   });
@@ -442,7 +439,7 @@ test("a ledger follow-up offers Link ticket, saves a key through /actions/findin
   expect(buttonOf(ledgerRow, /^Unlinking…$/)).toBeDefined();
 
   await act(async () => {
-    opts.followUps = [ledgerFollowUp, unfiled, filed, linked];
+    opts.followUps = [ledgerFollowUp, unfiledFollowUp, filedFollowUp, linkedFollowUp];
     release(Response.json({ action: "finding-unlink", ok: true, detail: "follow-up 11 unlinked", ...ledgerFollowUp, state: "ledger", being_fixed_by: null }));
     await settle();
   });
@@ -477,8 +474,7 @@ test("a refused Link ticket keeps the inline input and toasts the error, and act
   expect(toast()).toContain("DEMO-5 is merged");
 
   cleanup();
-  const linked = followUp(16, "Guard the empty diff check", { kind: "guardrail", state: "being_fixed", being_fixed_by: "DEMO-2" });
-  const off = daemon({ runs: [], followUps: [ledgerFollowUp, linked], actions: null });
+  const off = daemon({ runs: [], followUps: [ledgerFollowUp, linkedFollowUp], actions: null });
   await mount(off.fetch);
   const linkBtn = buttonOf(unfold("Follow-ups", "Fail the export test"), /^Link ticket$/)!;
   const unlinkBtn = buttonOf(unfold("Follow-ups", "Guard the empty diff check"), /^Unlink$/)!;
@@ -530,16 +526,14 @@ test("after a findings outage during which an external unlink restores the ledge
 });
 
 test("a non-linkable project omits Link ticket while keeping Mark addressed and Unlink", async () => {
-  const unfiled = followUp(12, "Retry the board sync on timeout", { kind: "feature", state: "unfiled", error: "board refused" });
-  const linked = followUp(16, "Guard the empty diff check", { kind: "guardrail", state: "being_fixed", being_fixed_by: "DEMO-2" });
   const opts: Parameters<typeof daemon>[0] = {
     runs: [],
-    followUps: [ledgerFollowUp, unfiled, linked],
+    followUps: [ledgerFollowUp, unfiledFollowUp, linkedFollowUp],
     actions: true,
     linkable: false,
     answer: async () => {
-      opts.followUps = [ledgerFollowUp, unfiled, { ...linked, state: "ledger", being_fixed_by: null }];
-      return Response.json({ action: "finding-unlink", ok: true, detail: "follow-up 16 unlinked", ...linked, state: "ledger", being_fixed_by: null });
+      opts.followUps = [ledgerFollowUp, unfiledFollowUp, { ...linkedFollowUp, state: "ledger", being_fixed_by: null }];
+      return Response.json({ action: "finding-unlink", ok: true, detail: "follow-up 16 unlinked", ...linkedFollowUp, state: "ledger", being_fixed_by: null });
     },
   };
   await mount(daemon(opts).fetch);

@@ -700,7 +700,7 @@ class AddressFollowUpTests(FollowUpCliCase):
                 (("finding", "address", "9999", "--by", fix_key), 1),
                 (("finding", "address", str(filed_id), "--by", fix_key), 1)):
             with self.subTest(argv=argv):
-                code, _, _ = self._run_holo_project(*argv, target=legacy_target)
+                code, _, _ = self.run_holo(*argv, target=legacy_target)
                 self.assertEqual(code, expected)
                 self.assertTrue(legacy_db.exists())
                 self.assertTrue((legacy_dir / "store.db-wal").exists())
@@ -710,7 +710,7 @@ class AddressFollowUpTests(FollowUpCliCase):
         self.assertEqual(list(conn.iterdump()), before)
         conn.close()
 
-        code, out, err = self._run_holo_project(
+        code, out, err = self.run_holo(
             "finding", "address", str(ledger_id), "--by", fix_key,
             target=legacy_target)
         self.assertEqual(code, 0, err)
@@ -1036,8 +1036,7 @@ class LinkFollowUpTests(FollowUpCliCase):
 
     def test_cancel_before_git_merge_aborts_without_advancing_main(self):
         fix_key, ledger_id = self._link_ledger("Cancel before merge")
-        (rev,) = self.read(
-            f"SELECT revision FROM tickets WHERE linearIdentifier = '{fix_key}'")[0]
+        rev = self._revision(fix_key)
         before_main = self.git("rev-parse", "main")
         from holophyte.loop import merge_gate
         real_commit_findings, cancel_results = merge_gate.commit_findings, []

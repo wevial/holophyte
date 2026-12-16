@@ -22,7 +22,7 @@ import store.follow_ups  # noqa: E402 - after the sys.path insert above
 import store.tickets  # noqa: E402 - after the sys.path insert above
 from holophyte.board import linear_provider  # noqa: E402
 from holophyte.holo import cli as holo_cli  # noqa: E402
-from tests.phase_fixture import finish_run  # noqa: E402
+from tests.phase_fixture import advance_phase, finish_run  # noqa: E402
 
 DAY = 24 * 60 * MIN
 FINDINGS = [{"severity": "p1", "message": "the limit is not echoed",
@@ -308,6 +308,12 @@ class _FindingsActionCase(FindingsCase):
             verification_commands=["echo ok"], time_box_ms=25 * MIN)
         return key
 
+    def run_holo(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+            code = holo_cli.main([*argv, "-p", str(self.target)])
+        return code, out.getvalue(), err.getvalue()
+
     def seed_follow_ups(self):
         rows = {}
 
@@ -438,10 +444,7 @@ class FindingsAddressActionTests(_FindingsActionCase):
                 (["finding", "address", str(rows["filed"]),
                   "--by", fix_key], 1)):
             with self.subTest(argv=argv):
-                out, err = io.StringIO(), io.StringIO()
-                with (patch.object(sys, "stdout", out),
-                      patch.object(sys, "stderr", err)):
-                    code = holo_cli.main([*argv, "-p", str(self.target)])
+                code, _, _ = self.run_holo(*argv)
                 self.assertEqual(code, expected_exit)
 
         self.assertEqual(
@@ -455,11 +458,9 @@ class FindingsAddressActionTests(_FindingsActionCase):
         rows = self.seed_follow_ups()
         fix_key = self.seed_ticket(55)
         self.start()
-        out, err = io.StringIO(), io.StringIO()
-        with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
-            code = holo_cli.main(["finding", "address", str(rows["ledger"]),
-                                  "--by", fix_key, "-p", str(self.target)])
-        self.assertEqual(code, 0, err.getvalue())
+        code, _, err = self.run_holo(
+            "finding", "address", str(rows["ledger"]), "--by", fix_key)
+        self.assertEqual(code, 0, err)
 
         code, _, listed = self.request(
             "GET", f"/findings?since={self.now - 7 * DAY}")
@@ -632,13 +633,10 @@ class FindingsLinkActionTests(_FindingsActionCase):
         self.assertEqual(code, 409)
         self.assertIn("native-board", body["error"])
 
-        out, err = io.StringIO(), io.StringIO()
-        with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
-            cli_code = holo_cli.main([
-                "finding", "link", str(rows["ledger"]), open_key,
-                "-p", str(self.target)])
-        self.assertEqual(cli_code, 1, err.getvalue())
-        self.assertIn("native-board", err.getvalue())
+        cli_code, _, err = self.run_holo(
+            "finding", "link", str(rows["ledger"]), open_key)
+        self.assertEqual(cli_code, 1, err)
+        self.assertIn("native-board", err)
         self.assertEqual(list(self.conn.iterdump()), before)
 
     def test_post_link_refuses_landed_unresolved_factory_merge_without_writes(self):
@@ -648,10 +646,7 @@ class FindingsLinkActionTests(_FindingsActionCase):
         ticket = store.read.ticket_by_identifier(self.conn, fix_key)
         store.tickets.transition(self.conn, ticket.id, "in_flight")
         run_id = store.claim(self.conn, self.project_id, ticket.id)
-        store.set_phase(self.conn, run_id, "working", "work")
-        store.set_phase(self.conn, run_id, "verifying", "verify")
-        store.set_phase(self.conn, run_id, "reviewing", "review")
-        store.set_phase(self.conn, run_id, "merge_gate", "gate")
+        advance_phase(self.conn, run_id, "merge_gate")
         url = "https://github.com/example/repo/pull/48"
         store.record_event(
             self.conn, run_id, "merge_queue_enqueued", f"{url} enqueued",

@@ -165,26 +165,20 @@ _PAYLOAD_ID = ("CASE WHEN json_valid(e.payload)"
 _LATEST_EVENT = ("SELECT e.kind FROM runEvents e WHERE e.runId = f.runId"
                  f" AND e.kind IN ({', '.join('?' * len(_SETTLED_STATES))})"
                  f" AND {_PAYLOAD_ID} = f.id ORDER BY e.seq DESC LIMIT 1")
-_LATEST_LINK = ("SELECT CASE WHEN e.kind = 'follow_up_linked'"
-                " THEN COALESCE("
-                "   (SELECT lt.linearIdentifier FROM tickets lt"
-                "    WHERE lt.id = json_extract(e.payload, '$.ticket_id')),"
-                "   json_extract(e.payload, '$.key')) END"
-                " FROM runEvents e WHERE e.runId = f.runId"
-                " AND e.kind IN ('follow_up_linked', 'follow_up_unlinked')"
-                f" AND {_PAYLOAD_ID} = f.id ORDER BY e.seq DESC LIMIT 1")
-_LATEST_LINK_TICKET_ID = (
-    "SELECT CASE WHEN e.kind = 'follow_up_linked'"
-    " THEN json_extract(e.payload, '$.ticket_id') END"
-    " FROM runEvents e WHERE e.runId = f.runId"
-    " AND e.kind IN ('follow_up_linked', 'follow_up_unlinked')"
-    f" AND {_PAYLOAD_ID} = f.id ORDER BY e.seq DESC LIMIT 1")
-_LATEST_LINK_RAW_KEY = (
-    "SELECT CASE WHEN e.kind = 'follow_up_linked'"
-    " THEN json_extract(e.payload, '$.key') END"
-    " FROM runEvents e WHERE e.runId = f.runId"
-    " AND e.kind IN ('follow_up_linked', 'follow_up_unlinked')"
-    f" AND {_PAYLOAD_ID} = f.id ORDER BY e.seq DESC LIMIT 1")
+def _latest_link_sql(expr):
+    return (f"SELECT CASE WHEN e.kind = 'follow_up_linked' THEN {expr} END"
+            " FROM runEvents e WHERE e.runId = f.runId"
+            " AND e.kind IN ('follow_up_linked', 'follow_up_unlinked')"
+            f" AND {_PAYLOAD_ID} = f.id ORDER BY e.seq DESC LIMIT 1")
+
+
+_LATEST_LINK = _latest_link_sql(
+    "COALESCE((SELECT lt.linearIdentifier FROM tickets lt"
+    " WHERE lt.id = json_extract(e.payload, '$.ticket_id')),"
+    " json_extract(e.payload, '$.key'))")
+_LATEST_LINK_TICKET_ID = _latest_link_sql(
+    "json_extract(e.payload, '$.ticket_id')")
+_LATEST_LINK_RAW_KEY = _latest_link_sql("json_extract(e.payload, '$.key')")
 
 
 class FollowUpNotFound(ValueError):

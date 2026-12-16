@@ -361,31 +361,26 @@ def _queue_mutation(target, pull, mutation, variables):
 
 def land_through_queue(target, conn, run_id, pull, sha, *, track_merge=False):
     track = track_merge and conn is not None and run_id is not None
-    if track:
-        store.record_event(
-            conn, run_id, "pr_merge_requested",
-            f"requesting merge queue enqueue of {pull.url} at {sha[:12]}",
-            level="detail",
-            payload=json.dumps({"pr_url": pull.url, "sha": sha,
-                                "mode": "queue"}))
+
+    def record(kind, summary, **extra):
+        if track:
+            store.record_event(
+                conn, run_id, kind, summary, level="detail",
+                payload=json.dumps({"pr_url": pull.url, **extra}))
+
+    record("pr_merge_requested",
+           f"requesting merge queue enqueue of {pull.url} at {sha[:12]}",
+           sha=sha, mode="queue")
     try:
         since = enqueue_pull_request(target, pull, sha)
     except github.MergeRefused:
-        if track:
-            store.record_event(
-                conn, run_id, "pr_merge_cleared",
-                f"{pull.url} enqueue refused by GitHub", level="detail",
-                payload=json.dumps({"pr_url": pull.url}))
+        record("pr_merge_cleared", f"{pull.url} enqueue refused by GitHub")
         raise
     if conn is not None and run_id is not None:
         store.record_event(conn, run_id, "merge_queue",
                            f"added {pull.url} to the merge queue at {sha[:12]}")
-        if track:
-            store.record_event(
-                conn, run_id, "merge_queue_enqueued",
-                f"{pull.url} enqueued at {sha[:12]}",
-                level="detail",
-                payload=json.dumps({"pr_url": pull.url, "sha": sha}))
+        record("merge_queue_enqueued", f"{pull.url} enqueued at {sha[:12]}",
+               sha=sha)
     wait_s = merge_config(target).check_wait_sec
     deadline = monotonic() + wait_s
     while True:
@@ -398,12 +393,9 @@ def land_through_queue(target, conn, run_id, pull, sha, *, track_merge=False):
         if node.get("merged") and oid:
             return oid
         if not node.get("merged") and not node.get("isInMergeQueue"):
-            if track:
-                store.record_event(
-                    conn, run_id, "merge_queue_left",
-                    f"{pull.url} left the merge queue unmerged"
-                    f" (state {node.get('state')})", level="detail",
-                    payload=json.dumps({"pr_url": pull.url}))
+            record("merge_queue_left",
+                   f"{pull.url} left the merge queue unmerged"
+                   f" (state {node.get('state')})")
             raise QueueLeft("the pull request was removed from the merge queue"
                             f" unmerged (state {node.get('state')})", since)
         where = ("merged without a named merge commit" if node.get("merged")

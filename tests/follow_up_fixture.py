@@ -130,7 +130,7 @@ class LoopRuns(LoopFixture):
         store.follow_ups.settle_filed(conn, filed_id, "NAT-90", now=2002)
         return legacy_target, legacy_dir, legacy_db, conn, fix_key, ledger_id, filed_id
 
-    def _run_holo_project(self, *argv, target=None):
+    def run_holo(self, *argv, target=None):
         out, err = io.StringIO(), io.StringIO()
         with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
             try:
@@ -159,8 +159,7 @@ class NativeProject(LoopRuns):
 class FollowUpCliCase(NativeProject):
     def setUp(self):
         super().setUp()
-        self.key = store.board.file_ticket(self.conn, self.project_id, "NAT",
-                                           VALID_BODY)
+        self.key = self.file_ticket()
         ticket = store.read.ticket_by_identifier(self.conn, self.key)
         self.run_id = store.claim(self.conn, self.project_id, ticket.id)
         self.seq = 0
@@ -195,25 +194,18 @@ class FollowUpCliCase(NativeProject):
                  "--revision", str(rev), "--note", note])
         return status, out.getvalue()
 
-    def cancel_ticket(self, key, note="not needed"):
-        (rev,) = self.read(
+    def _revision(self, key):
+        return self.read(
             "SELECT revision FROM tickets"
-            f" WHERE linearIdentifier = '{key}'")[0]
-        status, out = self._run_cancel(key, rev, note)
+            f" WHERE linearIdentifier = '{key}'")[0][0]
+
+    def cancel_ticket(self, key, note="not needed"):
+        status, out = self._run_cancel(key, self._revision(key), note)
         self.assertEqual(status, 0, out)
 
     def follow_ups_by_id(self):
         return {row.id: row
                 for row in store.follow_ups.follow_ups_since(self.conn, 0)}
-
-    def run_holo(self, *argv):
-        out, err = io.StringIO(), io.StringIO()
-        with patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
-            try:
-                code = holo_cli.main([*argv, "-p", str(self.target)])
-            except SystemExit as stop:
-                code = stop.code if isinstance(stop.code, int) else 1
-        return code, out.getvalue(), err.getvalue()
 
     def _link_ledger(self, label):
         fix_key = self.file_ticket()
@@ -227,10 +219,7 @@ class FollowUpCliCase(NativeProject):
         fix_key, ledger_id = self._link_ledger(label)
         late_id = self.add_follow_up("guardrail", f"Late {label}",
                                      settle_as="ledger")
-        (rev,) = self.read(
-            "SELECT revision FROM tickets"
-            f" WHERE linearIdentifier = '{fix_key}'")[0]
-        return fix_key, ledger_id, late_id, rev
+        return fix_key, ledger_id, late_id, self._revision(fix_key)
 
     def _assert_state(self, row_id, state, *, addressed_by=None,
                       being_fixed_by=None):
