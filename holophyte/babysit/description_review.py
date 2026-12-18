@@ -8,6 +8,7 @@ from holophyte.review.json_reply import TARGET_FIELD, finding_line
 from holophyte.review.reply_parsing import (
     FINDING_CATEGORIES,
     SCOPE_LINE_RE,
+    closed_fence_flags,
     without_criteria,
     without_refuted,
 )
@@ -27,13 +28,33 @@ PR_TEXT_REVIEW_KIND = "pr_text_review"
 
 VERDICT_LINE_RE = re.compile(r"^\s*(?:[`*_]+\s*)?VERDICT:.*$", re.M)
 
-HEADING_WORDS = (r"(?:(?:review|open|remaining|description)\s+)?"
-                 r"(?:findings|blockers|issues|comments|notes|problems)"
-                 r"|summary|required\s+changes|changes\s+requested")
+BLOCKER_HEADING_WORDS = (
+    r"(?:(?:review|open|remaining|description|code|blocking|other|additional)\s+)?"
+    r"(?:findings?|blockers?|issues?|problems?)"
+    r"|required\s+changes?|changes?\s+requested"
+)
+
+HEADING_WORDS = (
+    r"(?:(?:review|open|remaining|description)\s+)?"
+    r"(?:findings?|blockers?|issues?|comments?|notes?|problems?)"
+    r"|summary|required\s+changes?|changes?\s+requested"
+)
+
+BLOCKER_HEADING_RE = re.compile(
+    rf"^[ \t]*(?:#{{1,6}}[ \t]+)?(?:\*\*)?(?:{BLOCKER_HEADING_WORDS})"
+    r"(?:\s*\(\d+\))?[ \t]*:?(?:\*\*)?:?[ \t]*$", re.M | re.I)
 
 HEADING_RE = re.compile(
     rf"^[ \t]*(?:#{{1,6}}[ \t]+)?(?:\*\*)?(?:{HEADING_WORDS})[ \t]*:?"
     r"(?:\*\*)?:?[ \t]*$", re.M | re.I)
+
+ATX_HEADING_RE = re.compile(r"^[ \t]*#{1,6}[ \t]+\S")
+
+SECTION_END_RE = re.compile(
+    r"^[ \t]*(?:\*\*)?(?:(?:(?:review|open|remaining|description|non-blocking)\s+)?"
+    r"(?:comments?|notes?)(?:\s*\([^)\n]*\))?"
+    r"|summary|what\s+i\s+checked|(?:acceptance\s+)?criteria|non-blockers?)"
+    r"[ \t]*:?(?:\*\*)?:?[ \t]*$", re.I)
 
 TAG_BRIEF = ("List each blocker as its own item, and tag one about the pull"
              " request description rather than the code with"
@@ -63,9 +84,11 @@ def round_description_findings(conn, run_id, outcome):
 
 
 def without_description(verdict):
-    described = [line for line in _blocker_items(verdict)
-                 if DESCRIPTION_SUBJECT_RE.match(line)]
-    kept = [line for line in verdict.splitlines() if line.strip() not in described]
+    described = [item for item in _blocker_items(verdict)
+                 if DESCRIPTION_SUBJECT_RE.match(item)]
+    dropped = {line.strip() for item in described for line in item.splitlines()
+               if line.strip()}
+    kept = [line for line in verdict.splitlines() if line.strip() not in dropped]
     return "\n".join(kept), described
 
 
@@ -98,10 +121,61 @@ def text_review(conn, run_id, findings):
     return "\n".join(filter(None, (pending_text_review(conn, run_id), *findings)))
 
 
+def _indent(line):
+    expanded = line.expandtabs(4)
+    return len(expanded) - len(expanded.lstrip(" "))
+
+
+def _is_heading(line):
+    return bool(ATX_HEADING_RE.match(line) or SECTION_END_RE.match(line))
+
+
+def _blocker_sections(reply):
+    lines = reply.splitlines()
+    sections, current = [], None
+    for line, fenced in zip(lines, closed_fence_flags(lines)):
+        if not fenced and BLOCKER_HEADING_RE.match(line):
+            current = []
+            sections.append(current)
+            continue
+        if not fenced and current is not None and _is_heading(line):
+            current = None
+            continue
+        if current is not None:
+            current.append((line, fenced))
+    return sections
+
+
+def _section_items(section):
+    items, current, blanks, base = [], [], [], 0
+    for line, fenced in section:
+        if not line.strip():
+            if current:
+                blanks.append("")
+            continue
+        depth = _indent(line)
+        if current and (fenced or depth > base):
+            current.extend(blanks)
+            blanks.clear()
+            expanded = line.expandtabs(4)
+            current.append(expanded[min(base, depth):].rstrip())
+            continue
+        if current:
+            items.append("\n".join(current))
+        current, blanks, base = [line.strip()], [], depth
+    if current:
+        items.append("\n".join(current))
+    return items
+
+
 def _blocker_items(verdict):
     reply = without_criteria(without_refuted(verdict))
-    for pattern in (SCOPE_LINE_RE, VERDICT_LINE_RE, HEADING_RE):
+    for pattern in (SCOPE_LINE_RE, VERDICT_LINE_RE):
         reply = pattern.sub("", reply)
+    sections = _blocker_sections(reply)
+    if sections:
+        return [item for section in sections for item in _section_items(section)]
+    reply = HEADING_RE.sub("", reply)
     return [line.strip() for line in reply.splitlines() if line.strip()]
 
 

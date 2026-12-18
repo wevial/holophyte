@@ -23,6 +23,7 @@ import store.tickets  # noqa: E402
 from holophyte.babysit import babysitter  # noqa: E402
 from holophyte.babysit.description_review import (  # noqa: E402
     description_findings,
+    without_description,
 )
 from holophyte.loop.gates import MergeParked  # noqa: E402
 from holophyte.loop.runs import open_store, set_phase  # noqa: E402
@@ -117,6 +118,77 @@ class DescriptionFindingsTests(unittest.TestCase):
                 self.assertEqual(description_findings(
                     f"{TAGGED}\nCRITERION 1: met — tests/test_thing.py::test_it_works"
                     f"\n{verdict}", "REQUEST_CHANGES", []), [TAGGED])
+
+    def test_a_headed_blocker_section_ignores_non_blocker_sections(self):
+        for heading in ("## Blocker", "## Blockers", "## Findings",
+                        "## Required changes", "## Required change"):
+            with self.subTest(heading=heading):
+                self.assertEqual(
+                    description_findings(
+                        _headed_reply(HEADED_BLOCKER, heading),
+                        "REQUEST_CHANGES", []),
+                    [HEADED_BLOCKER])
+
+    def test_a_code_item_in_a_blocker_section_keeps_the_review_on_a_fix_turn(self):
+        reply = _headed_reply(
+            f'{HEADED_BLOCKER}\n2. [P1] path: "src/app.py" — load() drops the'
+            " tab target.")
+        self.assertEqual(description_findings(reply, "REQUEST_CHANGES", []), [])
+
+    def test_a_reply_without_a_blocker_heading_returns_every_description_item(self):
+        second = ('- [P2] path: "PR description" — The Changes table omits the'
+                  " test module.")
+        self.assertEqual(
+            description_findings(f"{TAGGED}\n{second}{TAIL}",
+                                 "REQUEST_CHANGES", []),
+            [TAGGED, second])
+
+    def test_a_fenced_hash_line_inside_a_blocker_does_not_hide_a_code_item(self):
+        fenced = (
+            '1. [P2] path: "PR description" — Example snippet is stale:\n'
+            "   ```python\n"
+            "   # not a heading\n"
+            "   run()\n"
+            "   ```\n"
+            '2. [P1] path: "src/app.py" — load() drops the tab target.'
+        )
+        self.assertEqual(
+            description_findings(_headed_reply(fenced), "REQUEST_CHANGES", []),
+            [])
+
+    def test_without_description_strips_a_multiline_blocker_and_sub_bullets(self):
+        code = '2. [P1] path: "src/app.py" — load() drops the tab target.'
+        kept, described = without_description(
+            _headed_reply(f"{HEADED_BLOCKER}\n{code}"))
+        self.assertEqual(described, [HEADED_BLOCKER])
+        self.assertIn(code, kept)
+        self.assertNotIn("PR description", kept)
+        self.assertNotIn("(a) The Summary", kept)
+
+
+HEADED_BLOCKER = (
+    '1. [P2] path: "PR description" — The pull request description does not'
+    " match the diff:\n"
+    "   - (a) The Summary claims `HEADING_RE` was removed, though it is still"
+    " used.\n"
+    "   - (b) The Changes table omits `tests/test_babysit_description_review.py`.\n"
+    "   - (c) The Verification section lists an outdated command."
+)
+
+
+def _headed_reply(blocker_body, heading="## Blocker"):
+    return (
+        "I reviewed the diff against the ticket and ran the verify commands.\n\n"
+        "## What I checked\n"
+        "- Ran the focused test module and inspected the diff.\n"
+        "- Checked every acceptance criterion against the test suite.\n\n"
+        f"{heading}\n"
+        f"{blocker_body}\n\n"
+        "## Notes (not blockers)\n"
+        "- Consider simplifying the regex constants in a follow-up.\n"
+        "- Everything else looks clean."
+        f"{TAIL}"
+    )
 
 
 DESCRIBED = '- **[p2]** path: "PR description" — the Changes table misstates the menu'
