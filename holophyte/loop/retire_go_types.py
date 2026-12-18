@@ -3,6 +3,7 @@ import re
 from typing import NamedTuple
 
 _BRACKETS = {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}
+_GO_TYPE_KWS = frozenset({"func", "struct", "interface", "map", "chan"})
 _GO_ASSIGN = re.compile(
     r"(?P<vblock>\bvar\s*\()"
     r"|\bvar[ \t]+(?P<vnames>[A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)"
@@ -258,6 +259,23 @@ def _go_inline_func_params(masked, start, end, env, scoped, shadowed):
             shadowed.setdefault(name, []).append((bopen, bend))
 
 
+def _split_go_named_param(raw):
+    m = re.match(r"\s*([A-Za-z_]\w*)(.+)$", raw, re.S)
+    if not m or m[1] in _GO_TYPE_KWS:
+        return None
+    rest = m[2]
+    typ = rest.strip()
+    if not typ:
+        return None
+    if rest[0].isspace() or rest.startswith(("*", "...", "<-", "(")):
+        return m[1], m.start(2), typ
+    if rest[0] == "[":
+        close = _closing_masked(rest, 0)
+        if close >= 0 and rest[close + 1:].strip():
+            return m[1], m.start(2), typ
+    return None
+
+
 def _go_param_types(masked, start, end, env):
     types, pending = {}, []
     for pstart, pend in _split_top_spans(masked, start, end, ","):
@@ -268,14 +286,14 @@ def _go_param_types(masked, start, end, env):
         if re.fullmatch(r"[A-Za-z_]\w*", part):
             pending.append(part)
             continue
-        match = _GO_NAMED_DECL.match(raw)
-        if not match or "," in match["names"]:
+        parsed = _split_go_named_param(raw)
+        if parsed is None:
             pending.clear()
             continue
+        pname, typ_off, _ = parsed
         resolved = _resolve_go_type(
-            masked, pstart + match.start("typ"), pstart + match.end("typ"),
-            env.types, env.structs)
-        for name in (*pending, match["names"]):
+            masked, pstart + typ_off, pend, env.types, env.structs)
+        for name in (*pending, pname):
             if name != "_":
                 types[name] = resolved
         pending.clear()
@@ -676,12 +694,13 @@ def _go_test_params(masked, start, end):
         if re.fullmatch(r"[A-Za-z_]\w*", part):
             pending.append(part)
             continue
-        match = _GO_NAMED_DECL.match(raw)
-        if not match or "," in match["names"]:
+        parsed = _split_go_named_param(raw)
+        if parsed is None:
             pending.clear()
             continue
-        if _GO_TEST_TYPE.match(match["typ"].strip()):
-            found.extend(n for n in (*pending, match["names"]) if n != "_")
+        pname, _, typ = parsed
+        if _GO_TEST_TYPE.match(typ):
+            found.extend(n for n in (*pending, pname) if n != "_")
         pending.clear()
     return found
 

@@ -978,6 +978,7 @@ class GoSubtestProtectionTests(RetireFixture):
             'package sent\n\nimport "testing"\n\n'
             'func TestBlockingSelect(t *testing.T) {\n'
             '\tready := make(chan struct{})\n'
+            '\tclose(ready)\n'
             '\tcb := runOld\n'
             '\tselect {\n'
             '\tcase <-ready:\n'
@@ -987,6 +988,9 @@ class GoSubtestProtectionTests(RetireFixture):
             '}\n\n'
             'func TestSelectDefault(t *testing.T) {\n'
             '\tready := make(chan struct{})\n'
+            '\tif testing.Short() {\n'
+            '\t\tclose(ready)\n'
+            '\t}\n'
             '\tcb := runDefOld\n'
             '\tselect {\n'
             '\tcase <-ready:\n'
@@ -1156,6 +1160,175 @@ class GoSubtestProtectionTests(RetireFixture):
             f"{SENT}::ForwardedUnusedCase",
             f"{SENT}::UnusedCase",
             f"{SENT}::UnusedLit",
+        ])
+
+    def test_compact_slice_and_pointer_params_preserve_callback_position(self):
+        compact = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestCompact(t *testing.T) {\n'
+            '\thelper(t, nil, nil, leaf)\n'
+            '\thelperCompactT(t, nil, leafTwo)\n'
+            '}\n\n'
+            'func helper(t *testing.T, n[]int, p*int, cb func(*testing.T)) {\n'
+            '\tcb(t)\n'
+            '}\n'
+            'func helperCompactT(t*testing.T, n[]int, cb func(*testing.T)) {\n'
+            '\tt.Run("Compact", cb)\n'
+            '}\n'
+            'func leaf(t *testing.T) { t.Run("LeafCase", func(t *testing.T) {}) }\n'
+            'func leafTwo(t *testing.T) { t.Run("TwoCase", func(t *testing.T) {}) }\n'
+            'func unused(t *testing.T) { t.Run("ExtraCase", func(t *testing.T) {}) }\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given compact parameter declarations, then callback slots stay aligned"
+            " (TestCompact/LeafCase, TestCompact/Compact/TwoCase).",
+            "verified by running go test",
+            (Files("work", {SENT: compact}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestCompact", f"{SENT}::LeafCase",
+            f"{SENT}::Compact", f"{SENT}::TwoCase",
+        })
+        self.assertEqual(result["candidates"], [f"{SENT}::ExtraCase"])
+
+    def test_closure_invocations_keep_distinct_captured_bindings(self):
+        distinct = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestA(t *testing.T) {\n'
+            '\tnext := first\n'
+            '\tcb := func(inner *testing.T) { next(inner) }\n'
+            '\tt.Run("First", cb)\n'
+            '\tt.Run("FirstAgain", cb)\n'
+            '\tnext = second\n'
+            '\tt.Run("Second", cb)\n'
+            '}\n\n'
+            'func first(t *testing.T) {\n'
+            '\tt.Run("FirstCase", func(t *testing.T) {})\n'
+            '}\n'
+            'func second(t *testing.T) {\n'
+            '\tt.Run("SecondCase", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given one closure invoked across captured callback updates,"
+            " then citing one subtest protects only its active binding"
+            " (TestA/First).",
+            "verified by running go test",
+            (Files("work", {SENT: distinct}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestA", f"{SENT}::First", f"{SENT}::FirstCase",
+        })
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::FirstAgain", f"{SENT}::Second", f"{SENT}::SecondCase",
+        ])
+
+    def test_recursive_callback_factory_resolves_without_recursion_error(self):
+        recursive = (
+            'package sent\n\nimport "testing"\n\n'
+            'func wrap(n int, fn func(*testing.T)) func(*testing.T) {\n'
+            '\tif n <= 0 {\n'
+            '\t\treturn fn\n'
+            '\t}\n'
+            '\treturn wrap(n-1, wrap(n-1, fn))\n'
+            '}\n\n'
+            'func TestWrap(t *testing.T) {\n'
+            '\tt.Run("Zero", wrap(0, leafZero))\n'
+            '\tt.Run("One", wrap(1, leafOne))\n'
+            '}\n\n'
+            'func leafZero(t *testing.T) {\n'
+            '\tt.Run("ZeroCase", func(t *testing.T) {})\n'
+            '}\n'
+            'func leafOne(t *testing.T) {\n'
+            '\tt.Run("OneCase", func(t *testing.T) {})\n'
+            '}\n'
+            'func unused(t *testing.T) {\n'
+            '\tt.Run("UnusedCase", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given a recursive callback factory, then resolution terminates and"
+            " protects returned leaves (TestWrap/Zero/ZeroCase,"
+            " TestWrap/One/OneCase).",
+            "verified by running go test",
+            (Files("work", {SENT: recursive}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestWrap", f"{SENT}::Zero", f"{SENT}::ZeroCase",
+            f"{SENT}::One", f"{SENT}::OneCase",
+        })
+        self.assertEqual(result["candidates"], [f"{SENT}::UnusedCase"])
+
+    def test_instantiated_generic_callback_value_protects_subtest(self):
+        generic = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestGeneric(t *testing.T) {\n'
+            '\tt.Run("Group", leaf[int])\n'
+            '\tdirect[string](t)\n'
+            '}\n\n'
+            'func leaf[T any](t *testing.T) {\n'
+            '\tt.Run("Leaf", func(t *testing.T) {})\n'
+            '}\n'
+            'func direct[T any](t *testing.T) {\n'
+            '\tt.Run("DirectLeaf", func(t *testing.T) {})\n'
+            '}\n'
+            'func unused[T any](t *testing.T) {\n'
+            '\tt.Run("UnusedLeaf", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given generic callback values and calls, then instantiated targets"
+            " protect their subtests (TestGeneric/Group/Leaf,"
+            " TestGeneric/DirectLeaf).",
+            "verified by running go test",
+            (Files("work", {SENT: generic}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestGeneric", f"{SENT}::Group",
+            f"{SENT}::Leaf", f"{SENT}::DirectLeaf",
+        })
+        self.assertEqual(result["candidates"], [f"{SENT}::UnusedLeaf"])
+
+    def test_multi_t_helper_binds_each_formal_to_its_argument_path(self):
+        multi_t = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestForward(t *testing.T) {\n'
+            '\tt.Run("Group", func(child *testing.T) {\n'
+            '\t\thelper(t, child)\n'
+            '\t})\n'
+            '}\n\n'
+            'func TestReversed(t *testing.T) {\n'
+            '\tt.Run("RevGroup", func(child *testing.T) {\n'
+            '\t\thelperRev(child, t)\n'
+            '\t})\n'
+            '}\n\n'
+            'func helper(parent, child *testing.T) {\n'
+            '\tparent.Run("OnParent", func(t *testing.T) {})\n'
+            '\tchild.Run("OnChild", func(t *testing.T) {})\n'
+            '}\n'
+            'func helperRev(first, second *testing.T) {\n'
+            '\tfirst.Run("FirstSub", func(t *testing.T) {})\n'
+            '\tsecond.Run("SecondSub", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given helpers with multiple testing formals, then each subtest"
+            " binds to its formal's argument path (TestForward/Group/OnChild,"
+            " TestReversed/SecondSub).",
+            "verified by running go test",
+            (Files("work", {SENT: multi_t}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestForward", f"{SENT}::Group", f"{SENT}::OnChild",
+            f"{SENT}::TestReversed", f"{SENT}::SecondSub",
+        })
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::FirstSub", f"{SENT}::OnParent", f"{SENT}::RevGroup",
         ])
 
 

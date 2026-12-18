@@ -18,12 +18,12 @@ from holophyte.loop.retire_go_types import (
     _scope_lookup,
     _skip_ws_back,
     _skip_ws_fwd,
+    _split_go_named_param,
     _split_top_spans,
     _top_level_eq,
 )
 
 _GO_REF = re.compile(r"(?P<dot>\.)?(?P<name>[A-Za-z_]\w*)")
-_GO_TYPE_KWS = frozenset({"func", "struct", "interface", "map", "chan"})
 _GO_BUILTINS = frozenset({
     "append", "cap", "clear", "close", "complex", "copy", "delete", "imag",
     "len", "make", "max", "min", "new", "panic", "print", "println", "real",
@@ -43,6 +43,7 @@ class _CallSite(NamedTuple):
     kind: str
     targets: tuple
     t_prefix: tuple
+    arg_t_paths: tuple
     chained: tuple | None
     is_defer: bool
 
@@ -71,10 +72,9 @@ def _go_param_spec(masked, start, end):
             continue
         if re.fullmatch(r"[A-Za-z_]\w*", raw):
             pending.append(raw)
-        elif (m := re.match(r"([A-Za-z_]\w*)\s+(.+)$", raw, re.S)) and (
-                m[1] not in _GO_TYPE_KWS):
-            names.extend((*pending, m[1]))
-            variadic = variadic or m[2].lstrip().startswith("...")
+        elif parsed := _split_go_named_param(raw):
+            names.extend((*pending, parsed[0]))
+            variadic = variadic or parsed[2].startswith("...")
             pending.clear()
         else:
             variadic = variadic or raw.startswith("...")
@@ -233,17 +233,6 @@ def _merge_states(states, pkg_callees):
                 vals.extend(pkg_callees.get(slot[1], ()))
         cells[slot] = tuple(dict.fromkeys(vals))
     return bindings, cells
-
-
-def _merge_callees(states, pkg_callees):
-    keys = {k for st in states for k in st}
-    merged = {}
-    for k in keys:
-        vals = []
-        for st in states:
-            vals.extend(st[k] if k in st else pkg_callees.get(k, ()))
-        merged[k] = tuple(dict.fromkeys(vals))
-    return merged
 
 
 def _restore_scope(bindings, saved, declared):
@@ -528,29 +517,44 @@ def _closure_snap(cidx, node_idx, cells, all_closure_bindings, nodes):
     return snap
 
 
-def _refresh_closure_callees(nodes, edges, ret_targets, param_specs,
-                             direct_snaps, arg_snaps, pkg_callees, next_new):
-    used = _used_param_pairs(edges, ret_targets, param_specs)
-    snaps_by_cidx = {}
-    for items in direct_snaps:
-        for cidx, snap in items:
-            snaps_by_cidx.setdefault(cidx, []).append(snap)
-    for items in arg_snaps:
-        for callee, arg_idx, cidx, snap in items:
-            if not isinstance(callee, int):
-                snaps_by_cidx.setdefault(cidx, []).append(snap)
-                continue
-            p_idx = _param_index(param_specs[callee], arg_idx)
-            if p_idx is not None and (callee, p_idx) in used:
-                snaps_by_cidx.setdefault(cidx, []).append(snap)
-    dirty = []
-    for cidx, snaps in snaps_by_cidx.items():
-        merged = _merge_callees(snaps, pkg_callees)
-        if merged != (nodes[cidx].parent_callees or {}):
-            nodes[cidx] = nodes[cidx]._replace(parent_callees=merged)
-            if cidx < next_new:
-                dirty.append(cidx)
-    return dirty
+def _is_node_ancestor(nodes, anc, desc):
+    cur = nodes[desc].parent_idx
+    while cur is not None:
+        if cur == anc:
+            return True
+        cur = nodes[cur].parent_idx
+    return False
+
+
+def _snap_val_valid(val, cidx, nodes):
+    if isinstance(val, int):
+        return True
+    if val[0] == "param":
+        return _is_node_ancestor(nodes, val[1], cidx)
+    if val[0] == "ret":
+        return all(_snap_val_valid(v, cidx, nodes)
+                   for _, vs in val[2] for v in vs)
+    return True
+
+
+def _filter_closure_snap(snap, cidx, nodes):
+    return {
+        name: tuple(v for v in vals if _snap_val_valid(v, cidx, nodes))
+        for name, vals in snap.items()
+    }
+
+
+def _specialize_target(tgt, self_idx, cells, specialize):
+    if isinstance(tgt, int):
+        return specialize(tgt, self_idx, cells)
+    if tgt[0] == "ret":
+        new_args = tuple(
+            (j, tuple(dict.fromkeys(
+                _specialize_target(v, self_idx, cells, specialize)
+                for v in vals)))
+            for j, vals in tgt[2])
+        return ("ret", tgt[1], new_args)
+    return tgt
 
 
 def _call_parens(masked, pos, *, chain=False):
@@ -603,14 +607,16 @@ def _place_rhs_target(known, site_args, found, pos, targets):
         found.extend(targets)
 
 
-def _call_args_prefix(masked, open_p, close_p, t_paths, base_t_paths):
-    for astart, aend in _split_top_spans(masked, open_p + 1, close_p, ","):
+def _call_arg_t_paths(masked, open_p, close_p, t_paths, base_t_paths):
+    found = []
+    for idx, (astart, aend) in enumerate(
+            _split_top_spans(masked, open_p + 1, close_p, ",")):
         rname, rpos = _go_simple_ident(masked, aend, astart, whole=True)
         if rname:
             val = _scope_lookup(t_paths, base_t_paths, rname, rpos)
             if val is not None:
-                return val
-    return None
+                found.append((idx, val))
+    return tuple(found)
 
 
 def _in_binding_only(pos, sub_idx, site, binding_spans):
@@ -621,38 +627,22 @@ def _in_binding_only(pos, sub_idx, site, binding_spans):
         rs <= site.open_p < re_ for rs, re_, _ in binding_spans)
 
 
-def _record_snap(target, node_idx, cells, all_cbindings, nodes, out):
-    if isinstance(target, int) and target in all_cbindings:
-        out.append((target, _closure_snap(
-            target, node_idx, cells, all_cbindings, nodes)))
-
-
 def _dispatch_value(pos, tgts, site, arg_idx, cells, return_spans, site_args,
-                    site_snaps, edges, rets, direct_snaps, self_idx,
-                    all_cbindings, nodes):
+                    edges, rets, self_idx, specialize):
+    spec_tgts = [_specialize_target(t, self_idx, cells, specialize)
+                 for t in tgts]
     if site is not None:
         if site.kind == "known" and arg_idx >= 0:
-            site_args[site.open_p].setdefault(arg_idx, []).extend(tgts)
-            for tgt in tgts:
-                if isinstance(tgt, int) and tgt in all_cbindings:
-                    site_snaps[site.open_p].setdefault(arg_idx, []).append((
-                        tgt, _closure_snap(
-                            tgt, self_idx, cells, all_cbindings, nodes)))
+            site_args[site.open_p].setdefault(arg_idx, []).extend(spec_tgts)
         elif (site.kind == "t_run" and arg_idx == 1) or site.kind == "external":
-            for tgt in tgts:
-                edges.append((site.t_prefix[0], site.t_prefix[1], tgt, ()))
-                _record_snap(tgt, self_idx, cells, all_cbindings, nodes,
-                             direct_snaps)
+            for tgt in spec_tgts:
+                edges.append((site.t_prefix[0], site.t_prefix[1], tgt, (), ()))
     elif any(rs <= pos < re_ for rs, re_ in return_spans):
-        for tgt in tgts:
-            rets.append(tgt)
-            _record_snap(tgt, self_idx, cells, all_cbindings, nodes,
-                         direct_snaps)
+        rets.extend(spec_tgts)
 
 
-def _emit_known_calls(masked, sites, site_args, site_snaps, flow,
-                      func_returners, t_paths, base_t_paths, edges, rets,
-                      direct_snaps, arg_snaps, self_idx, all_cbindings, nodes):
+def _emit_known_calls(masked, sites, site_args, flow, func_returners, t_paths,
+                      base_t_paths, edges, rets, self_idx, specialize):
     known = sorted((s for s in sites if s.kind == "known"),
                    key=lambda s: s.close_p - s.open_p)
     for site in known:
@@ -661,27 +651,23 @@ def _emit_known_calls(masked, sites, site_args, site_snaps, flow,
         cells = (flow.exit_cells if site.is_defer
                  else flow.ref_cells.get(site.start, {}))
         for tgt in site.targets:
-            edges.append((site.t_prefix[0], site.t_prefix[1], tgt, call_args))
-            _record_snap(tgt, self_idx, cells, all_cbindings, nodes,
-                         direct_snaps)
-            for j, snaps in site_snaps[site.open_p].items():
-                for cidx, snap in snaps:
-                    arg_snaps.append((tgt, j, cidx, snap))
+            spec_tgt = _specialize_target(tgt, self_idx, cells, specialize)
+            edges.append((site.t_prefix[0], site.t_prefix[1], spec_tgt,
+                          call_args, site.arg_t_paths))
         ret_vals = [("ret", t, call_args) for t in site.targets
                     if isinstance(t, int) and t in func_returners]
         if not ret_vals:
             continue
         if site.chained is not None:
-            ctp = (_call_args_prefix(masked, site.chained[0], site.chained[1],
-                                     t_paths, base_t_paths)
-                   or site.t_prefix)
+            ch_tps = _call_arg_t_paths(masked, site.chained[0], site.chained[1],
+                                       t_paths, base_t_paths)
+            ctp = ch_tps[0][1] if ch_tps else site.t_prefix
             for rv in ret_vals:
-                edges.append((ctp[0], ctp[1], rv, ()))
+                edges.append((ctp[0], ctp[1], rv, (), ch_tps))
         outer, outer_idx = _enclosing_call(sites, site.start)
         _dispatch_value(
             site.start, ret_vals, outer, outer_idx, cells, flow.return_spans,
-            site_args, site_snaps, edges, rets, direct_snaps, self_idx,
-            all_cbindings, nodes)
+            site_args, edges, rets, self_idx, specialize)
 
 
 def _chain_is_call(masked, pos):
@@ -706,11 +692,18 @@ def _chain_is_call(masked, pos):
     return False
 
 
-def _after_call_open(masked, pos):
-    j = _skip_ws_fwd(masked, pos)
+def _after_type_args(masked, pos):
+    j = pos
+    while j < len(masked) and masked[j] in " \t":
+        j += 1
     if j < len(masked) and masked[j] == "[":
         close = _closing_masked(masked, j)
-        j = _skip_ws_fwd(masked, close + 1) if close >= 0 else len(masked)
+        return close + 1 if close >= 0 else len(masked)
+    return pos
+
+
+def _after_call_open(masked, pos):
+    j = _skip_ws_fwd(masked, _after_type_args(masked, pos))
     return j < len(masked) and masked[j] == "("
 
 
@@ -740,151 +733,148 @@ def _is_go_value_ref(masked, start, end):
     return name == "return"
 
 
-def _used_param_pairs(edges, ret_targets, param_specs):
-    used, invoked_rets = set(), set()
-    for node_edges in edges:
-        for _, _, callee, _ in node_edges:
-            _mark_target(callee, used, invoked_rets, param_specs)
-    changed = True
-    while changed:
-        changed = False
-        for fn_idx in list(invoked_rets):
-            for rt in ret_targets[fn_idx]:
-                changed = (_mark_target(rt, used, invoked_rets, param_specs)
-                           or changed)
-        changed = (_propagate_call_args(edges, used, invoked_rets, param_specs)
-                   or changed)
-    return used
-
-
-def _propagate_call_args(edges, used, invoked_rets, param_specs):
-    changed = False
-    for node_edges in edges:
-        for _, _, callee, call_args in node_edges:
-            if not isinstance(callee, int):
-                continue
-            spec = param_specs[callee]
-            for arg_idx, vals in call_args:
-                p_idx = _param_index(spec, arg_idx)
-                if p_idx is not None and (callee, p_idx) in used:
-                    for val in vals:
-                        changed = (_mark_target(
-                            val, used, invoked_rets, param_specs) or changed)
-    return changed
-
-
-def _mark_target(target, used, invoked_rets, param_specs):
-    changed, stack = False, [target]
-    while stack:
-        cur = stack.pop()
-        if isinstance(cur, int):
-            continue
-        if cur[0] == "param":
-            pair = (cur[1], cur[2])
-            if pair not in used:
-                used.add(pair)
-                changed = True
-        elif cur[0] == "ret":
-            _, fn_idx, call_args = cur
-            if fn_idx not in invoked_rets:
-                invoked_rets.add(fn_idx)
-                changed = True
-            spec = param_specs[fn_idx]
-            for arg_idx, vals in call_args:
-                p_idx = _param_index(spec, arg_idx)
-                if p_idx is not None and (fn_idx, p_idx) in used:
-                    stack.extend(vals)
-    return changed
-
-
-def _bind_param_vals(callee, call_args, param_vals, ret_targets, param_specs):
+def _bind_param_vals_inner(callee, call_args, param_vals, ret_targets,
+                           param_specs, closure_owners, active, memo):
     if not call_args:
-        return ()
+        return (), False
     spec = param_specs[callee]
-    grouped = {}
+    grouped, cycled = {}, False
     for arg_idx, vals in call_args:
         p_idx = _param_index(spec, arg_idx)
         if p_idx is None:
             continue
         bucket = grouped.setdefault(p_idx, [])
         for val in vals:
-            bucket.extend(_resolve_targets(
-                val, param_vals, ret_targets, param_specs))
-    return tuple((p_idx, tuple(dict.fromkeys(vs)))
-                 for p_idx, vs in sorted(grouped.items()) if vs)
+            res, hit = _resolve_one(
+                val, param_vals, ret_targets, param_specs, closure_owners,
+                active, memo)
+            bucket.extend(res)
+            cycled = cycled or hit
+    return tuple((p_idx, tuple(sorted(dict.fromkeys(vs))))
+                 for p_idx, vs in sorted(grouped.items()) if vs), cycled
 
 
-def _resolve_targets(target, param_vals, ret_targets, param_specs):
-    out, seen, stack = [], set(), [(target, param_vals)]
-    while stack:
-        cur, pvals = stack.pop()
-        if isinstance(cur, int):
-            if cur not in out:
-                out.append(cur)
-            continue
-        key = (cur, pvals)
-        if key in seen:
-            continue
-        seen.add(key)
-        if cur[0] == "param":
-            for val in dict(pvals).get((cur[1], cur[2]), ()):
-                stack.append((val, pvals))
-        elif cur[0] == "ret":
-            _, fn_idx, raw_args = cur
-            bound = _bind_param_vals(
-                fn_idx, raw_args, pvals, ret_targets, param_specs)
-            sub_pvals = dict(pvals)
-            for p_idx, vals in bound:
-                sub_pvals[(fn_idx, p_idx)] = vals
-            sub_key = tuple(sorted(sub_pvals.items()))
-            for rt in ret_targets[fn_idx]:
-                stack.append((rt, sub_key))
-    return out
+def _resolve_one(cur, pvals, ret_targets, param_specs, closure_owners,
+                 active, memo):
+    if isinstance(cur, int):
+        return (cur,), False
+    key = (cur, pvals)
+    if key in memo:
+        return memo[key], False
+    if key in active:
+        return (), True
+    active.add(key)
+    out, cycled = [], False
+    if cur[0] == "param":
+        for val in dict(pvals).get((cur[1], cur[2]), ()):
+            res, hit = _resolve_one(
+                val, pvals, ret_targets, param_specs, closure_owners,
+                active, memo)
+            out.extend(res)
+            cycled = cycled or hit
+    elif cur[0] == "ret":
+        _, fn_idx, raw_args = cur
+        bound, cycled = _bind_param_vals_inner(
+            fn_idx, raw_args, pvals, ret_targets, param_specs, closure_owners,
+            active, memo)
+        sub_pvals = {k: v for k, v in pvals if k[0] in closure_owners}
+        for p_idx, vals in bound:
+            sub_pvals[(fn_idx, p_idx)] = vals
+        sub_key = tuple(sorted(sub_pvals.items()))
+        for rt in ret_targets[fn_idx]:
+            res, hit = _resolve_one(
+                rt, sub_key, ret_targets, param_specs, closure_owners,
+                active, memo)
+            out.extend(res)
+            cycled = cycled or hit
+    active.remove(key)
+    result = tuple(dict.fromkeys(out))
+    if not cycled:
+        memo[key] = result
+    return result, cycled
+
+
+def _resolve_targets(target, param_vals, ret_targets, param_specs,
+                     closure_owners):
+    res, _ = _resolve_one(
+        target, param_vals, ret_targets, param_specs, closure_owners,
+        set(), {})
+    return res
+
+
+def _bind_param_vals(callee, call_args, param_vals, ret_targets, param_specs,
+                     closure_owners):
+    bound, _ = _bind_param_vals_inner(
+        callee, call_args, param_vals, ret_targets, param_specs,
+        closure_owners, set(), {})
+    return bound
+
+
+def _node_frame_map(idx, prefix, t_frames, cframes, test_param_idxs):
+    frame_map = dict(cframes)
+    frame_map[(idx, -1)] = prefix
+    t_dict = dict(t_frames)
+    for p_idx in test_param_idxs[idx]:
+        frame_map[(idx, p_idx)] = t_dict.get(p_idx, prefix)
+    for p_idx, path in t_frames:
+        frame_map[(idx, p_idx)] = path
+    return frame_map
 
 
 def _walk_go_paths(start_idx, start_prefix, subtests, edges, ret_targets,
-                   param_specs, closure_owners, paths, add_path):
+                   param_specs, test_param_idxs, closure_owners, paths,
+                   add_path):
     seen, active = set(), set()
-    work = [(start_idx, start_prefix, (), (), None)]
+    work = [(start_idx, start_prefix, (), (), (), None)]
     while work:
-        idx, prefix, cframes, pvals, it = work[-1]
+        idx, prefix, t_frames, cframes, pvals, it = work[-1]
         if it is None:
-            state = (idx, prefix, cframes, pvals)
+            state = (idx, prefix, t_frames, cframes, pvals)
             if state in seen:
                 work.pop()
                 continue
             seen.add(state)
             active.add((idx, pvals))
-            frame_map = {**dict(cframes), idx: prefix}
+            frame_map = _node_frame_map(
+                idx, prefix, t_frames, cframes, test_param_idxs)
             for sub in subtests[idx]:
                 if sub.name is not None:
                     add_path(paths, sub.name,
                              frame_map.get(sub.owner, prefix) + sub.rel)
-            work[-1] = (idx, prefix, cframes, pvals, iter(edges[idx]))
+            work[-1] = (idx, prefix, t_frames, cframes, pvals, iter(edges[idx]))
             continue
         nxt = next(it, None)
         if nxt is None:
             active.remove((idx, pvals))
             work.pop()
             continue
-        _push_walk_edge(idx, prefix, cframes, pvals, nxt, ret_targets,
-                        param_specs, closure_owners, active, work)
+        _push_walk_edge(idx, prefix, t_frames, cframes, pvals, nxt,
+                        ret_targets, param_specs, test_param_idxs,
+                        closure_owners, active, work)
 
 
-def _push_walk_edge(idx, prefix, cframes, pvals, edge, ret_targets,
-                    param_specs, closure_owners, active, work):
-    p_owner, p_rel, raw_callee, call_args = edge
-    frame_map = {**dict(cframes), idx: prefix}
+def _push_walk_edge(idx, prefix, t_frames, cframes, pvals, edge, ret_targets,
+                    param_specs, test_param_idxs, closure_owners, active, work):
+    p_owner, p_rel, raw_callee, call_args, arg_t_paths = edge
+    frame_map = _node_frame_map(idx, prefix, t_frames, cframes, test_param_idxs)
     callee_prefix = frame_map.get(p_owner, prefix) + p_rel
     next_cframes = (tuple(sorted(frame_map.items()))
                     if idx in closure_owners else cframes)
     kept_pvals = {k: v for k, v in pvals if k[0] in closure_owners}
-    for callee in _resolve_targets(raw_callee, pvals, ret_targets, param_specs):
+    for callee in _resolve_targets(raw_callee, pvals, ret_targets, param_specs,
+                                   closure_owners):
+        spec = param_specs[callee]
+        callee_t_frames = tuple(sorted({
+            p_idx: frame_map.get(a_owner, prefix) + a_rel
+            for arg_idx, (a_owner, a_rel) in arg_t_paths
+            if (p_idx := _param_index(spec, arg_idx)) is not None
+        }.items()))
         bound = _bind_param_vals(
-            callee, call_args, pvals, ret_targets, param_specs)
+            callee, call_args, pvals, ret_targets, param_specs, closure_owners)
         cal_pvals = dict(kept_pvals)
         for p_idx, vals in bound:
             cal_pvals[(callee, p_idx)] = vals
         next_pvals = tuple(sorted(cal_pvals.items()))
         if (callee, next_pvals) not in active:
-            work.append((callee, callee_prefix, next_cframes, next_pvals, None))
+            work.append((callee, callee_prefix, callee_t_frames, next_cframes,
+                         next_pvals, None))
