@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from holophyte.tickets import story_template
-from tests.story_fixture import witness_path, write_story
+from tests.story_fixture import witness_path, write_children, write_story
 
 ROOT = Path(__file__).resolve().parent.parent
 ADVISORY = "  - advisory: "
@@ -207,6 +207,37 @@ class WitnessPathsTests(StoryCliCase):
 
         self.assert_refused(directory, "'Witness paths' has 11 lines; the "
                             "limit is 10: lib/part10/")
+
+
+class HeaderDependsTests(StoryCliCase):
+    def header_story(self, second_depends, name="story"):
+        (self.repo / "export.py").write_text("")
+        directory = self.story(name=name)
+        shared = ["Touch `export.py`."]
+        write_children(directory, [
+            ("first-slug", "completes W1", [], shared),
+            ("second-slug", "completes W2", second_depends, shared),
+        ], header=True)
+        return directory
+
+    def test_header_sibling_slug_validates_without_no_dependency_path_advisory(self):
+        directory = self.header_story(["first-slug"])
+        result = self.run_cli(directory)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [f"{directory}: OK"])
+
+    def test_header_unknown_dependency_entry_is_refused(self):
+        directory = self.header_story(["first-slug", "unknown-slug"])
+        self.assert_refused(directory, "child 02-second-slug depends on "
+                            "unknown-slug, which is no sibling slug or "
+                            "ticket id")
+
+    def test_header_non_list_or_non_string_depends_on_is_refused(self):
+        for index, raw in enumerate(('"first-slug"', '["first-slug", 123]')):
+            with self.subTest(raw=raw):
+                directory = self.header_story(raw, name=f"story-{index}")
+                self.assert_refused(
+                    directory, "header depends_on must be a list of ticket keys")
 
 
 if __name__ == "__main__":

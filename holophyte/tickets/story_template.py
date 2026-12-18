@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
+from holophyte.tickets import ticket_header
 from holophyte.tickets import ticket_template as tt
 
 STORY_ORDER = [
@@ -34,6 +35,7 @@ ROLE_FORMS = ("'Role: completes Wn', 'Role: advances Wn, ...' or "
 SKIP_CALLS = ("skipTest(", "unittest.skip", "pytest.skip", "pytest.mark.skip")
 ONE_PASS_WORDS = ("one pass", "first pass", "immediately")
 USAGE = "usage: python3 ticket_template.py [--repo PATH] --story DIR"
+_ABSENT = object()
 
 
 class Witness(NamedTuple):
@@ -51,6 +53,7 @@ class Child(NamedTuple):
     role: str | None
     witnesses: tuple
     depends_on: list
+    header_depends: object = _ABSENT
 
 
 class Story(NamedTuple):
@@ -201,16 +204,54 @@ def _role(ticket):
     return None, ()
 
 
+def _raw_header_depends(text):
+    header = ticket_header.split(text)[1]
+    fields = header[0] if header else None
+    if isinstance(fields, dict) and "depends_on" in fields:
+        return fields["depends_on"]
+    return _ABSENT
+
+
 def parse_children(directory):
     folder = Path(directory) / CHILDREN
     children = []
     for path in sorted(folder.glob("*.md")) if folder.is_dir() else ():
         match = CHILD_NAME_RE.match(path.name)
-        ticket = tt.parse(HEADER_RE.sub("", path.read_text(), count=1))
+        text = HEADER_RE.sub("", path.read_text(), count=1)
+        ticket = tt.parse(text)
         role, keys = _role(ticket)
+        raw = _raw_header_depends(text)
+        if raw is _ABSENT:
+            depends = ticket.depends_on or []
+        elif isinstance(raw, list):
+            depends = [dep for dep in raw if isinstance(dep, str)]
+        else:
+            depends = []
         children.append(Child(path.stem, match.group(1) if match else path.stem,
-                              ticket, role, keys, ticket.depends_on or []))
+                              ticket, role, keys, depends, raw))
     return children
+
+
+def _child_ticket(child, placeholders):
+    ticket = copy.copy(child.ticket)
+    if child.header_depends is not _ABSENT:
+        raw = child.header_depends
+        if isinstance(raw, list) and all(isinstance(dep, str) for dep in raw):
+            resolved = [placeholders.get(dep, dep) for dep in raw
+                        if dep in placeholders
+                        or tt.LINEAR_ID_RE.fullmatch(dep)]
+        else:
+            resolved = raw
+        prior = set(ticket_header._depends_problems(raw))
+        kept = [p for p in ticket.header_problems if p not in prior]
+        ticket.header_problems = kept + ticket_header._depends_problems(resolved)
+        ticket.depends_on = resolved if isinstance(resolved, list) else []
+    elif ticket.depends_on is not None:
+        ticket.depends_on = [placeholders.get(dep, dep)
+                             for dep in ticket.depends_on
+                             if dep in placeholders
+                             or tt.LINEAR_ID_RE.fullmatch(dep)]
+    return ticket
 
 
 def _child_problems(children, repo):
@@ -218,13 +259,7 @@ def _child_problems(children, repo):
                     for index, child in enumerate(children, 1)}
     problems = []
     for child in children:
-        ticket = copy.copy(child.ticket)
-        if ticket.depends_on is not None:
-            ticket.depends_on = [placeholders.get(dep, dep)
-                                 for dep in ticket.depends_on
-                                 if dep in placeholders
-                                 or tt.LINEAR_ID_RE.match(dep)]
-        found = tt.validate(ticket, repo)
+        found = tt.validate(_child_ticket(child, placeholders), repo)
         blockers = tt.blocking(found)
         if blockers:
             problems.append(f"child {child.name} is not a valid ticket: "
@@ -304,7 +339,7 @@ def _graph_problems(children, ancestors, edges):
     problems = [f"child {child.name} depends on {dep}, which is no sibling "
                 "slug or ticket id"
                 for child in children for dep in child.depends_on
-                if dep not in by_slug and not tt.LINEAR_ID_RE.match(dep)]
+                if dep not in by_slug and not tt.LINEAR_ID_RE.fullmatch(dep)]
     cycle = _cycle(edges)
     if cycle:
         names = [by_slug[slug].name for slug in cycle]

@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config_fixture import ConfigTestCase  # noqa: E402 - after the sys.path insert
-from story_fixture import write_children, write_story  # noqa: E402
+from story_fixture import child_body, write_children, write_story  # noqa: E402
 
 import holophyte.cli.entry  # noqa: E402
 from holophyte.board import linear_provider  # noqa: E402
@@ -233,3 +233,47 @@ class FileStoryCliTests(ConfigTestCase):
                             " WHERE linearIdentifier = 'NAT-4'")
         self.assertEqual(json.loads(row[0]), ["NAT-2", "NAT-3"])
         self.assertIn("Depends on: NAT-2, NAT-3", row[1])
+
+    def test_a_header_story_files_second_child_depending_on_first_key(self):
+        directory = write_story(self.project.holo_dir / "stories", name=SLUG)
+        write_children(directory, [
+            ("second-slug", "completes W2", ["first-slug"], []),
+            ("first-slug", "completes W1", [], []),
+        ], header=True)
+
+        status, lines = self.cli("--file-story", SLUG)
+
+        self.assertEqual(status, 0, lines)
+        rows = self.store("SELECT linearIdentifier, dependsOn, body"
+                          " FROM tickets ORDER BY id")[1:]
+        self.assertEqual([(r[0], json.loads(r[1])) for r in rows],
+                         [("NAT-2", []), ("NAT-3", ["NAT-2"])])
+        self.assertIn('depends_on = ["NAT-2"]', rows[1][2])
+        self.assertNotIn("first-slug", rows[1][2].split("+++")[1])
+
+    def test_updating_a_header_story_rewrites_sibling_slugs_to_filed_keys(self):
+        directory = write_story(self.project.holo_dir / "stories", name=SLUG)
+        write_children(directory, [
+            ("first-slug", "completes W1", [], []),
+            ("second-slug", "completes W2", ["first-slug"], []),
+        ], header=True)
+        status, lines = self.cli("--file-story", SLUG)
+        self.assertEqual(status, 0, lines)
+
+        (directory / "children" / "03-third-slug.md").write_text(
+            child_body("third-slug", "advances W2", ["first-slug"], header=True))
+        second = directory / "children" / "02-second-slug.md"
+        second.write_text(second.read_text().replace(
+            'depends_on = ["first-slug"]',
+            'depends_on = ["first-slug", "third-slug"]'))
+
+        status, lines = self.cli("--file-story", SLUG, "--update", "NAT-1",
+                                 "--revision", "1")
+
+        self.assertEqual(status, 0, lines)
+        rows = {row[0]: (json.loads(row[1]), row[2]) for row in self.store(
+            "SELECT linearIdentifier, dependsOn, body FROM tickets ORDER BY id")[1:]}
+        self.assertEqual(rows["NAT-4"][0], ["NAT-2"])
+        self.assertIn('depends_on = ["NAT-2"]', rows["NAT-4"][1])
+        self.assertEqual(rows["NAT-3"][0], ["NAT-2", "NAT-4"])
+        self.assertIn('depends_on = ["NAT-2", "NAT-4"]', rows["NAT-3"][1])

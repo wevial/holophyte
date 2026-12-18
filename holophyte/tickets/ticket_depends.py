@@ -61,6 +61,8 @@ def _rewrite_header(body, lines, bounds, rewrite):
     if fields is None:
         return body
     deps = fields.get("depends_on", [])
+    if not isinstance(deps, list) or not all(isinstance(d, str) for d in deps):
+        return body
     rewritten = rewrite(deps)
     if not deps and not rewritten:
         return body
