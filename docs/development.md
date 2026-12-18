@@ -691,6 +691,9 @@ Each module, one line:
 - `holophyte/loop/retire_go_types.py` — Go type, struct field, and receiver
   resolution helpers used by `holophyte/loop/retire_go.py` to distinguish
   containing types and custom `Run` methods.
+- `holophyte/loop/retire_go_flow.py` — flow-sensitive Go callback binding
+  resolution used by `holophyte/loop/retire_go.py` to track per-position
+  overwrites, block scopes, and branch joins.
 - `holophyte/loop/shadow.py` — `run_shadow`: one shadow implementation of a
   run's ticket by `[agents.implementer_shadow]` in its own worktree, recorded
   as a `shadow_result` event.

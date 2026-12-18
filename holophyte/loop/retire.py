@@ -176,7 +176,8 @@ def _protected(conn, run_id, wt, sha, criteria, added):
         elif PurePosixPath(path).suffix == ".go":
             go_by_file.setdefault(path, []).append((test, name))
     if go_by_file:
-        held_go = ({path: set(held_ids[path]) for path in go_by_file}
+        held_go = ({path: (held, renamed.get(path, path), set(held_ids[path]))
+                    for path in go_by_file}
                    if held else {})
         protect_go_subtests(wt, sha, go_by_file, reasons, cited_go, held_go,
                             criterion_go_tests(conn, run_id, criteria), _tree)

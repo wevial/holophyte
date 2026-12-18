@@ -636,6 +636,268 @@ class GoSubtestProtectionTests(RetireFixture):
         self.assertNotIn(f"{SENT}::Nested", fake.turns[-1].goal)
         self.assertNotIn(f"{SENT}::HelperChild", fake.turns[-1].goal)
 
+    def test_criterion_named_go_subtest_matches_utf8_byte_and_octal_escapes(self):
+        escaped = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\tt.Run("caf\\xc3\\xa9", func(t *testing.T) {})\n'
+            '\tt.Run("\\303\\251", func(t *testing.T) {})\n'
+            '\tt.Run("\\u00e9_uni", func(t *testing.T) {})\n'
+            '\tt.Run("Other", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        fake, result, protected = self.run_go_retire(
+            "Given UTF-8 subtest names, then escaped forms match"
+            " (TestThreadSent/caf\u00e9, TestThreadSent/\u00e9,"
+            " TestThreadSent/\u00e9_uni).",
+            "verified by running go test",
+            (Files("work", {SENT: escaped}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestThreadSent",
+            f'{SENT}::caf\\xc3\\xa9',
+            f'{SENT}::\\303\\251',
+            f'{SENT}::\\u00e9_uni',
+        })
+        self.assertEqual(result["candidates"], [f"{SENT}::Other"])
+        self.assertNotIn(f'{SENT}::caf\\xc3\\xa9', fake.turns[-1].goal)
+
+    def test_reproduction_held_go_subtest_only_protects_under_held_path(self):
+        old_path = "tests/old_thread_test.go"
+        shared = (
+            'package sent\n\nimport "testing"\n\n'
+            'func helperOne(t *testing.T) { t.Helper() }\n'
+            'func helperTwo(t *testing.T) { t.Helper() }\n'
+            'func helperThree(t *testing.T) { t.Helper() }\n'
+            'func helperFour(t *testing.T) { t.Helper() }\n'
+            'func helperFive(t *testing.T) { t.Helper() }\n\n'
+        )
+        repro = (
+            shared
+            + 'func TestA(t *testing.T) {\n'
+            '\tt.Run("Group", func(t *testing.T) {\n'
+            '\t\thelperOne(t)\n'
+            '\t})\n'
+            '}\n'
+        )
+        fixed = (
+            shared
+            + 'func TestA(t *testing.T) {\n'
+            '\tt.Run("Group", func(t *testing.T) {\n'
+            '\t\thelperOne(t)\n'
+            '\t\tt.Run("KeptLater", func(t *testing.T) {})\n'
+            '\t})\n'
+            '}\n\n'
+            'func TestB(t *testing.T) {\n'
+            '\tt.Run("Group", func(t *testing.T) {\n'
+            '\t\tt.Run("DropLater", func(t *testing.T) {})\n'
+            '\t})\n'
+            '}\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given a held subtest path, then only its descendants stay protected.",
+            "verified by running go test",
+            (
+                Files("reproduce", {old_path: repro}),
+                Files("fix", {
+                    "fixed.txt": "fixed\n",
+                    old_path: None,
+                    SENT: fixed,
+                }),
+            ),
+            Idle("every candidate passes the gate"),
+            reproduce=True,
+            verify="test -f fixed.txt",
+        )
+        self.assertEqual(protected[f"{SENT}::TestA"],
+                         "held at the reproduction commit")
+        self.assertEqual(protected[f"{SENT}::Group"],
+                         "held at the reproduction commit")
+        self.assertIn(f"{SENT}::KeptLater", protected)
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::DropLater", f"{SENT}::TestB"])
+
+    def test_criterion_named_go_subtest_requires_rooted_edge_from_parent(self):
+        unrooted = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestThreadSent(t *testing.T) {}\n\n'
+            'func unusedHelper(t *testing.T) {\n'
+            '\tt.Run("Default", func(t *testing.T) {})\n'
+            '}\n\n'
+            'func TestCalled(t *testing.T) {\n'
+            '\tcalledHelper(t)\n'
+            '}\n\n'
+            'func calledHelper(t *testing.T) {\n'
+            '\tt.Run("Connected", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        fake, result, protected = self.run_go_retire(
+            "Given subtest criteria, then only rooted helpers match"
+            " (TestThreadSent/Default, TestCalled/Connected).",
+            "verified by running go test",
+            (Files("work", {SENT: unrooted}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestCalled", f"{SENT}::Connected"})
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::Default", f"{SENT}::TestThreadSent"])
+        self.assertIn(f"{SENT}::Default", fake.turns[-1].goal)
+        self.assertIn(f"{SENT}::TestThreadSent", fake.turns[-1].goal)
+
+    def test_package_level_multi_var_callbacks_pair_each_initializer(self):
+        pkg_vars = (
+            'package sent\n\nimport "testing"\n\n'
+            'var mainCB, spareCB = runMain, runSpare\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\tt.Run("Group", mainCB)\n'
+            '}\n\n'
+            'func runMain(t *testing.T) {\n'
+            '\tt.Run("MainCase", func(t *testing.T) {})\n'
+            '}\n\n'
+            'func runSpare(t *testing.T) {\n'
+            '\tt.Run("SpareCase", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        fake, result, protected = self.run_go_retire(
+            "Given package callback vars, then only the used initializer is protected.",
+            f"{SENT}::TestThreadSent covers Group/MainCase.",
+            (Files("work", {SENT: pkg_vars}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestThreadSent", f"{SENT}::Group", f"{SENT}::MainCase"})
+        self.assertEqual(result["candidates"], [f"{SENT}::SpareCase"])
+        self.assertIn(f"{SENT}::SpareCase", fake.turns[-1].goal)
+
+    def test_local_callback_overwrite_uses_binding_active_at_each_call_site(self):
+        overwrite = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestOverwrite(t *testing.T) {\n'
+            '\tcb := runOld\n'
+            '\tcb = runNew\n'
+            '\tt.Run("Group", cb)\n'
+            '}\n\n'
+            'func TestSequenced(t *testing.T) {\n'
+            '\tcb := runBefore\n'
+            '\tt.Run("First", cb)\n'
+            '\tcb = runAfter\n'
+            '\tt.Run("Second", cb)\n'
+            '}\n\n'
+            'func runOld(t *testing.T) { t.Run("OldCase", func(t *testing.T) {}) }\n'
+            'func runNew(t *testing.T) { t.Run("NewCase", func(t *testing.T) {}) }\n'
+            'func runBefore(t *testing.T) {\n'
+            '\tt.Run("BeforeCase", func(t *testing.T) {})\n'
+            '}\n'
+            'func runAfter(t *testing.T) {\n'
+            '\tt.Run("AfterCase", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given overwritten callbacks, then each call uses its active binding"
+            " (TestSequenced/First/BeforeCase).",
+            f"{SENT}::TestOverwrite covers Group/NewCase.",
+            (Files("work", {SENT: overwrite}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestOverwrite", f"{SENT}::Group", f"{SENT}::NewCase",
+            f"{SENT}::TestSequenced", f"{SENT}::First", f"{SENT}::BeforeCase",
+        })
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::AfterCase", f"{SENT}::OldCase", f"{SENT}::Second"])
+
+    def test_local_callback_branch_joins_merge_possible_targets(self):
+        branched = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestBranch(t *testing.T) {\n'
+            '\tcb := runBase\n'
+            '\tif len(t.Name()) > 0 {\n'
+            '\t\tcb = runBranch\n'
+            '\t}\n'
+            '\tt.Run("Join", cb)\n'
+            '}\n\n'
+            'func TestIfElse(t *testing.T) {\n'
+            '\tcb := runDead\n'
+            '\tif len(t.Name()) > 0 {\n'
+            '\t\tcb = runThen\n'
+            '\t} else {\n'
+            '\t\tcb = runElse\n'
+            '\t}\n'
+            '\tt.Run("Both", cb)\n'
+            '}\n\n'
+            'func runBase(t *testing.T) { t.Run("BaseCase", func(t *testing.T) {}) }\n'
+            'func runBranch(t *testing.T) {\n'
+            '\tt.Run("BranchCase", func(t *testing.T) {})\n'
+            '}\n'
+            'func runDead(t *testing.T) { t.Run("DeadCase", func(t *testing.T) {}) }\n'
+            'func runThen(t *testing.T) { t.Run("ThenCase", func(t *testing.T) {}) }\n'
+            'func runElse(t *testing.T) { t.Run("ElseCase", func(t *testing.T) {}) }\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given branched callbacks, then joins merge only reachable bindings.",
+            f"{SENT}::TestBranch and {SENT}::TestIfElse cover reachable branches.",
+            (Files("work", {SENT: branched}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestBranch", f"{SENT}::Join",
+            f"{SENT}::BaseCase", f"{SENT}::BranchCase",
+            f"{SENT}::TestIfElse", f"{SENT}::Both",
+            f"{SENT}::ThenCase", f"{SENT}::ElseCase",
+        })
+        self.assertEqual(result["candidates"], [f"{SENT}::DeadCase"])
+
+    def test_deep_acyclic_go_helper_chain_completes_without_recursion_error(self):
+        depth = sys.getrecursionlimit() + 100
+        helpers = [
+            f'func h{i}(t *testing.T) {{ h{i + 1}(t) }}\n'
+            for i in range(depth)
+        ]
+        helpers.append(
+            f'func h{depth}(t *testing.T) {{\n'
+            '\tt.Run("DeepLeaf", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        deep = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestThreadSent(t *testing.T) { h0(t) }\n'
+            + "".join(helpers)
+            + 'func TestUnrelated(t *testing.T) {}\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given a deep helper chain, then protection traversal completes.",
+            f"{SENT}::TestThreadSent covers DeepLeaf.",
+            (Files("work", {SENT: deep}), Idle("nothing to trim")),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestThreadSent", f"{SENT}::DeepLeaf"})
+        self.assertEqual(result["candidates"], [f"{SENT}::TestUnrelated"])
+
+    def test_unquoted_go_subtest_citation_protects_only_cited_subtest_not_sibling(self):
+        siblings = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\tt.Run("Keep", func(t *testing.T) {\n'
+            '\t\tt.Run("KeepChild", func(t *testing.T) {})\n'
+            '\t})\n'
+            '\tt.Run("Drop", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        fake, result, protected = self.run_go_retire(
+            "Given an unquoted subtest citation, then siblings stay candidates.",
+            f"{SENT}::TestThreadSent/Keep. covers the kept subtest.",
+            (Files("work", {SENT: siblings}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestThreadSent", f"{SENT}::Keep", f"{SENT}::KeepChild"})
+        self.assertEqual(result["candidates"], [f"{SENT}::Drop"])
+        self.assertIn(f"{SENT}::Drop", fake.turns[-1].goal)
+        self.assertNotIn(f"{SENT}::Keep", fake.turns[-1].goal)
+
 
 if __name__ == "__main__":
     unittest.main()

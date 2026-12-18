@@ -310,7 +310,10 @@ WITNESS_TEST_RE = re.compile(
     r"(?P<path>/?[\w.][\w./()\[\]-]*\.py)::(?:(?P<cls>\w+)::)?(?P<name>test\w*)"
     r"|(?P<script>/?[\w.][\w./()\[\]-]*\.(?:[jt]sx?|[mc][jt]s))::"
     r"(?:\"(?P<title_dq>(?:[^\"\\\n]|\\.)+)\"|'(?P<title_sq>(?:[^'\\\n]|\\.)+)')"
-    r"|(?P<other>/?[\w.][\w./()\[\]-]*(?:\.(?:test|spec)\.tsx?|\.test\.js|_test\.go))::"
+    r"|(?P<go>/?[\w.][\w./()\[\]-]*_test\.go)::"
+    r"(?:\"(?P<go_title>(?:[^\"\\\n]|\\.)+)\""
+    r"|(?P<go_ident>\w+(?:/[^\s`\"'()\[\],;]+)*))"
+    r"|(?P<other>/?[\w.][\w./()\[\]-]*(?:\.(?:test|spec)\.tsx?|\.test\.js))::"
     r"(?:\"(?P<title>(?:[^\"\\\n]|\\.)+)\"|(?P<ident>\w+))"
     r"|(?P<mod>tests(?:\.\w+)+)\.(?P<name2>test\w*)")
 
@@ -325,14 +328,16 @@ def test_references(witness):
             references.append((match.group("path"), match.group("cls"),
                                match.group("name")))
             continue
-        script_path = match.group("script") or match.group("other")
+        script_path = (match.group("script") or match.group("go")
+                       or match.group("other"))
         if script_path:
-            title = next(filter(None, match.group("title_dq", "title_sq",
-                                                  "title")), None)
+            title = next(filter(None, match.group(
+                "title_dq", "title_sq", "go_title", "title")), None)
             if title is not None:
                 title = re.sub(r"\\(.)", r"\1", title)
-            references.append((script_path, None,
-                               title or match.group("ident")))
+            ident = (match.group("ident")
+                     or (match.group("go_ident") or "").rstrip(".,;:!?*`/"))
+            references.append((script_path, None, title or ident))
             continue
         segments = match.group("mod").split(".")
         cls = None

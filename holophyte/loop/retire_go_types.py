@@ -236,7 +236,7 @@ def _go_inline_body_open(masked, params_end, limit):
     i, depth = params_end + 1, 0
     while i < limit:
         ch = masked[i]
-        if depth == 0 and ch in "{});,\n":
+        if depth == 0 and ch in "{});,=\n":
             return i if ch == "{" else -1
         depth += {"(": 1, ")": -1}.get(ch, 0)
         i += 1
