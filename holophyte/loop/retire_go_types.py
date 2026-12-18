@@ -4,12 +4,14 @@ from typing import NamedTuple
 
 _BRACKETS = {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}
 _GO_ASSIGN = re.compile(
-    r"\bvar[ \t]+(?P<vnames>[A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)"
+    r"(?P<vblock>\bvar\s*\()"
+    r"|\bvar[ \t]+(?P<vnames>[A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)"
     r"|(?P<lhs>[A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*"
     r"(?P<op>:=|(?<![=!<>])=(?!=))")
 _GO_NAMED_DECL = re.compile(
     r"^\s*(?P<names>[A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s+(?P<typ>.+?)\s*$",
     re.S)
+_GO_TEST_TYPE = re.compile(r"^\*?\s*[A-Za-z_]\w*\.(?:T|B|F|TB)\s*$")
 
 
 class _GoEnv(NamedTuple):
@@ -19,6 +21,7 @@ class _GoEnv(NamedTuple):
     returns: dict
     types: frozenset
     structs: dict
+    scoped: dict
 
 
 def _split_top_spans(masked, start, end, seps):
@@ -48,6 +51,52 @@ def _matching_open(masked, close_pos, target=0, bound=0):
         if depth == target:
             return i
     return -1
+
+
+def _closing_brace(masked, open_pos, limit=None):
+    limit = len(masked) if limit is None else limit
+    depth = 0
+    for i in range(open_pos, limit):
+        if masked[i] == "{":
+            depth += 1
+        elif masked[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return limit
+
+
+def _matching_open_brace(masked, pos, bound):
+    depth = 0
+    for i in range(pos, bound - 1, -1):
+        if masked[i] == "}":
+            depth -= 1
+        elif masked[i] == "{":
+            depth += 1
+            if depth == 1:
+                return i
+    return bound
+
+
+def _scope_lookup(scoped, fallback, name, pos, default=None):
+    best, found, result = -1, False, default
+    for eff_start, scope_end, val in scoped.get(name, ()):
+        if eff_start <= pos < scope_end and eff_start >= best:
+            best, found, result = eff_start, True, val
+    return result if found else fallback.get(name, default)
+
+
+def _go_env_at(env, pos):
+    if not env.scoped:
+        return env
+    snap = dict(env.vars)
+    for name in env.scoped:
+        snap[name] = _scope_lookup(env.scoped, env.vars, name, pos)
+    return env._replace(vars=snap, scoped={})
+
+
+def _is_shadowed(shadowed, name, pos):
+    return any(start <= pos < end for start, end in shadowed.get(name, ()))
 
 
 def _ident_back(masked, end):
@@ -167,20 +216,46 @@ def _go_func_env(masked, recv, paren, params_end, body_open, body_end,
     embeds = {**base_env.embeds}
     for k, vals in local_embeds.items():
         embeds[k] = list(dict.fromkeys((*embeds.get(k, ()), *vals)))
+    scoped, shadowed = {}, {}
     env = _GoEnv(dict(base_env.vars), {**base_env.fields, **local_fields},
-                 embeds, base_env.returns, types, structs)
-    shadowed = set()
+                 embeds, base_env.returns, types, structs, scoped)
     rvar, rtype = recv
     if rvar and rvar != "_":
-        env.vars[rvar] = rtype
-        shadowed.add(rvar)
+        scoped.setdefault(rvar, []).append((body_open, body_end, rtype))
+        shadowed.setdefault(rvar, []).append((body_open, body_end))
     for name, typ in _go_param_types(masked, paren + 1, params_end, env).items():
-        env.vars[name] = typ
-        shadowed.add(name)
-    env.vars.update(_go_var_block_types(masked, body_open + 1, body_end, env))
-    var_types, local_shadowed = _go_var_types(
-        masked, body_open + 1, body_end, env.vars, env)
-    return env._replace(vars=var_types), shadowed | local_shadowed
+        scoped.setdefault(name, []).append((body_open, body_end, typ))
+        shadowed.setdefault(name, []).append((body_open, body_end))
+    _go_inline_func_params(masked, body_open + 1, body_end, env, scoped,
+                           shadowed)
+    _go_scoped_vars(masked, body_open, body_end, env, scoped, shadowed)
+    return env, shadowed
+
+
+def _go_inline_body_open(masked, params_end, limit):
+    i, depth = params_end + 1, 0
+    while i < limit:
+        ch = masked[i]
+        if depth == 0 and ch in "{});,\n":
+            return i if ch == "{" else -1
+        depth += {"(": 1, ")": -1}.get(ch, 0)
+        i += 1
+    return -1
+
+
+def _go_inline_func_params(masked, start, end, env, scoped, shadowed):
+    for match in re.finditer(r"\bfunc\s*\(", masked[start:end]):
+        open_p = start + match.end() - 1
+        params_end = _closing_masked(masked, open_p)
+        bopen = (_go_inline_body_open(masked, params_end, end)
+                 if 0 <= params_end < end else -1)
+        bend = _closing_brace(masked, bopen, end) if 0 <= bopen < end else -1
+        if bopen < 0 or bend >= end:
+            continue
+        for name, typ in _go_param_types(masked, open_p + 1, params_end,
+                                         env).items():
+            scoped.setdefault(name, []).append((bopen, bend, typ))
+            shadowed.setdefault(name, []).append((bopen, bend))
 
 
 def _go_param_types(masked, start, end, env):
@@ -207,27 +282,21 @@ def _go_param_types(masked, start, end, env):
     return types
 
 
-def _go_var_block_types(masked, start, end, env):
-    if not env.types:
-        return {}
-    found = {}
-    for match in re.finditer(r"\bvar\s*\(", masked[start:end]):
-        open_p = start + match.end() - 1
-        close = _closing_masked(masked, open_p)
-        if close < 0 or close > end:
+def _go_var_block_items(masked, open_p, close):
+    items = []
+    for lstart, lend in _split_top_spans(masked, open_p + 1, close, "\n;"):
+        m = re.match(r"\s*(?P<vnames>[A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)",
+                     masked[lstart:lend])
+        if not m:
             continue
-        for lstart, lend in _split_top_spans(masked, open_p + 1, close, "\n;"):
-            raw = masked[lstart:lend]
-            if "=" in raw:
-                continue
-            if vm := _GO_NAMED_DECL.match(raw):
-                resolved = _resolve_go_type(
-                    masked, lstart + vm.start("typ"), lstart + vm.end("typ"),
-                    env.types, env.structs)
-                if resolved:
-                    for vname in vm["names"].split(","):
-                        found[vname.strip()] = resolved
-    return found
+        nstart, nend = lstart + m.start("vnames"), lstart + m.end("vnames")
+        names = [n.strip() for n in m["vnames"].split(",")]
+        eq_pos = _top_level_eq(masked, nend, lend)
+        rhs = (eq_pos + 1, lend) if eq_pos is not None else (None, None)
+        items.append((nstart, nend, names,
+                      (nend, eq_pos if eq_pos is not None else lend),
+                      "var", *rhs))
+    return items
 
 
 def _go_assignments(masked, start, end):
@@ -235,7 +304,13 @@ def _go_assignments(masked, start, end):
     for match in _GO_ASSIGN.finditer(masked, start, end):
         if match.start() < skip_until:
             continue
-        if match["vnames"] is not None:
+        if match["vblock"] is not None:
+            open_p = match.end() - 1
+            close = _closing_masked(masked, open_p)
+            if 0 <= close <= end:
+                items.extend(_go_var_block_items(masked, open_p, close))
+                skip_until = close + 1
+        elif match["vnames"] is not None:
             lstart, lend = match.start("vnames"), match.end("vnames")
             names = [n.strip() for n in match["vnames"].split(",")]
             stmt_end = _go_stmt_end(masked, lend, end)
@@ -275,28 +350,177 @@ def _assign_pairs(masked, names, rhs_start, rhs_end):
     return [(target, (rhs_start, rhs_end))], target
 
 
-def _go_var_types(masked, start, end, base_vars, env):
-    var_types, shadowed = dict(base_vars), set()
-    cur_env = env._replace(vars=var_types)
-    for _, _, names, type_span, op, rhs_start, rhs_end in _go_assignments(
-            masked, start, end):
+def _prev_stmt_start(masked, pos, bound):
+    i, depth = pos, 0
+    while i > bound:
+        ch = masked[i]
+        if ch in ")]}":
+            depth -= 1
+        elif ch in "([{":
+            depth += 1
+            if depth > 0:
+                return i + 1
+        elif depth == 0 and ch in ";\n:":
+            return i + 1
+        i -= 1
+    return bound + 1
+
+
+def _semi_header_kw(masked, pos, bound):
+    s1 = _prev_stmt_start(masked, pos, bound)
+    if m := re.match(r"\s*(for|switch)\b", masked[s1:pos + 1]):
+        return m[1]
+    if s1 > bound + 1 and masked[s1 - 1] == ";":
+        s2 = _prev_stmt_start(masked, s1 - 2, bound)
+        if re.match(r"\s*for\b", masked[s2:s1 - 1]):
+            return "for"
+    return None
+
+
+def _ctrl_header_kw(masked, lstart, block_open):
+    j = _skip_ws_back(masked, lstart - 1)
+    if j < block_open:
+        return None
+    word, _ = _ident_back(masked, j)
+    if word in ("if", "for", "switch"):
+        return word
+    return _semi_header_kw(masked, j - 1, block_open) if masked[j] == ";" else None
+
+
+def _is_lit_brace(masked, pos, env):
+    prev = _skip_ws_back(masked, pos - 1)
+    if prev < 0:
+        return False
+    if masked[prev] == "]":
+        return True
+    name, k = _ident_back(masked, prev)
+    if name in ("struct", "interface"):
+        return True
+    if name and name in env.types:
+        before = _skip_ws_back(masked, k)
+        return before < 0 or masked[before] in "=&,(:"
+    return False
+
+
+def _ctrl_body_open(masked, start, limit, env):
+    i = _skip_ws_fwd(masked, start, limit)
+    if i < limit and masked[i] == "{":
+        return i
+    while i < limit:
+        ch = masked[i]
+        if ch == "}":
+            return -1
+        if ch in "([":
+            close = _closing_masked(masked, i)
+            i = limit if close < 0 or close >= limit else close + 1
+            continue
+        if ch == ":" and i + 1 < limit and masked[i + 1] == "=":
+            i = _go_stmt_end(masked, i + 2, limit)
+            continue
+        if ch == "{":
+            if not _is_lit_brace(masked, i, env):
+                return i
+            close = _closing_masked(masked, i)
+            i = limit if close < 0 or close >= limit else close + 1
+            continue
+        i += 1
+    return -1
+
+
+def _if_chain_end(masked, hdr_close, limit, env):
+    while True:
+        nxt = _skip_ws_fwd(masked, hdr_close + 1, limit)
+        if not re.match(r"else\b", masked[nxt:limit]):
+            return hdr_close
+        after = _skip_ws_fwd(masked, nxt + 4, limit)
+        next_open = _ctrl_body_open(masked, after, limit, env)
+        if next_open < 0:
+            return hdr_close
+        hdr_close = _closing_brace(masked, next_open, limit)
+
+
+def _next_case_pos(masked, start, limit):
+    i, depth = start, 0
+    while i < limit:
+        ch = masked[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                return i
+        elif depth == 0 and ch in "cd":
+            prev_ok = i == 0 or not (masked[i - 1].isalnum() or masked[i - 1] == "_")
+            if prev_ok and re.match(r"(?:case|default)\b", masked[i:limit]):
+                return i
+        i += 1
+    return limit
+
+
+def _binding_scope_end(masked, lstart, eff_start, body_open, body_end, env):
+    block_open = _matching_open_brace(masked, lstart - 1, body_open)
+    block_close = _closing_brace(masked, block_open, body_end)
+    kw = _ctrl_header_kw(masked, lstart, block_open)
+    if kw is not None:
+        hdr_open = _ctrl_body_open(masked, eff_start, block_close, env)
+        if hdr_open >= 0:
+            hdr_close = _closing_brace(masked, hdr_open, block_close)
+            if kw == "if":
+                hdr_close = _if_chain_end(masked, hdr_close, block_close, env)
+            return hdr_close
+    return _next_case_pos(masked, eff_start, block_close)
+
+
+def _go_pkg_vars(masked, base_env):
+    var_types = dict(base_env.vars)
+    cur_env = base_env._replace(vars=var_types)
+    assigns = _go_assignments(masked, 0, len(masked))
+    explicit_idx = set()
+    for idx, (_, _, names, type_span, op, _, _) in enumerate(assigns):
+        if op == "var" and type_span:
+            explicit = _resolve_go_type(
+                masked, type_span[0], type_span[1],
+                base_env.types, base_env.structs)
+            if explicit is not None:
+                explicit_idx.add(idx)
+                for name in names:
+                    if name != "_":
+                        var_types[name] = explicit
+    for idx, (_, _, names, _, _, rhs_start, rhs_end) in enumerate(assigns):
+        if idx in explicit_idx or rhs_start is None or not base_env.types:
+            continue
+        pairs, _ = _assign_pairs(masked, names, rhs_start, rhs_end)
+        for name, (s, e) in pairs:
+            if name != "_" and (inferred := _infer_go_expr(masked, s, e, cur_env)):
+                var_types[name] = inferred
+    return var_types
+
+
+def _go_scoped_vars(masked, body_open, body_end, env, scoped, shadowed):
+    for lstart, _, names, type_span, op, rhs_start, rhs_end in _go_assignments(
+            masked, body_open + 1, body_end):
+        eff_start = rhs_end if rhs_end is not None else type_span[1]
+        scope_end = _binding_scope_end(
+            masked, lstart, eff_start, body_open, body_end, env)
         explicit = (_resolve_go_type(masked, type_span[0], type_span[1],
                                      env.types, env.structs)
                     if type_span else None)
         if op == "var":
             for name in names:
                 if name != "_":
-                    shadowed.add(name)
-                    var_types[name] = explicit
+                    shadowed.setdefault(name, []).append((eff_start, scope_end))
             if explicit is not None or rhs_start is None:
+                for name in names:
+                    if name != "_":
+                        scoped.setdefault(name, []).append(
+                            (eff_start, scope_end, explicit))
                 continue
-        _bind_go_assign(masked, names, op, rhs_start, rhs_end, var_types,
-                        shadowed, cur_env)
-    return var_types, shadowed
+        _bind_go_scoped(masked, names, op, rhs_start, rhs_end,
+                        eff_start, scope_end, scoped, shadowed, env)
 
 
-def _bind_go_assign(masked, names, op, rhs_start, rhs_end, var_types, shadowed,
-                    env):
+def _bind_go_scoped(masked, names, op, rhs_start, rhs_end, eff_start,
+                    scope_end, scoped, shadowed, env):
     pairs, single_target = _assign_pairs(masked, names, rhs_start, rhs_end)
     inferred_map = {
         name: (_infer_go_expr(masked, s, e, env) if env.types else None)
@@ -306,11 +530,12 @@ def _bind_go_assign(masked, names, op, rhs_start, rhs_end, var_types, shadowed,
         if name == "_":
             continue
         inferred = inferred_map.get(name)
-        if op == ":=":
-            shadowed.add(name)
-            var_types[name] = inferred
+        if op in (":=", "var"):
+            if op == ":=":
+                shadowed.setdefault(name, []).append((eff_start, scope_end))
+            scoped.setdefault(name, []).append((eff_start, scope_end, inferred))
         elif inferred is not None:
-            var_types[name] = inferred
+            scoped.setdefault(name, []).append((eff_start, scope_end, inferred))
 
 
 def _infer_go_expr(masked, start, end, env):
@@ -339,7 +564,9 @@ def _go_stmt_end(masked, start, limit=None):
     depth = 0
     for i in range(start, limit):
         depth += _BRACKETS.get(masked[i], 0)
-        if depth < 0 or (depth == 0 and masked[i] in ";\n"):
+        if depth < 0 or (depth == 0 and (
+                masked[i] in ";\n"
+                or (masked[i] == ":" and masked[i:i + 2] != ":="))):
             return i
     return limit
 
@@ -425,6 +652,51 @@ def _go_type_before(masked, open_b, env):
     return name if name in env.types else None
 
 
+def _go_test_params(masked, start, end):
+    found, pending = [], []
+    for pstart, pend in _split_top_spans(masked, start, end, ","):
+        raw = masked[pstart:pend]
+        part = raw.strip()
+        if not part:
+            continue
+        if re.fullmatch(r"[A-Za-z_]\w*", part):
+            pending.append(part)
+            continue
+        match = _GO_NAMED_DECL.match(raw)
+        if not match or "," in match["names"]:
+            pending.clear()
+            continue
+        if _GO_TEST_TYPE.match(match["typ"].strip()):
+            found.extend(n for n in (*pending, match["names"]) if n != "_")
+        pending.clear()
+    return found
+
+
+def _go_simple_ident(masked, end_pos, bound=0, *, whole=False):
+    i = _skip_ws_back(masked, end_pos - 1)
+    while i >= bound and masked[i] == ")":
+        open_p = _matching_open(masked, i, bound=bound)
+        if open_p < bound:
+            return None, -1
+        prev = _skip_ws_back(masked, open_p - 1)
+        if whole:
+            if prev >= bound:
+                return None, -1
+            bound = open_p + 1
+        elif prev >= bound and (masked[prev].isalnum() or masked[prev] in "_])."):
+            return None, -1
+        i = _skip_ws_back(masked, i - 1)
+    name, k = _ident_back(masked, i)
+    if not name or k + 1 < bound:
+        return None, -1
+    prev = _skip_ws_back(masked, k)
+    if whole:
+        return (name, k + 1) if prev < bound else (None, -1)
+    if prev >= bound and masked[prev] == ".":
+        return None, -1
+    return name, k + 1
+
+
 def _go_ident_recv(masked, end, env):
     name, k = _ident_back(masked, end)
     if not name:
@@ -433,4 +705,4 @@ def _go_ident_recv(masked, end, env):
     if prev >= 0 and masked[prev] == ".":
         return _lookup_embedded(env.fields, env.embeds,
                                 _go_recv_type(masked, prev, env), name)
-    return env.vars.get(name)
+    return _scope_lookup(env.scoped, env.vars, name, k + 1)

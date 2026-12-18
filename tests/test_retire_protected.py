@@ -543,6 +543,99 @@ class GoSubtestProtectionTests(RetireFixture):
             f"{SENT}::Other", f"{SENT}::TestUnrelated", f"{SENT}::sent"])
         self.assertNotIn(f"{SENT}::Default", fake.turns[-1].goal)
 
+    def test_later_block_shadowing_t_keeps_real_subtests_protected(self):
+        shadowed = (
+            'package sent\n\nimport "testing"\n\n'
+            'type suite struct{}\n'
+            'func (s *suite) Run(name string, fn func(*testing.T)) {}\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\tt.Run("Real", func(t *testing.T) {})\n'
+            '\t{\n'
+            '\t\tt := &suite{}\n'
+            '\t\tt.Run("FakeBlock", func(t *testing.T) {})\n'
+            '\t}\n'
+            '\tif t := &suite{}; t != nil {\n'
+            '\t\tt.Run("FakeIf", func(t *testing.T) {})\n'
+            '\t}\n'
+            '\tt.Run("AfterIf", func(t *testing.T) {})\n'
+            '\tswitch {\n'
+            '\tcase true:\n'
+            '\t\tt := &suite{}\n'
+            '\t\tt.Run("FakeCase", func(t *testing.T) {})\n'
+            '\tdefault:\n'
+            '\t\tt.Run("InDefault", func(t *testing.T) {})\n'
+            '\t}\n'
+            '}\n'
+        )
+        fake, result, protected = self.run_go_retire(
+            "Given a sent thread, then real subtests survive shadowing.",
+            f"{SENT}::TestThreadSent covers Real, AfterIf, and InDefault.",
+            (Files("work", {SENT: shadowed}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestThreadSent", f"{SENT}::Real",
+            f"{SENT}::AfterIf", f"{SENT}::InDefault"})
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::FakeBlock", f"{SENT}::FakeCase", f"{SENT}::FakeIf"])
+        self.assertNotIn(f"{SENT}::Real", fake.turns[-1].goal)
+        self.assertNotIn(f"{SENT}::AfterIf", fake.turns[-1].goal)
+        self.assertNotIn(f"{SENT}::InDefault", fake.turns[-1].goal)
+
+    def test_nested_run_on_outer_receiver_uses_outer_subtest_path(self):
+        nested = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\tt.Run("Group", func(inner *testing.T) {\n'
+            '\t\tt.Run("Child", func(t2 *testing.T) {})\n'
+            '\t\tinner.Run("Nested", func(t3 *testing.T) {})\n'
+            '\t})\n'
+            '}\n'
+        )
+        fake, result, protected = self.run_go_retire(
+            "Given a sent thread, then child holds (TestThreadSent/Child).",
+            "verified by running go test",
+            (Files("work", {SENT: nested}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestThreadSent", f"{SENT}::Child"})
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::Group", f"{SENT}::Nested"])
+        self.assertNotIn(f"{SENT}::Child", fake.turns[-1].goal)
+
+    def test_nested_run_receiver_alias_and_helper_calls_follow_receiver_path(self):
+        nested = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\tt.Run("Group", func(inner *testing.T) {\n'
+            '\t\tsub := inner\n'
+            '\t\tsub.Run("Nested", func(t *testing.T) {})\n'
+            '\t\trunChild(t)\n'
+            '\t\trunGrouped(inner)\n'
+            '\t})\n'
+            '}\n\n'
+            'func runChild(t *testing.T) {\n'
+            '\tt.Run("HelperChild", func(t *testing.T) {})\n'
+            '}\n\n'
+            'func runGrouped(t *testing.T) {\n'
+            '\tt.Run("HelperGrouped", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        fake, result, protected = self.run_go_retire(
+            "Given a sent thread, then nested and helper child hold"
+            " (TestThreadSent/Group/Nested, TestThreadSent/HelperChild).",
+            "verified by running go test",
+            (Files("work", {SENT: nested}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestThreadSent", f"{SENT}::Group",
+            f"{SENT}::Nested", f"{SENT}::HelperChild"})
+        self.assertEqual(result["candidates"], [f"{SENT}::HelperGrouped"])
+        self.assertNotIn(f"{SENT}::Nested", fake.turns[-1].goal)
+        self.assertNotIn(f"{SENT}::HelperChild", fake.turns[-1].goal)
+
 
 if __name__ == "__main__":
     unittest.main()
