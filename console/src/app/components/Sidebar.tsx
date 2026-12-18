@@ -309,7 +309,7 @@ function ViewList() {
             activeOptions={{ exact: true, includeSearch: true }}
             activeProps={{ className: NAV_ON }}
             aria-label={FILTER_LABELS[filter]}
-            className="group mx-2 flex h-[27px] items-center justify-between gap-2 rounded-[6px] pr-2.5 pl-[34px] font-sans text-[13px] font-normal text-ink-2 hover:bg-hover hover:text-ink"
+            className="group mr-2 ml-[34px] flex h-[27px] items-center justify-between gap-2 rounded-[6px] pr-2.5 pl-2 font-sans text-[13px] font-normal text-ink-2 hover:bg-hover hover:text-ink"
           >
             <span>{FILTER_LABELS[filter]}</span>
             <span data-count className="font-mono text-[12px] text-ink-3 group-data-[status=active]:text-ink-2">
