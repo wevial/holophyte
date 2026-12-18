@@ -7,6 +7,8 @@ from holophyte.review.briefs import main_merge_base
 from holophyte.review.json_reply import TARGET_FIELD, finding_line
 from holophyte.review.reply_parsing import (
     FINDING_CATEGORIES,
+    FINDING_PATH_RE,
+    MD_LINK_TARGET_RE,
     REFUTED_SECTION_RE,
     SCOPE_LINE_RE,
     closed_fence_flags,
@@ -36,6 +38,16 @@ ATX_CLOSE_RE = re.compile(r"(?:^|[ \t]+)#+$")
 SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
 THEMATIC_BREAK_RE = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
 LIST_MARKER_RE = re.compile(r"(?P<marker>[-*+]|\d{1,9}[.)])(?P<spaces> +|$)")
+BLOCKER_START_RE = re.compile(
+    r"(?:"
+    r"(?:\*\*|__|`)?[\[(]\s*(?:p[0-3]|nit|blocker|major|minor)\s*[\])]"
+    r"|(?:\*\*|__|`)?p[0-3]\b"
+    r"|(?P<mark>\*\*|__|[*_`])?(?:nit|blocker|major|minor)\b(?P=mark)?"
+    r"\s*(?:[:\u2013\u2014(\[]|-(?!\w))"
+    r"|(?P<bold>\*\*|__|`)(?:nit|blocker|major|minor)(?P=bold)(?=\s|$)"
+    rf"|\[\s*(?:{'|'.join(FINDING_CATEGORIES)})\s*\](?!\()"
+    r"|[(\[]?(?:\*\*|__|`)?path:\s*"
+    r")", re.I)
 
 BLOCKER_TITLE_RE = re.compile(
     rf"{_TITLE_LEAD}(?:"
@@ -167,13 +179,36 @@ def _heading(lines, flags, index, expanded, depth):
     return None
 
 
-def _continues_item(current, fenced, indent, depth):
-    return bool(current) and (fenced or indent is not None and depth >= indent)
+def _starts_blocker(expanded, depth):
+    match = (None if THEMATIC_BREAK_RE.match(expanded)
+             else LIST_MARKER_RE.match(expanded, depth))
+    text = (expanded[match.end():] if match else expanded[depth:]).lstrip()
+    if BLOCKER_START_RE.match(text):
+        return True
+    if link := MD_LINK_TARGET_RE.match(text.lstrip("*_")):
+        return FINDING_PATH_RE.search(link.group(1)) is not None
+    unwrapped = text.lstrip("`*_\"'([")
+    if path := FINDING_PATH_RE.match(unwrapped):
+        tail = unwrapped[path.end():]
+        if tail.startswith("("):
+            return False
+        return ("/" in path.group(1) or path.group(2) is not None
+                or tail.startswith("#L"))
+    return False
 
 
-def _item_content_indent(expanded, depth):
-    content = _list_content_indent(expanded, depth)
-    return depth + 1 if content is None else content
+def _continues_item(lines, flags, index, expanded, depth, current, base, indent,
+                    blanks):
+    if not current:
+        return False
+    if flags[index]:
+        return True
+    if indent is not None:
+        return depth >= indent
+    return (not blanks and depth > base
+            and not _heading(lines, flags, index, expanded, depth)
+            and not THEMATIC_BREAK_RE.match(expanded)
+            and not _starts_blocker(expanded, depth))
 
 
 def _item_entry(current):
@@ -192,7 +227,8 @@ def _collect_section(lines, flags, index):
                 blanks.append((index, ""))
             index += 1
             continue
-        if _continues_item(current, fenced, indent, depth):
+        if _continues_item(lines, flags, index, expanded, depth, current, base,
+                           indent, blanks):
             current.extend(blanks)
             blanks.clear()
             current.append((index, expanded[min(base, depth):].rstrip()))
@@ -207,7 +243,7 @@ def _collect_section(lines, flags, index):
             index += 1
             continue
         current, base = [(index, line.strip())], depth
-        indent = None if fenced else _item_content_indent(expanded, depth)
+        indent = None if fenced else _list_content_indent(expanded, depth)
         index += 1
     if current:
         items.append(_item_entry(current))

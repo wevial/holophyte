@@ -182,6 +182,8 @@ class DescriptionFindingsTests(unittest.TestCase):
         self.assertNotIn("Example snippet is stale", kept)
 
     def test_an_unlisted_description_blocker_keeps_its_indented_sub_bullets(self):
+        bare = ('[P2] path: "PR description" — The pull request description'
+                " does not match the diff.")
         unlisted = (
             '[P2] path: "PR description" — The pull request description does not'
             " match the diff:\n"
@@ -191,14 +193,56 @@ class DescriptionFindingsTests(unittest.TestCase):
         self.assertEqual(
             description_findings(_headed_reply(unlisted), "REQUEST_CHANGES", []),
             [unlisted])
-        for code in ('[P1] path: "src/app.py" — load() drops the tab target.',
-                     '- [P1] path: "src/app.py" — load() drops the tab target.'):
-            with self.subTest(code=code):
+        indented_code = '  - [P1] path: "src/app.py" — load() crashes on empty input.'
+        for first, sep, code in (
+            (unlisted, "\n", '[P1] path: "src/app.py" — load() drops the tab target.'),
+            (unlisted, "\n",
+             '- [P1] path: "src/app.py" — load() drops the tab target.'),
+            (bare, "\n\n", indented_code),
+            (bare, "\n", indented_code),
+            (bare, "\n\n", "  - load() crashes on empty input."),
+            (unlisted, "\n", "  - src/app.py:3 drops the tab target."),
+        ):
+            with self.subTest(first=first.splitlines()[0], sep=sep, code=code):
+                reply = _headed_reply(f"{first}{sep}{code}", "## Blockers")
                 self.assertEqual(
-                    description_findings(
-                        _headed_reply(f"{unlisted}\n{code}"),
-                        "REQUEST_CHANGES", []),
-                    [])
+                    description_findings(reply, "REQUEST_CHANGES", []), [])
+                kept, described = without_description(reply)
+                self.assertEqual(described, [first])
+                self.assertIn(code, kept)
+                self.assertNotIn("PR description", kept)
+
+    def test_indented_headings_after_prose_still_scope_the_blocker_section(self):
+        unlisted = (
+            '[P2] path: "PR description" — The pull request description does not'
+            " match the diff:\n"
+            "  - (a) The Summary omits `tests/test_babysit_description_review.py`."
+        )
+        for sep in ("\n\n", "\n"):
+            with self.subTest(kind="opener", sep=sep):
+                reply = (
+                    f"I reviewed the diff against the ticket.{sep}"
+                    "  ## Blocker\n"
+                    f"{HEADED_BLOCKER}\n\n"
+                    "  ## Notes (not blockers)\n"
+                    "- Everything else looks clean."
+                    f"{TAIL}"
+                )
+                self.assertEqual(
+                    description_findings(reply, "REQUEST_CHANGES", []),
+                    [HEADED_BLOCKER])
+        for sep in ("\n\n", "\n"):
+            with self.subTest(kind="closer", sep=sep):
+                reply = (
+                    "## Blocker\n"
+                    f"{unlisted}{sep}"
+                    "  ## Notes (not blockers)\n"
+                    "- Everything else looks clean."
+                    f"{TAIL}"
+                )
+                self.assertEqual(
+                    description_findings(reply, "REQUEST_CHANGES", []),
+                    [unlisted])
 
     def test_a_sibling_code_blocker_indented_less_than_content_is_not_absorbed(self):
         reply = _headed_reply(f"{HEADED_BLOCKER}\n  {HEADED_CODE}")
