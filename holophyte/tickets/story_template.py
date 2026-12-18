@@ -208,6 +208,21 @@ def _raw_header_depends(text):
     return fields.get("depends_on") if isinstance(fields, dict) else None
 
 
+def _header_depends(ticket, text):
+    raw = _raw_header_depends(text)
+    if raw is None:
+        return ticket.depends_on or []
+    prior = ticket_header._depends_problems(raw)
+    kept = [p for p in ticket.header_problems if p not in prior]
+    if isinstance(raw, list):
+        depends = [dep for dep in raw if isinstance(dep, str)]
+        ticket.header_problems = (
+            kept if len(depends) == len(raw) else kept + prior)
+        return depends
+    ticket.header_problems = kept + prior
+    return []
+
+
 def parse_children(directory):
     folder = Path(directory) / CHILDREN
     children = []
@@ -216,15 +231,7 @@ def parse_children(directory):
         text = HEADER_RE.sub("", path.read_text(), count=1)
         ticket = tt.parse(text)
         role, keys = _role(ticket)
-        raw = _raw_header_depends(text)
-        if isinstance(raw, list):
-            depends = [dep for dep in raw if isinstance(dep, str)]
-            if len(depends) == len(raw):
-                prior = set(ticket_header._depends_problems(raw))
-                ticket.header_problems = [p for p in ticket.header_problems
-                                          if p not in prior]
-        else:
-            depends = ticket.depends_on or []
+        depends = _header_depends(ticket, text)
         children.append(Child(path.stem, match.group(1) if match else path.stem,
                               ticket, role, keys, depends))
     return children
