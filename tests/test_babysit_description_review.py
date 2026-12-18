@@ -217,6 +217,9 @@ class DescriptionFindingsTests(unittest.TestCase):
         for code in (
             "  - README.md documents the wrong command.",
             "  - `factory.py` drops the flag.",
+            "  - __factory.py__ drops the flag.",
+            "  - _factory.py_ drops the flag.",
+            "  - **_factory.py_** drops the flag.",
             "  - Makefile fails on a clean checkout.",
             "  - .gitignore hides the new fixture.",
             "  - Dockerfile.dev installs test packages in release images.",
@@ -234,6 +237,8 @@ class DescriptionFindingsTests(unittest.TestCase):
             f"{bare}\n"
             "  - e.g. the flag is set when the summary is empty.\n"
             "  - account.verdict is not mentioned in the Changes table.\n"
+            "  - obj.in_ is not mentioned in the Changes table.\n"
+            "  - `obj.in_` is not mentioned in the Changes table.\n"
             "  - Notice that the Verification section lists an outdated command.\n"
             "  - BUILD_DIR is misnamed in the Summary."
         )

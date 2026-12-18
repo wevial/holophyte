@@ -220,9 +220,13 @@ def _heading(lines, flags, index, expanded, depth):
     return None
 
 
-def _is_bare_repo_file(name, tail):
+def _is_bare_repo_file(name, tail, prefix=""):
     if not BARE_FILE_TAIL_RE.match(tail):
         return False
+    if "`" not in prefix and (opening := prefix.count("_")):
+        stripped = name.rstrip("_")
+        if 0 < len(name) - len(stripped) <= opening:
+            name = stripped
     dot = name.rfind(".")
     return dot > 0 and name[dot:].lower() in BARE_FILE_EXTENSIONS
 
@@ -243,13 +247,14 @@ def _starts_blocker(expanded, depth):
         return (FINDING_PATH_RE.search(target) is not None
                 or _matches_special_repo_file(target))
     unwrapped = text.lstrip("`*_\"'([")
+    prefix = text[:len(text) - len(unwrapped)]
     if path := FINDING_PATH_RE.match(unwrapped):
         tail = unwrapped[path.end():]
         if tail.startswith("("):
             return False
         if ("/" in path.group(1) or path.group(2) is not None
                 or tail.startswith("#L")
-                or _is_bare_repo_file(path.group(1), tail)):
+                or _is_bare_repo_file(path.group(1), tail, prefix)):
             return True
     return _matches_special_repo_file(unwrapped)
 
