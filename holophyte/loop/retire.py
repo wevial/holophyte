@@ -160,17 +160,20 @@ def _protected(conn, run_id, wt, sha, criteria, added):
     held = _reproduced_sha(conn, run_id)
     renamed = ({new: old for old, new in _changed_pairs(wt, held, sha) if new}
                if held else {})
-    reasons, held_go = {}, {}
+    reasons, held_go, go_by_file = {}, {}, {}
     for test in added:
         path, _, name = test.partition("::")
         in_held = bool(held and _test_ids(wt, held, renamed.get(path, path))[name])
-        why = _direct_protection(path, name, files, cited, witnessed, in_held)
-        if why:
+        is_go = PurePosixPath(path).suffix == ".go"
+        if why := _direct_protection(path, name, files, cited, witnessed, in_held):
             reasons[test] = why
-        if in_held and PurePosixPath(path).suffix == ".go":
+        elif is_go:
+            go_by_file.setdefault(path, []).append((test, name))
+        if in_held and is_go:
             held_go.setdefault(path, set()).add(name)
-    _protect_go_subtests(wt, sha, added, reasons, cited_go, held_go,
-                         _criterion_go_tests(conn, run_id, criteria))
+    if go_by_file:
+        _protect_go_subtests(wt, sha, go_by_file, reasons, cited_go, held_go,
+                             _criterion_go_tests(conn, run_id, criteria))
     return reasons
 
 
@@ -186,13 +189,8 @@ def _direct_protection(path, name, files, cited, witnessed, in_held):
     return None
 
 
-def _protect_go_subtests(wt, sha, added, reasons, cited_go, held_go,
+def _protect_go_subtests(wt, sha, by_file, reasons, cited_go, held_go,
                          criterion_targets):
-    by_file = {}
-    for test in added:
-        path, _, name = test.partition("::")
-        if test not in reasons and PurePosixPath(path).suffix == ".go":
-            by_file.setdefault(path, []).append((test, name))
     for path, items in by_file.items():
         _, text = _tree(wt, sha, path)
         go_paths = _go_paths(text)

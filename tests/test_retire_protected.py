@@ -15,6 +15,7 @@ from fake_agent import Idle, Reply  # noqa: E402
 from loop_fixture import VALID_BODY, a_task  # noqa: E402
 from retire_fixture import TRIMMED, Files, RetireFixture  # noqa: E402
 
+SENT = "tests/thread_sent_test.go"
 THREAD_SENT = (
     'package sent\n\nimport "testing"\n\n'
     'func TestThreadSent(t *testing.T) {\n'
@@ -64,46 +65,43 @@ class GoSubtestProtectionTests(RetireFixture):
         fake = self.trimmed(*work, approval, *retire_turns,
                             config=TRIMMED, task=task)
         self.assert_merged()
-        return fake
+        [result] = self.retire_results()
+        protected = {entry["test"]: entry["why"] for entry in result["protected"]}
+        return fake, result, protected
 
     def test_cited_go_parent_protects_its_t_run_subtests(self):
-        fake = self.run_go_retire(
+        fake, result, protected = self.run_go_retire(
             "Given a sent thread, then default and linked modes hold.",
-            "tests/thread_sent_test.go::TestThreadSent covers the Default"
-            " and Linked subtests.",
-            (Files("work", {"tests/thread_sent_test.go": THREAD_SENT}),),
+            f"{SENT}::TestThreadSent covers the Default and Linked subtests.",
+            (Files("work", {SENT: THREAD_SENT}),),
         )
         self.assertEqual(fake.roles, ["implement", "review"])
-        [result] = self.retire_results()
         self.assertEqual(result["candidates"], [])
-        protected = {entry["test"]: entry["why"] for entry in result["protected"]}
-        self.assertIn("tests/thread_sent_test.go::TestThreadSent", protected)
-        self.assertIn("tests/thread_sent_test.go::Default", protected)
-        self.assertIn("tests/thread_sent_test.go::Linked", protected)
-        self.assertTrue(protected["tests/thread_sent_test.go::Default"])
-        self.assertTrue(protected["tests/thread_sent_test.go::Linked"])
+        self.assertIn(f"{SENT}::TestThreadSent", protected)
+        self.assertIn(f"{SENT}::Default", protected)
+        self.assertIn(f"{SENT}::Linked", protected)
+        self.assertTrue(protected[f"{SENT}::Default"])
+        self.assertTrue(protected[f"{SENT}::Linked"])
 
     def test_cited_go_parent_does_not_protect_sibling_tests_or_helper_runs(self):
-        fake = self.run_go_retire(
+        fake, result, protected = self.run_go_retire(
             "Given a sent thread, then default and linked modes hold.",
-            "tests/thread_sent_test.go::TestThreadSent covers Default and Linked.",
-            (Files("work", {"tests/thread_sent_test.go": THREAD_SENT_WITH_OTHERS}),),
+            f"{SENT}::TestThreadSent covers Default and Linked.",
+            (Files("work", {SENT: THREAD_SENT_WITH_OTHERS}),),
             Idle("every candidate passes the gate"),
         )
-        [result] = self.retire_results()
-        protected = {entry["test"]: entry["why"] for entry in result["protected"]}
-        self.assertIn("tests/thread_sent_test.go::Default", protected)
-        self.assertIn("tests/thread_sent_test.go::Linked", protected)
-        self.assertNotIn("tests/thread_sent_test.go::Default", result["candidates"])
-        self.assertNotIn("tests/thread_sent_test.go::Linked", result["candidates"])
+        self.assertIn(f"{SENT}::Default", protected)
+        self.assertIn(f"{SENT}::Linked", protected)
+        self.assertNotIn(f"{SENT}::Default", result["candidates"])
+        self.assertNotIn(f"{SENT}::Linked", result["candidates"])
         self.assertEqual(result["candidates"], [
-            "tests/thread_sent_test.go::HelperCase",
-            "tests/thread_sent_test.go::Noise",
-            "tests/thread_sent_test.go::TestOther",
+            f"{SENT}::HelperCase",
+            f"{SENT}::Noise",
+            f"{SENT}::TestOther",
         ])
-        self.assertNotIn("tests/thread_sent_test.go::Default", fake.turns[-1].goal)
-        self.assertNotIn("tests/thread_sent_test.go::Linked", fake.turns[-1].goal)
-        self.assertIn("tests/thread_sent_test.go::TestOther", fake.turns[-1].goal)
+        self.assertNotIn(f"{SENT}::Default", fake.turns[-1].goal)
+        self.assertNotIn(f"{SENT}::Linked", fake.turns[-1].goal)
+        self.assertIn(f"{SENT}::TestOther", fake.turns[-1].goal)
 
     def test_criterion_named_go_subtest_protects_it_and_leaves_others_candidates(self):
         other_file = (
@@ -112,34 +110,26 @@ class GoSubtestProtectionTests(RetireFixture):
             '\tt.Run("Default", func(t *testing.T) {})\n'
             '}\n'
         )
-        fake = self.run_go_retire(
+        fake, result, protected = self.run_go_retire(
             "Given a sent thread, then the default behavior holds"
             " (TestThreadSent/Default).",
             "verified by running go test",
             (Files("work", {
-                "tests/thread_sent_test.go": (
-                    THREAD_SENT + '\nfunc TestUnrelated(t *testing.T) {}\n'
-                ),
+                SENT: THREAD_SENT + '\nfunc TestUnrelated(t *testing.T) {}\n',
                 "tests/other_test.go": other_file,
             }),),
             Idle("every candidate passes the gate"),
         )
-        [result] = self.retire_results()
-        protected = {entry["test"]: entry["why"] for entry in result["protected"]}
-        self.assertIn("tests/thread_sent_test.go::Default", protected)
-        self.assertIn("tests/thread_sent_test.go::TestThreadSent", protected)
-        self.assertTrue(protected["tests/thread_sent_test.go::Default"])
-        self.assertNotIn("tests/thread_sent_test.go::Default", result["candidates"])
-        self.assertNotIn("tests/thread_sent_test.go::TestThreadSent",
-                         result["candidates"])
-        self.assertIn("tests/thread_sent_test.go::TestUnrelated",
-                      result["candidates"])
-        self.assertIn("tests/thread_sent_test.go::Linked", result["candidates"])
+        self.assertIn(f"{SENT}::Default", protected)
+        self.assertIn(f"{SENT}::TestThreadSent", protected)
+        self.assertTrue(protected[f"{SENT}::Default"])
+        self.assertNotIn(f"{SENT}::Default", result["candidates"])
+        self.assertNotIn(f"{SENT}::TestThreadSent", result["candidates"])
+        self.assertIn(f"{SENT}::TestUnrelated", result["candidates"])
+        self.assertIn(f"{SENT}::Linked", result["candidates"])
         self.assertIn("tests/other_test.go::Default", result["candidates"])
-        self.assertIn("tests/thread_sent_test.go::TestUnrelated",
-                      fake.turns[-1].goal)
-        self.assertNotIn("tests/thread_sent_test.go::Default",
-                         fake.turns[-1].goal)
+        self.assertIn(f"{SENT}::TestUnrelated", fake.turns[-1].goal)
+        self.assertNotIn(f"{SENT}::Default", fake.turns[-1].goal)
 
     def test_reproduction_held_go_parent_protects_later_subtest(self):
         repro = (
@@ -149,32 +139,26 @@ class GoSubtestProtectionTests(RetireFixture):
             '}\n'
         )
         verify = "test -f fixed.txt"
-        self.run_go_retire(
+        _, result, protected = self.run_go_retire(
             "Given a sent thread, then the bug stays fixed.",
             "verified by running go test",
             (
-                Files("reproduce", {"tests/thread_sent_test.go": repro}),
+                Files("reproduce", {SENT: repro}),
                 Files("fix", {
                     "fixed.txt": "fixed\n",
-                    "tests/thread_sent_test.go": (
-                        THREAD_SENT + '\nfunc TestExtra(t *testing.T) {}\n'
-                    ),
+                    SENT: THREAD_SENT + '\nfunc TestExtra(t *testing.T) {}\n',
                 }),
             ),
             Idle("every candidate passes the gate"),
             reproduce=True,
             verify=verify,
         )
-        [result] = self.retire_results()
-        protected = {entry["test"]: entry["why"] for entry in result["protected"]}
-        self.assertEqual(protected["tests/thread_sent_test.go::TestThreadSent"],
+        self.assertEqual(protected[f"{SENT}::TestThreadSent"],
                          "held at the reproduction commit")
-        self.assertEqual(protected["tests/thread_sent_test.go::Default"],
+        self.assertEqual(protected[f"{SENT}::Default"],
                          "held at the reproduction commit")
-        self.assertIn("tests/thread_sent_test.go::Linked", protected)
-        self.assertEqual(result["candidates"], [
-            "tests/thread_sent_test.go::TestExtra",
-        ])
+        self.assertIn(f"{SENT}::Linked", protected)
+        self.assertEqual(result["candidates"], [f"{SENT}::TestExtra"])
 
 
 if __name__ == "__main__":
