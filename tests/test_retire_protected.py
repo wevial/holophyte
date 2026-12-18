@@ -898,6 +898,266 @@ class GoSubtestProtectionTests(RetireFixture):
         self.assertIn(f"{SENT}::Drop", fake.turns[-1].goal)
         self.assertNotIn(f"{SENT}::Keep", fake.turns[-1].goal)
 
+    def test_type_switch_guard_propagates_arm_callback_bindings(self):
+        type_switch = (
+            'package sent\n\nimport "testing"\n\n'
+            'type box struct { ok bool }\n\n'
+            'func TestTypeSwitch(t *testing.T) {\n'
+            '\tvar x any = 1\n'
+            '\tcb := runOld\n'
+            '\tswitch v := x.(type) {\n'
+            '\tcase int:\n'
+            '\t\t_ = v\n'
+            '\t\tcb = runInt\n'
+            '\tdefault:\n'
+            '\t\tcb = runOther\n'
+            '\t}\n'
+            '\tif b := box{ok: true}; b.ok {\n'
+            '\t\tt.Run("Group", cb)\n'
+            '\t}\n'
+            '}\n\n'
+            'func runOld(t *testing.T) { t.Run("OldCase", func(t *testing.T) {}) }\n'
+            'func runInt(t *testing.T) { t.Run("IntCase", func(t *testing.T) {}) }\n'
+            'func runOther(t *testing.T) {\n'
+            '\tt.Run("OtherCase", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given a type switch, then arm assignments replace the prior callback.",
+            f"{SENT}::TestTypeSwitch covers Group/IntCase and Group/OtherCase.",
+            (Files("work", {SENT: type_switch}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestTypeSwitch", f"{SENT}::Group",
+            f"{SENT}::IntCase", f"{SENT}::OtherCase",
+        })
+        self.assertEqual(result["candidates"], [f"{SENT}::OldCase"])
+
+    def test_closure_callback_uses_bindings_active_at_each_invocation(self):
+        closures = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestReassigned(t *testing.T) {\n'
+            '\tcb := runOld\n'
+            '\tinvoke := func() { t.Run("Group", cb) }\n'
+            '\tcb = runNew\n'
+            '\tinvoke()\n'
+            '}\n\n'
+            'func TestMultiInvoke(t *testing.T) {\n'
+            '\tcb := runFirst\n'
+            '\tinvoke := func() { t.Run("Multi", cb) }\n'
+            '\tinvoke()\n'
+            '\tcb = runSecond\n'
+            '\tinvoke()\n'
+            '}\n\n'
+            'func runOld(t *testing.T) { t.Run("OldCase", func(t *testing.T) {}) }\n'
+            'func runNew(t *testing.T) { t.Run("NewCase", func(t *testing.T) {}) }\n'
+            'func runFirst(t *testing.T) {\n'
+            '\tt.Run("FirstCase", func(t *testing.T) {})\n'
+            '}\n'
+            'func runSecond(t *testing.T) {\n'
+            '\tt.Run("SecondCase", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given closures capturing callbacks, then invocation-time bindings apply"
+            " (TestReassigned/Group/NewCase).",
+            f"{SENT}::TestMultiInvoke covers Multi/FirstCase and Multi/SecondCase.",
+            (Files("work", {SENT: closures}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestReassigned", f"{SENT}::Group", f"{SENT}::NewCase",
+            f"{SENT}::TestMultiInvoke", f"{SENT}::Multi",
+            f"{SENT}::FirstCase", f"{SENT}::SecondCase",
+        })
+        self.assertEqual(result["candidates"], [f"{SENT}::OldCase"])
+
+    def test_blocking_select_does_not_preserve_pre_select_callback(self):
+        selects = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestBlockingSelect(t *testing.T) {\n'
+            '\tready := make(chan struct{})\n'
+            '\tcb := runOld\n'
+            '\tselect {\n'
+            '\tcase <-ready:\n'
+            '\t\tcb = runNew\n'
+            '\t}\n'
+            '\tt.Run("Group", cb)\n'
+            '}\n\n'
+            'func TestSelectDefault(t *testing.T) {\n'
+            '\tready := make(chan struct{})\n'
+            '\tcb := runDefOld\n'
+            '\tselect {\n'
+            '\tcase <-ready:\n'
+            '\t\tcb = runDefNew\n'
+            '\tdefault:\n'
+            '\t}\n'
+            '\tt.Run("WithDefault", cb)\n'
+            '}\n\n'
+            'func runOld(t *testing.T) { t.Run("OldCase", func(t *testing.T) {}) }\n'
+            'func runNew(t *testing.T) { t.Run("NewCase", func(t *testing.T) {}) }\n'
+            'func runDefOld(t *testing.T) {\n'
+            '\tt.Run("DefOldCase", func(t *testing.T) {})\n'
+            '}\n'
+            'func runDefNew(t *testing.T) {\n'
+            '\tt.Run("DefNewCase", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given select statements, then blocking select drops the pre-select"
+            " binding while default preserves it.",
+            f"{SENT}::TestBlockingSelect and {SENT}::TestSelectDefault cover both.",
+            (Files("work", {SENT: selects}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestBlockingSelect", f"{SENT}::Group", f"{SENT}::NewCase",
+            f"{SENT}::TestSelectDefault", f"{SENT}::WithDefault",
+            f"{SENT}::DefOldCase", f"{SENT}::DefNewCase",
+        })
+        self.assertEqual(result["candidates"], [f"{SENT}::OldCase"])
+
+    def test_held_literal_star_and_computed_parent_do_not_crash_protection(self):
+        repro = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestA(t *testing.T) {\n'
+            '\tlabel := "dyn"\n'
+            '\tt.Run("*", func(t *testing.T) {\n'
+            '\t\tt.Run("Group", func(t *testing.T) {})\n'
+            '\t})\n'
+            '\tt.Run(label, func(t *testing.T) {\n'
+            '\t\tt.Run("Group", func(t *testing.T) {})\n'
+            '\t})\n'
+            '}\n'
+        )
+        fixed = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestA(t *testing.T) {\n'
+            '\tlabel := "dyn"\n'
+            '\tt.Run("*", func(t *testing.T) {\n'
+            '\t\tt.Run("Group", func(t *testing.T) {\n'
+            '\t\t\tt.Run("StarChild", func(t *testing.T) {})\n'
+            '\t\t})\n'
+            '\t})\n'
+            '\tt.Run(label, func(t *testing.T) {\n'
+            '\t\tt.Run("Group", func(t *testing.T) {\n'
+            '\t\t\tt.Run("ComputedChild", func(t *testing.T) {})\n'
+            '\t\t})\n'
+            '\t})\n'
+            '}\n\n'
+            'func TestExtra(t *testing.T) {\n'
+            '\tt.Run("ExtraCase", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given held literal star and computed parents, then children stay"
+            " protected without error.",
+            "verified by running go test",
+            (
+                Files("reproduce", {SENT: repro}),
+                Files("fix", {"fixed.txt": "fixed\n", SENT: fixed}),
+            ),
+            Idle("every candidate passes the gate"),
+            reproduce=True,
+            verify="test -f fixed.txt",
+        )
+        self.assertIn(f"{SENT}::StarChild", protected)
+        self.assertIn(f"{SENT}::ComputedChild", protected)
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::ExtraCase", f"{SENT}::TestExtra"])
+
+    def test_callback_captured_t_keeps_enclosing_path_distinct_from_run_label(self):
+        captured = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestWithParam(t *testing.T) {\n'
+            '\tcb := func(inner *testing.T) {\n'
+            '\t\tt.Run("OuterLeaf", func(t2 *testing.T) {})\n'
+            '\t\tinner.Run("GroupLeaf", func(t3 *testing.T) {})\n'
+            '\t}\n'
+            '\tt.Run("Group", cb)\n'
+            '}\n\n'
+            'func TestNoParam(t *testing.T) {\n'
+            '\tcb := func(_ *testing.T) {\n'
+            '\t\tt.Run("BlankParamLeaf", func(t2 *testing.T) {})\n'
+            '\t}\n'
+            '\tt.Run("BlankGroup", cb)\n'
+            '}\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given callbacks capturing outer t, then captured runs keep the"
+            " enclosing path while parameter runs use the Run label"
+            " (TestWithParam/OuterLeaf, TestWithParam/Group/GroupLeaf,"
+            " TestNoParam/BlankParamLeaf).",
+            "verified by running go test",
+            (Files("work", {SENT: captured}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestWithParam", f"{SENT}::OuterLeaf",
+            f"{SENT}::Group", f"{SENT}::GroupLeaf",
+            f"{SENT}::TestNoParam", f"{SENT}::BlankParamLeaf",
+        })
+        self.assertEqual(result["candidates"], [f"{SENT}::BlankGroup"])
+
+    def test_unused_function_argument_remains_candidate_while_invoked_args_protect(
+        self,
+    ):
+        args_code = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\tignore(runUnused)\n'
+            '\tignore(func(t *testing.T) {\n'
+            '\t\tt.Run("UnusedLit", func(t *testing.T) {})\n'
+            '\t})\n'
+            '\trunDirect(t, runDirectUsed)\n'
+            '\trunGrouped(t, runGroupedUsed)\n'
+            '\tforward(t, runForwardedUsed, runForwardedUnused)\n'
+            '}\n\n'
+            'func ignore(fn func(*testing.T)) {}\n'
+            'func runDirect(t *testing.T, fn func(*testing.T)) { fn(t) }\n'
+            'func runGrouped(t *testing.T, fn func(*testing.T)) {\n'
+            '\tt.Run("Group", fn)\n'
+            '}\n'
+            'func forward(t *testing.T, good, bad func(*testing.T)) {\n'
+            '\trunDirect(t, good)\n'
+            '\t_ = bad\n'
+            '}\n'
+            'func runUnused(t *testing.T) {\n'
+            '\tt.Run("UnusedCase", func(t *testing.T) {})\n'
+            '}\n'
+            'func runDirectUsed(t *testing.T) {\n'
+            '\tt.Run("DirectCase", func(t *testing.T) {})\n'
+            '}\n'
+            'func runGroupedUsed(t *testing.T) {\n'
+            '\tt.Run("GroupedCase", func(t *testing.T) {})\n'
+            '}\n'
+            'func runForwardedUsed(t *testing.T) {\n'
+            '\tt.Run("ForwardedCase", func(t *testing.T) {})\n'
+            '}\n'
+            'func runForwardedUnused(t *testing.T) {\n'
+            '\tt.Run("ForwardedUnusedCase", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given helper function arguments, then only invoked callbacks are"
+            " protected (TestThreadSent/Group/GroupedCase).",
+            f"{SENT}::TestThreadSent covers DirectCase, Group/GroupedCase,"
+            " and ForwardedCase.",
+            (Files("work", {SENT: args_code}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestThreadSent", f"{SENT}::DirectCase",
+            f"{SENT}::Group", f"{SENT}::GroupedCase",
+            f"{SENT}::ForwardedCase",
+        })
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::ForwardedUnusedCase",
+            f"{SENT}::UnusedCase",
+            f"{SENT}::UnusedLit",
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

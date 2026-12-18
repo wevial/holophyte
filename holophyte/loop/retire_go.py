@@ -3,9 +3,27 @@ import re
 from typing import NamedTuple
 
 from holophyte.loop.retire_go_flow import (
+    _GO_BUILTINS,
+    _after_call_open,
+    _after_colon,
+    _after_value_end,
+    _call_arg_spans,
+    _call_args_prefix,
+    _call_parens,
+    _CallSite,
+    _chain_is_call,
+    _dispatch_value,
+    _emit_known_calls,
+    _enclosing_call,
     _enclosing_sub_idx,
     _go_local_callees,
+    _go_param_spec,
+    _in_binding_only,
+    _is_go_value_ref,
     _param_names,
+    _place_rhs_target,
+    _refresh_closure_callees,
+    _walk_go_paths,
 )
 from holophyte.loop.retire_go_types import (
     _BRACKETS,
@@ -22,10 +40,10 @@ from holophyte.loop.retire_go_types import (
     _go_struct_info,
     _go_test_params,
     _GoEnv,
-    _ident_back,
     _is_shadowed,
     _lookup_embedded,
     _matching_open,
+    _preceded_by_kw,
     _scope_lookup,
     _skip_ws_back,
     _skip_ws_fwd,
@@ -65,6 +83,17 @@ class _GoNode(NamedTuple):
     parent_env: _GoEnv | None = None
     parent_callees: dict | None = None
     parent_t_paths: dict | None = None
+    parent_idx: int | None = None
+
+
+class _GoSubtest(NamedTuple):
+    name: str | None
+    owner: int
+    rel: tuple
+    dot_pos: int
+    run_end: int
+    indirect: bool
+    arg1_span: tuple | None
 
 
 def go_key(part):
@@ -206,11 +235,16 @@ def _matches_go_criterion(pat, tgt):
                    for k in range(1, len(tgt))))
 
 
+def _parent_sort_key(item):
+    label, pat = item
+    return label, tuple((p is None, p or "") for p in pat)
+
+
 def _go_subtest_reason(entries, matched, parents):
     if any(_matches_go_criterion(pat, tgt)
            for pat in entries for tgt in matched):
         return "named by a claimed criterion"
-    for label, parent in sorted(parents):
+    for label, parent in sorted(parents, key=_parent_sort_key):
         if any(any(_pat_exact(pat[:k], parent, multi=pat[k - 1] is not None)
                    for k in range(1, len(pat)))
                for pat in entries):
@@ -304,10 +338,11 @@ def _go_paths(text):
     pkg_env = base_env._replace(vars=_go_pkg_vars(top_clean, base_env))
     pkg_callees = _go_pkg_var_callees(
         top_clean, free_funcs, methods, pkg_env, top_indexed, func_returners)
-    subtests, edges = _build_go_graph(
+    subtests, edges, ret_targets, param_specs, closure_owners = _build_go_graph(
         text, masked, nodes, recvs, free_funcs, methods, pkg_env, pkg_callees,
         func_returners)
-    return _collect_go_paths(nodes, subtests, edges)
+    return _collect_go_paths(nodes, subtests, edges, ret_targets,
+                             param_specs, closure_owners)
 
 
 def _t_paths_at(t_paths, base_t_paths, pos):
@@ -322,68 +357,107 @@ def _t_paths_at(t_paths, base_t_paths, pos):
 
 
 def _append_closures(nodes, masked, closures, parent_env=None, t_paths=None,
-                     base_t_paths=None):
+                     base_t_paths=None, owner_idx=None):
     indexed = []
     for f_pos, paren, pend, bopen, bend in closures:
         indexed.append((f_pos, len(nodes)))
         c_env = _go_env_at(parent_env, f_pos) if parent_env is not None else None
-        has_test = bool(_go_test_params(masked, paren + 1, pend))
         c_t_paths = (_t_paths_at(t_paths, base_t_paths or {}, f_pos)
-                     if not has_test and t_paths is not None else None)
+                     if t_paths is not None else None)
         nodes.append(_GoNode(None, None, paren, pend, bopen, bend,
-                             c_env, None, c_t_paths))
+                             c_env, None, c_t_paths, owner_idx))
     return indexed
+
+
+def _prepare_go_node(text, masked, nodes, idx, recvs, methods, pkg_env,
+                     closure_owners):
+    node = nodes[idx]
+    recv = recvs[idx] if idx < len(recvs) else (None, None)
+    closures = _find_closures(text, masked, node.body_open + 1, node.body_end)
+    body_masked = _mask_spans(
+        masked, [(bo + 1, be) for _, _, _, bo, be in closures])
+    env, shadowed = _go_func_env(
+        body_masked, recv, node.paren, node.params_end,
+        node.body_open, node.body_end, node.parent_env or pkg_env)
+    extra = _find_method_run_closures(
+        text, body_masked, node.body_open + 1, node.body_end, env, methods)
+    if extra:
+        closures = sorted(closures + extra)
+        body_masked = _mask_spans(
+            masked, [(bo + 1, be) for _, _, _, bo, be in closures])
+    base_t_paths = node.parent_t_paths or {}
+    subs, t_paths = _go_body_subtests(
+        text, body_masked, node, idx, env, methods)
+    child_indexed = _append_closures(
+        nodes, body_masked, closures, env, t_paths, base_t_paths, idx)
+    if child_indexed:
+        closure_owners.add(idx)
+    spec = _go_param_spec(body_masked, node.paren + 1, node.params_end)
+    test_params = _go_test_params(body_masked, node.paren + 1, node.params_end)
+    return (body_masked, env, shadowed, subs, t_paths, base_t_paths,
+            child_indexed, spec, test_params)
 
 
 def _build_go_graph(text, masked, nodes, recvs, free_funcs, methods, pkg_env,
                     pkg_callees, func_returners):
-    subtests, edges, idx = [], [], 0
-    while idx < len(nodes):
+    prepared, subtests, edges, ret_targets, param_specs = [], [], [], [], []
+    direct_snaps, arg_snaps, closure_owners, all_cbindings = [], [], set(), {}
+
+    def analyze(idx):
+        (body_masked, env, shadowed, subs, t_paths, base_t_paths,
+         child_indexed, spec, test_params) = prepared[idx]
         node = nodes[idx]
-        recv = recvs[idx] if idx < len(recvs) else (None, None)
-        closures = _find_closures(text, masked, node.body_open + 1, node.body_end)
-        body_masked = _mask_spans(
-            masked, [(bo + 1, be) for _, _, _, bo, be in closures])
-        env, shadowed = _go_func_env(
-            body_masked, recv, node.paren, node.params_end,
-            node.body_open, node.body_end, node.parent_env or pkg_env)
-        extra = _find_method_run_closures(
-            text, body_masked, node.body_open + 1, node.body_end, env, methods)
-        if extra:
-            closures = sorted(closures + extra)
-            body_masked = _mask_spans(
-                masked, [(bo + 1, be) for _, _, _, bo, be in closures])
-        base_t_paths = node.parent_t_paths or {}
-        subs, t_paths = _go_body_subtests(
-            text, body_masked, node, env, methods)
-        child_indexed = _append_closures(
-            nodes, body_masked, closures, env, t_paths, base_t_paths)
+
         def rhs_callees(s, e, asub, state):
             return _rhs_callees(
                 body_masked, s, e, asub, subs, free_funcs, methods, env,
                 shadowed, pkg_callees, state, child_indexed, func_returners)
 
-        ref_callees, closure_callees, binding_spans, lhs_spans = _go_local_callees(
+        flow = _go_local_callees(
             body_masked, node.body_open, node.body_end, subs, env, shadowed,
-            pkg_callees, node.parent_callees or {}, child_indexed, rhs_callees)
-        for _, child_idx in child_indexed:
-            nodes[child_idx] = nodes[child_idx]._replace(
-                parent_callees=closure_callees.get(child_idx, {}))
-        subtests.append(subs)
-        edges.append(_go_body_calls(
+            pkg_callees, node.parent_callees or {}, child_indexed, rhs_callees,
+            idx, spec[0], test_params)
+        all_cbindings.update(flow.closure_bindings)
+        n_edges, n_rets, d_snaps, a_snaps = _go_body_calls(
             body_masked, node.body_open, node.body_end, subs, free_funcs,
-            methods, env, shadowed, pkg_callees, ref_callees, child_indexed,
-            binding_spans, lhs_spans, idx, nodes, t_paths, base_t_paths))
-        idx += 1
-    return subtests, edges
+            methods, env, shadowed, pkg_callees, func_returners, flow,
+            child_indexed, idx, nodes, t_paths, base_t_paths, all_cbindings)
+        edges[idx], ret_targets[idx] = n_edges, n_rets
+        direct_snaps[idx], arg_snaps[idx] = d_snaps, a_snaps
+
+    next_new, dirty = 0, []
+    for _ in range(max(len(nodes) * 2, 16)):
+        while next_new < len(nodes):
+            prep = _prepare_go_node(text, masked, nodes, next_new, recvs,
+                                    methods, pkg_env, closure_owners)
+            prepared.append(prep)
+            subtests.append(prep[3])
+            edges.append([])
+            ret_targets.append(())
+            param_specs.append(prep[7])
+            direct_snaps.append([])
+            arg_snaps.append([])
+            analyze(next_new)
+            next_new += 1
+        while dirty:
+            analyze(dirty.pop(0))
+        dirty = _refresh_closure_callees(
+            nodes, edges, ret_targets, param_specs, direct_snaps, arg_snaps,
+            pkg_callees, next_new)
+        if not dirty and next_new >= len(nodes):
+            break
+    return subtests, edges, ret_targets, param_specs, closure_owners
 
 
-def _collect_go_paths(nodes, subtests, edges):
+def _collect_go_paths(nodes, subtests, edges, ret_targets, param_specs,
+                      closure_owners):
     paths = {}
     for i, node in enumerate(nodes):
         if node.name is not None and node.recv is None and node.name.startswith("Test"):
             _add_go_path(paths, node.name, (go_key(node.name),))
-            _walk_go_paths(i, (go_key(node.name),), subtests, edges, paths)
+            _walk_go_paths(i, (go_key(node.name),), subtests, edges,
+                           ret_targets, param_specs, closure_owners, paths,
+                           _add_go_path)
     return paths
 
 
@@ -419,13 +493,9 @@ def _go_func_returns(masked, funcs, recvs, types):
 
 def _pkg_rhs_callees(top, start, end, free_funcs, methods, env, top_closures,
                      func_returners):
-    found = [idx for f_pos, idx in top_closures if start <= f_pos < end]
-    for ref in _GO_REF.finditer(top, start, end):
-        targets, is_call = _go_ref_targets(
-            top, ref, free_funcs, methods, env, {}, {}, {})
-        if targets and (not is_call or any(t in func_returners for t in targets)):
-            found.extend(targets)
-    return tuple(dict.fromkeys(found))
+    return tuple(dict.fromkeys(_rhs_callees(
+        top, start, end, None, (), free_funcs, methods, env, {}, {}, {},
+        top_closures, func_returners)))
 
 
 def _go_pkg_var_callees(top, free_funcs, methods, env, top_closures,
@@ -645,8 +715,8 @@ def _bind_t_path_assign(masked, item, body_open, body_end, env,
             t_paths.setdefault(name, []).append((eff_start, scope_end, val))
 
 
-def _record_go_run(text, masked, match, body_open, body_end, env, methods,
-                   subtests, t_paths, base_t_paths):
+def _record_go_run(text, masked, match, body_open, body_end, self_idx, env,
+                   methods, subtests, t_paths, base_t_paths):
     dot_pos, open_p = match.start(), match.end() - 1
     if _lookup_embedded(methods, env.embeds,
                         _go_recv_type(masked, dot_pos, env),
@@ -658,26 +728,35 @@ def _record_go_run(text, masked, match, body_open, body_end, env, methods,
     if len(args) != 2:
         return
     rname, rpos = _go_simple_ident(masked, dot_pos, body_open + 1)
-    recv_prefix = (_scope_lookup(t_paths, base_t_paths, rname, rpos)
-                   if rname else None)
+    recv_info = (_scope_lookup(t_paths, base_t_paths, rname, rpos)
+                 if rname else None)
+    owner, recv_prefix = recv_info if recv_info is not None else (self_idx, ())
     name, segs = _go_run_first_arg(args[0][2])
-    rel = (recv_prefix or ()) + segs
+    rel = recv_prefix + segs
     arg1 = args[1][3]
     indirect = not (re.match(r"func\s*\(", arg1) and arg1.endswith("}"))
-    subtests.append((name, rel, dot_pos, run_end, indirect))
+    arg1_span = (args[1][0], args[1][1]) if indirect else None
+    subtests.append(_GoSubtest(
+        name, owner, rel, dot_pos, run_end, indirect, arg1_span))
     if not indirect:
         cb_param, cb_open, cb_end = _go_cb_param_span(
             text, masked, args[1][0], args[1][1])
         if cb_param:
-            t_paths.setdefault(cb_param, []).append((cb_open, cb_end, rel))
+            t_paths.setdefault(cb_param, []).append(
+                (cb_open, cb_end, (owner, rel)))
 
 
-def _go_body_subtests(text, masked, node, env, methods):
+def _go_body_subtests(text, masked, node, self_idx, env, methods):
     start, end = node.body_open, node.body_end
     base_t_paths = node.parent_t_paths or {}
     t_paths = {}
-    for pname in _go_test_params(masked, node.paren + 1, node.params_end):
-        t_paths.setdefault(pname, []).append((start, end, ()))
+    test_params = _go_test_params(masked, node.paren + 1, node.params_end)
+    test_set = set(test_params)
+    for pname in test_params:
+        t_paths.setdefault(pname, []).append((start, end, (self_idx, ())))
+    for pname in _param_names(masked, node.paren + 1, node.params_end):
+        if pname != "_" and pname not in test_set:
+            t_paths.setdefault(pname, []).append((start, end, None))
     events = (
         [(m.start(), 0, m) for m in _GO_RUN.finditer(masked, start + 1, end)]
         + [(item[0], 1, item) for item in _go_assignments(masked, start + 1, end)]
@@ -688,8 +767,8 @@ def _go_body_subtests(text, masked, node, env, methods):
     subtests = []
     for _, kind, payload in events:
         if kind == 0:
-            _record_go_run(text, masked, payload, start, end, env, methods,
-                           subtests, t_paths, base_t_paths)
+            _record_go_run(text, masked, payload, start, end, self_idx, env,
+                           methods, subtests, t_paths, base_t_paths)
         elif kind == 1:
             _bind_t_path_assign(masked, payload, start, end, env,
                                 t_paths, base_t_paths)
@@ -701,79 +780,140 @@ def _go_body_subtests(text, masked, node, env, methods):
 def _rhs_callees(masked, start, end, asub, subtests, free_funcs, methods, env,
                  shadowed, pkg_callees, local_callees, child_closures,
                  func_returners):
-    found = [idx for f_pos, idx in child_closures
-             if start <= f_pos < end and _enclosing_sub_idx(subtests, f_pos) == asub]
+    known, refs, seen_open = [], [], set()
     for ref in _GO_REF.finditer(masked, start, end):
         if _enclosing_sub_idx(subtests, ref.start()) != asub:
             continue
         targets, is_call = _go_ref_targets(
             masked, ref, free_funcs, methods, env, shadowed, pkg_callees,
             local_callees, allow_chain=True)
-        if targets and (not is_call or any(t in func_returners for t in targets)):
-            found.extend(targets)
+        if not targets:
+            continue
+        if is_call:
+            open_p, close_p = _call_parens(masked, ref.end(), chain=True)
+            if 0 <= open_p and open_p not in seen_open:
+                seen_open.add(open_p)
+                known.append(_CallSite(
+                    ref.start(), open_p, close_p,
+                    _call_arg_spans(masked, open_p, close_p),
+                    "known", targets, (), None, False))
+        else:
+            refs.append((ref.start(), targets))
+    found, site_args = [], {s.open_p: {} for s in known}
+    for f_pos, idx in child_closures:
+        if start <= f_pos < end and _enclosing_sub_idx(subtests, f_pos) == asub:
+            _place_rhs_target(known, site_args, found, f_pos, (idx,))
+    for pos, targets in refs:
+        _place_rhs_target(known, site_args, found, pos, targets)
+    for site in sorted(known, key=lambda s: s.close_p - s.open_p):
+        call_args = tuple((j, tuple(dict.fromkeys(vs)))
+                          for j, vs in sorted(site_args[site.open_p].items()))
+        ret_vals = [("ret", t, call_args) for t in site.targets
+                    if isinstance(t, int) and t in func_returners]
+        if ret_vals:
+            _place_rhs_target(known, site_args, found, site.start, ret_vals)
     return found
 
 
-def _call_args_prefix(masked, pos, t_paths, base_t_paths):
-    j = _skip_ws_fwd(masked, pos)
-    if j < len(masked) and masked[j] == "[":
-        close = _closing_masked(masked, j)
-        j = _skip_ws_fwd(masked, close + 1) if close >= 0 else len(masked)
-    if j >= len(masked) or masked[j] != "(":
-        return None
-    end = _closing_masked(masked, j)
-    if end < 0:
-        return None
-    for astart, aend in _split_top_spans(masked, j + 1, end, ","):
-        rname, rpos = _go_simple_ident(masked, aend, astart, whole=True)
-        if rname:
-            val = _scope_lookup(t_paths, base_t_paths, rname, rpos)
-            if val is not None:
-                return val
-    return None
+def _recv_t_path(masked, dot_pos, bound, t_paths, base_t_paths):
+    rname, rpos = _go_simple_ident(masked, dot_pos, bound)
+    return _scope_lookup(t_paths, base_t_paths, rname, rpos) if rname else None
 
 
-def _edge_prefixes(is_call, arg_prefix, fallback, indirect, node):
-    if is_call and arg_prefix is not None:
-        return (arg_prefix,)
-    if is_call and node.parent_t_paths is not None:
-        return ((),)
-    return (fallback,) if is_call or fallback else ((), *indirect)
+def _collect_call_sites(masked, start, end, subtests, free_funcs, methods, env,
+                        shadowed, pkg_callees, flow, self_idx, t_paths,
+                        base_t_paths):
+    sites, value_refs, seen_open = [], [], set()
+    run_dots = {sub.dot_pos for sub in subtests}
+    for sub in subtests:
+        if sub.indirect:
+            open_p = masked.find("(", sub.dot_pos, sub.run_end)
+            if open_p >= 0:
+                seen_open.add(open_p)
+                sites.append(_CallSite(
+                    sub.dot_pos, open_p, sub.run_end,
+                    _call_arg_spans(masked, open_p, sub.run_end),
+                    "t_run", (), (sub.owner, sub.rel), None, False))
+    for match in _GO_REF.finditer(masked, start + 1, end):
+        pos = match.start()
+        if pos in run_dots or any(ls <= pos < le for ls, le in flow.lhs_spans):
+            continue
+        targets, is_call = _go_ref_targets(
+            masked, match, free_funcs, methods, env, shadowed, pkg_callees,
+            flow.ref_callees.get(pos, {}), allow_chain=True)
+        if targets and not is_call:
+            value_refs.append((pos, targets))
+            continue
+        open_p, close_p = _call_parens(masked, match.end(), chain=bool(targets))
+        if open_p < 0 or open_p in seen_open:
+            continue
+        seen_open.add(open_p)
+        sites.append(_make_call_site(
+            masked, match, open_p, close_p, targets, start, end, subtests,
+            self_idx, t_paths, base_t_paths))
+    return sites, value_refs
+
+
+def _make_call_site(masked, match, open_p, close_p, targets, start, end,
+                    subtests, self_idx, t_paths, base_t_paths):
+    pos = match.start()
+    is_dot = match.group("dot") is not None
+    recv_tp = (_recv_t_path(masked, pos, start + 1, t_paths, base_t_paths)
+               if is_dot else None)
+    arg_tp = _call_args_prefix(masked, open_p, close_p, t_paths, base_t_paths)
+    sub_idx = _enclosing_sub_idx(subtests, pos)
+    fallback = ((subtests[sub_idx].owner, subtests[sub_idx].rel)
+                if sub_idx is not None else (self_idx, ()))
+    t_prefix = arg_tp or recv_tp or fallback
+    if targets:
+        kind = "known"
+    elif not is_dot and match.group("name") in _GO_BUILTINS:
+        kind = "noop"
+    elif is_dot and recv_tp is not None:
+        kind = "external" if match.group("name") == "Cleanup" else "noop"
+    else:
+        kind = "external"
+    nxt = _skip_ws_fwd(masked, close_p + 1, end)
+    chained = None
+    if nxt < end and masked[nxt] == "(":
+        close2 = _closing_masked(masked, nxt)
+        if close2 >= 0:
+            chained = (nxt, close2)
+    return _CallSite(
+        pos, open_p, close_p, _call_arg_spans(masked, open_p, close_p),
+        kind, targets, t_prefix, chained,
+        _preceded_by_kw(masked, pos - 1, "defer"))
 
 
 def _go_body_calls(masked, start, end, subtests, free_funcs, methods, env,
-                   shadowed, pkg_callees, ref_callees, child_closures,
-                   binding_spans, lhs_spans, self_idx, nodes, t_paths,
-                   base_t_paths):
-    edges = []
-    indirect = list(dict.fromkeys(rel for _, rel, _, _, ind in subtests if ind))
-    for f_pos, child_idx in child_closures:
-        sub_idx = _enclosing_sub_idx(subtests, f_pos)
-        if not any(rs <= f_pos < re_ and sub_idx == asub
-                   for rs, re_, asub in binding_spans):
-            prefix = (() if nodes[child_idx].parent_t_paths is not None
-                      else subtests[sub_idx][1] if sub_idx is not None else ())
-            edges.append((prefix, child_idx))
-    for match in _GO_REF.finditer(masked, start + 1, end):
-        if any(ls <= match.start() < le for ls, le in lhs_spans):
+                   shadowed, pkg_callees, func_returners, flow, child_closures,
+                   self_idx, nodes, t_paths, base_t_paths, all_cbindings):
+    sites, value_refs = _collect_call_sites(
+        masked, start, end, subtests, free_funcs, methods, env, shadowed,
+        pkg_callees, flow, self_idx, t_paths, base_t_paths)
+    edges, rets, direct_snaps, arg_snaps = [], [], [], []
+    site_args = {s.open_p: {} for s in sites if s.kind == "known"}
+    site_snaps = {s.open_p: {} for s in sites if s.kind == "known"}
+    items = [(f_pos, (cidx,), flow.closure_cells.get(cidx, {}))
+             for f_pos, cidx in child_closures]
+    items.extend((pos, tgts, flow.ref_cells.get(pos, {}))
+                 for pos, tgts in value_refs)
+    for pos, tgts, pos_cells in items:
+        sub_idx = _enclosing_sub_idx(subtests, pos)
+        site, arg_idx = _enclosing_call(sites, pos)
+        if _in_binding_only(pos, sub_idx, site, flow.binding_spans):
             continue
-        sub_idx = _enclosing_sub_idx(subtests, match.start())
-        targets, is_call = _go_ref_targets(
-            masked, match, free_funcs, methods, env, shadowed, pkg_callees,
-            ref_callees.get(match.start(), {}), in_run=sub_idx is not None)
-        if not targets or (not is_call and any(
-                rs <= match.start() < re_ and sub_idx == asub
-                for rs, re_, asub in binding_spans)):
-            continue
-        arg_prefix = (_call_args_prefix(masked, match.end(), t_paths,
-                                        base_t_paths) if is_call else None)
-        fallback = subtests[sub_idx][1] if sub_idx is not None else ()
-        for idx in targets:
-            if idx != self_idx:
-                for p in _edge_prefixes(is_call, arg_prefix, fallback,
-                                        indirect, nodes[idx]):
-                    edges.append((p, idx))
-    return list(dict.fromkeys(edges))
+        cells = flow.exit_cells if (site and site.is_defer) else pos_cells
+        _dispatch_value(
+            pos, tgts, site, arg_idx, cells, flow.return_spans, site_args,
+            site_snaps, edges, rets, direct_snaps, self_idx, all_cbindings,
+            nodes)
+    _emit_known_calls(
+        masked, sites, site_args, site_snaps, flow, func_returners,
+        t_paths, base_t_paths, edges, rets, direct_snaps, arg_snaps,
+        self_idx, all_cbindings, nodes)
+    return (list(dict.fromkeys(edges)), tuple(dict.fromkeys(rets)),
+            direct_snaps, arg_snaps)
 
 
 def _go_ref_targets(masked, match, free_funcs, methods, env, shadowed,
@@ -799,91 +939,8 @@ def _go_ref_targets(masked, match, free_funcs, methods, env, shadowed,
             masked, match.start(), match.end())):
         return (free_funcs[name],), is_call
     if name in pkg_callees and not _after_colon(masked, match.end()):
-        return pkg_callees[name], False
+        return pkg_callees[name], is_call or _chain_is_call(masked, match.end())
     return (), False
-
-
-def _chain_is_call(masked, pos):
-    i, n = pos, len(masked)
-    while i < n:
-        i = _skip_ws_fwd(masked, i, n)
-        if i < n and masked[i] == "(":
-            return True
-        if i < n and masked[i] == "[":
-            close = _closing_masked(masked, i)
-            if close < 0:
-                return False
-            i = close + 1
-        elif i < n and masked[i] == ".":
-            i = _skip_ws_fwd(masked, i + 1, n)
-            m = re.match(r"[A-Za-z_]\w*", masked[i:])
-            if not m:
-                return False
-            i += m.end()
-        else:
-            return False
-    return False
-
-
-def _after_call_open(masked, pos):
-    j = _skip_ws_fwd(masked, pos)
-    if j < len(masked) and masked[j] == "[":
-        close = _closing_masked(masked, j)
-        j = _skip_ws_fwd(masked, close + 1) if close >= 0 else len(masked)
-    return j < len(masked) and masked[j] == "("
-
-
-def _after_value_end(masked, pos):
-    j = pos
-    while j < len(masked) and masked[j] in " \t":
-        j += 1
-    return j >= len(masked) or masked[j] in ",)};\n\r"
-
-
-def _after_colon(masked, pos):
-    j = pos
-    while j < len(masked) and masked[j] in " \t":
-        j += 1
-    return j < len(masked) and masked[j] == ":"
-
-
-def _is_go_value_ref(masked, start, end):
-    if not _after_value_end(masked, end):
-        return False
-    i = _skip_ws_back(masked, start - 1)
-    if i < 0:
-        return False
-    if masked[i] in "(,{:=":
-        return True
-    name, _ = _ident_back(masked, i)
-    return name == "return"
-
-
-def _walk_go_paths(start_idx, start_prefix, subtests, edges, paths):
-    seen, active = set(), set()
-    work = [(start_idx, start_prefix, None)]
-    while work:
-        idx, prefix, it = work[-1]
-        if it is None:
-            state = (idx, prefix)
-            if state in seen:
-                work.pop()
-                continue
-            seen.add(state)
-            active.add(idx)
-            for name, rel, _, _, _ in subtests[idx]:
-                if name is not None:
-                    _add_go_path(paths, name, prefix + rel)
-            work[-1] = (idx, prefix, iter(edges[idx]))
-            continue
-        nxt = next(it, None)
-        if nxt is None:
-            active.remove(idx)
-            work.pop()
-            continue
-        call_prefix, callee = nxt
-        if callee not in active:
-            work.append((callee, prefix + call_prefix, None))
 
 
 def _add_go_path(paths, name, entry):

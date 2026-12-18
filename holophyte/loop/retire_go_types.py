@@ -559,14 +559,28 @@ def _has_top_cmp(masked, start, end):
     return False
 
 
+def _after_type_guard(masked, pos, start):
+    close = _skip_ws_back(masked, pos - 1)
+    if close < start or masked[close] != ")":
+        return False
+    open_p = _matching_open(masked, close, bound=start)
+    if open_p < start or masked[open_p + 1:close].strip() != "type":
+        return False
+    dot = _skip_ws_back(masked, open_p - 1)
+    return dot >= start and masked[dot] == "."
+
+
 def _go_stmt_end(masked, start, limit=None):
     limit = len(masked) if limit is None else limit
     depth = 0
     for i in range(start, limit):
-        depth += _BRACKETS.get(masked[i], 0)
+        ch = masked[i]
+        if depth == 0 and ch == "{" and _after_type_guard(masked, i, start):
+            return i
+        depth += _BRACKETS.get(ch, 0)
         if depth < 0 or (depth == 0 and (
-                masked[i] in ";\n"
-                or (masked[i] == ":" and masked[i:i + 2] != ":="))):
+                ch in ";\n"
+                or (ch == ":" and masked[i:i + 2] != ":="))):
             return i
     return limit
 
