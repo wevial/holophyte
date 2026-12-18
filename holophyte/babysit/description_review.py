@@ -42,7 +42,7 @@ HEADING_WORDS = (
 
 BLOCKER_HEADING_RE = re.compile(
     rf"^[ \t]*(?:#{{1,6}}[ \t]+)?(?:\*\*)?(?:{BLOCKER_HEADING_WORDS})"
-    r"(?:\s*\(\d+\))?[ \t]*:?(?:\*\*)?:?[ \t]*$", re.M | re.I)
+    r"(?:\s*\(\d+\))?[ \t]*:?(?:\*\*)?:?[ \t]*$", re.I)
 
 HEADING_RE = re.compile(
     rf"^[ \t]*(?:#{{1,6}}[ \t]+)?(?:\*\*)?(?:{HEADING_WORDS})[ \t]*:?"
