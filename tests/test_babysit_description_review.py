@@ -579,6 +579,78 @@ class DescriptionFindingsTests(unittest.TestCase):
                 self.assertIn("CRITERION 1: met", kept)
                 self.assertIn("VERDICT: REQUEST_CHANGES", kept)
 
+    def test_review_comment_headings_are_treated_as_blocker_sections(self):
+        for heading in ("## Review comments", "## Comments", "## Open comments"):
+            with self.subTest(kind="mixed", heading=heading):
+                mixed = (
+                    "## Findings\n"
+                    f"{HEADED_BLOCKER}\n\n"
+                    f"{heading}\n"
+                    f"{HEADED_CODE}"
+                    f"{TAIL}"
+                )
+                self.assertEqual(
+                    description_findings(mixed, "REQUEST_CHANGES", []), [])
+                kept, described = without_description(mixed)
+                self.assertEqual(described, [HEADED_BLOCKER])
+                self.assertIn(HEADED_CODE, kept)
+                self.assertNotIn("PR description", kept)
+
+        self.assertEqual(
+            description_findings(
+                _headed_reply(HEADED_BLOCKER, "## Review comments"),
+                "REQUEST_CHANGES", []),
+            [HEADED_BLOCKER])
+
+        for heading in ("## Non-blocking comments",
+                        "## Review comments (not blockers)",
+                        "## Comments (not blockers)"):
+            with self.subTest(kind="non-blocking", heading=heading):
+                reply = (
+                    "## Blocker\n"
+                    f"{HEADED_BLOCKER}\n\n"
+                    f"{heading}\n"
+                    "- Everything else looks clean."
+                    f"{TAIL}"
+                )
+                self.assertEqual(
+                    description_findings(reply, "REQUEST_CHANGES", []),
+                    [HEADED_BLOCKER])
+
+    def test_wrapped_criterion_accounts_outside_fences_are_not_blockers(self):
+        wrapped_tail = (
+            "\n\nCRITERION C1: met \u2014\n"
+            "tests/test_thing.py::test_it_works\n"
+            "VERDICT: REQUEST_CHANGES"
+        )
+        reply = f"## Findings\n{HEADED_BLOCKER}{wrapped_tail}"
+        self.assertEqual(
+            description_findings(reply, "REQUEST_CHANGES", []),
+            [HEADED_BLOCKER])
+
+        fenced_item = (
+            '1. [P2] path: "PR description" \u2014 Example criterion is stale:\n'
+            "   ```text\n"
+            "   CRITERION C2: not met \u2014\n"
+            "   tests/test_old.py::test_stale\n"
+            "   ```"
+        )
+        solo = f"## Findings\n{fenced_item}{wrapped_tail}"
+        self.assertEqual(
+            description_findings(solo, "REQUEST_CHANGES", []),
+            [fenced_item])
+
+        mixed = f"## Findings\n{fenced_item}\n{HEADED_CODE}{wrapped_tail}"
+        self.assertEqual(
+            description_findings(mixed, "REQUEST_CHANGES", []), [])
+        kept, described = without_description(mixed)
+        self.assertEqual(described, [fenced_item])
+        self.assertIn(HEADED_CODE, kept)
+        self.assertNotIn("tests/test_old.py::test_stale", kept)
+        self.assertIn("CRITERION C1: met", kept)
+        self.assertIn("tests/test_thing.py::test_it_works", kept)
+        self.assertIn("VERDICT: REQUEST_CHANGES", kept)
+
 
 HEADED_CODE = '2. [P1] path: "src/app.py" — load() drops the tab target.'
 HEADED_BLOCKER = (

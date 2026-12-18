@@ -98,13 +98,14 @@ SPECIAL_REPO_FILE_RE = re.compile(
 
 BLOCKER_TITLE_RE = re.compile(
     r"(?:(?:(?:review|open|remaining|description|code|blocking|other|additional)\s+)?"
-    r"(?:findings?|blockers?|issues?|problems?)"
+    r"(?:findings?|blockers?|issues?|comments?|problems?)"
     r"|required\s+changes?|changes?\s+requested)"
     r"(?:\s*\(\d+\))?[ \t]*:?", re.I)
 
 SECTION_END_TITLE_RE = re.compile(
-    r"(?:(?:(?:review|open|remaining|description|non-blocking)\s+)?"
-    r"(?:comments?|notes?)(?:\s*\([^)\n]*\))?"
+    r"(?:(?:(?:review|open|remaining|description|code|other|additional|non-blocking)\s+)?"
+    r"(?:comments?\s*\([^)\n]*\)|notes?(?:\s*\([^)\n]*\))?)"
+    r"|non-blocking\s+comments?"
     r"|summary|what\s+i\s+checked|(?:acceptance\s+)?criteria|non-blockers?)"
     r"[ \t]*:?", re.I)
 
@@ -466,16 +467,33 @@ def _mask_refuted_lines(lines, flags):
             refuted_start = None
 
 
+def _blank_match(match):
+    return "\n" * match.group(0).count("\n")
+
+
+def _mask_unfenced_criteria(lines, flags):
+    index = 0
+    while index < len(lines):
+        if flags[index]:
+            index += 1
+            continue
+        end = index
+        while end < len(lines) and not flags[end]:
+            end += 1
+        segment = "\n".join(lines[index:end])
+        lines[index:end] = CRITERION_LINE_RE.sub(_blank_match, segment).split("\n")
+        index = end
+
+
 def _masked_headed_lines(raw_lines):
     lines = list(raw_lines)
     flags = _fence_states(lines)
     _mask_refuted_lines(lines, flags)
+    _mask_unfenced_criteria(lines, flags)
     for index, line in enumerate(lines):
         if flags[index]:
             continue
-        if (CRITERION_LINE_RE.fullmatch(line)
-                or SCOPE_LINE_RE.fullmatch(line)
-                or VERDICT_LINE_RE.fullmatch(line)):
+        if SCOPE_LINE_RE.fullmatch(line) or VERDICT_LINE_RE.fullmatch(line):
             lines[index] = ""
     return lines, flags
 
