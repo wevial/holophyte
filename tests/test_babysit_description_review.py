@@ -519,6 +519,12 @@ class DescriptionFindingsTests(unittest.TestCase):
             description_findings(f"## Note\n{TAGGED}{TAIL}",
                                  "REQUEST_CHANGES", []),
             [])
+        for heading in ("**Review\nnotes**", "Required\nchanges"):
+            with self.subTest(heading=heading):
+                self.assertEqual(
+                    description_findings(f"{heading}\n{TAGGED}{TAIL}",
+                                         "REQUEST_CHANGES", []),
+                    [TAGGED])
         headed = (
             "## Blocker\n"
             f"{HEADED_BLOCKER}\n\n"
@@ -529,6 +535,49 @@ class DescriptionFindingsTests(unittest.TestCase):
         self.assertEqual(
             description_findings(headed, "REQUEST_CHANGES", []),
             [HEADED_BLOCKER])
+
+    def test_fenced_review_metadata_inside_a_blocker_is_preserved(self):
+        desc = (
+            '1. [P2] path: "PR description" — Example verdict is stale:\n'
+            "   ```text\n"
+            "   VERDICT: FAIL\n"
+            "   ```"
+        )
+        metadata_example = (
+            '1. [P2] path: "PR description" — Example output is stale:\n'
+            "   ```text\n"
+            "   REFUTED FINDINGS (non-blocking)\n"
+            "   - old item\n"
+            "   END REFUTED FINDINGS\n"
+            "   SCOPE src/app.py: needed — example\n"
+            "   CRITERION 2: not met — example\n"
+            "   VERDICT: FAIL\n"
+            "   ```"
+        )
+        for item in (desc, metadata_example):
+            with self.subTest(item=item.splitlines()[0]):
+                solo = f"## Blocker\n{item}\nVERDICT: REQUEST_CHANGES"
+                self.assertEqual(
+                    description_findings(solo, "REQUEST_CHANGES", []),
+                    [item])
+                mixed = (
+                    "## Blocker\n"
+                    f"{item}\n"
+                    f"{HEADED_CODE}"
+                    f"{TAIL}"
+                )
+                self.assertEqual(
+                    description_findings(mixed, "REQUEST_CHANGES", []), [])
+                kept, described = without_description(mixed)
+                self.assertEqual(described, [item])
+                self.assertIn(HEADED_CODE, kept)
+                self.assertNotIn("VERDICT: FAIL", kept)
+                self.assertNotIn("SCOPE src/app.py", kept)
+                self.assertNotIn("CRITERION 2: not met", kept)
+                self.assertNotIn("REFUTED FINDINGS", kept)
+                self.assertNotIn("PR description", kept)
+                self.assertIn("CRITERION 1: met", kept)
+                self.assertIn("VERDICT: REQUEST_CHANGES", kept)
 
 
 HEADED_CODE = '2. [P1] path: "src/app.py" — load() drops the tab target.'

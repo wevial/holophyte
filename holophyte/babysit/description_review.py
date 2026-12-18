@@ -3,15 +3,16 @@ import re
 import store
 from holophyte.board.projection import ledger
 from holophyte.loop.gates import sh
-from holophyte.review.briefs import main_merge_base
+from holophyte.review.briefs import REFUTED_CLOSE, REFUTED_OPEN, main_merge_base
 from holophyte.review.json_reply import TARGET_FIELD, finding_line
 from holophyte.review.reply_parsing import (
+    CRITERION_LINE_RE,
     FINDING_CATEGORIES,
     FINDING_PATH_RE,
     MD_LINK_TARGET_RE,
-    REFUTED_SECTION_RE,
     SCOPE_LINE_RE,
-    criterion_accounts,
+    without_criteria,
+    without_refuted,
 )
 from holophyte.review.round_account import recorded_account
 
@@ -28,6 +29,8 @@ DESCRIPTION_SUBJECT_RE = re.compile(
 PR_TEXT_REVIEW_KIND = "pr_text_review"
 
 VERDICT_LINE_RE = re.compile(r"^\s*(?:[`*_]+\s*)?VERDICT:.*$", re.M)
+REFUTED_OPEN_RE = re.compile(rf"^[ \t]*{re.escape(REFUTED_OPEN)}[ \t\r]*$")
+REFUTED_CLOSE_RE = re.compile(rf"^[ \t]*{re.escape(REFUTED_CLOSE)}[ \t\r]*$")
 
 FENCE_OPEN_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 FENCE_CLOSE_RE = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*$")
@@ -141,9 +144,15 @@ def round_description_findings(conn, run_id, outcome):
 
 def without_description(verdict):
     raw_lines = verdict.splitlines()
-    lines = _masked_lines(raw_lines)
+    lines, flags = _masked_headed_lines(raw_lines)
+    entries = _headed_blocker_entries(lines, flags)
+    if entries is None:
+        described = [line for line in _legacy_blocker_items(verdict)
+                     if DESCRIPTION_SUBJECT_RE.match(line)]
+        kept = [line for line in raw_lines if line.strip() not in described]
+        return "\n".join(kept), described
     described, dropped = [], set()
-    for text, indices in _blocker_entries(lines):
+    for text, indices in entries:
         if DESCRIPTION_SUBJECT_RE.match(text):
             described.append(text)
             dropped.update(i for i in indices
@@ -424,8 +433,7 @@ def _collect_section(lines, flags, index):
     return items, index
 
 
-def _headed_blocker_entries(lines):
-    flags = _fence_states(lines)
+def _headed_blocker_entries(lines, flags):
     items, found, index = [], False, 0
     while index < len(lines):
         expanded = lines[index].expandtabs(4)
@@ -443,36 +451,47 @@ def _headed_blocker_entries(lines):
     return items if found else None
 
 
-def _blank_match(match):
-    return "\n" * match.group(0).count("\n")
+def _mask_refuted_lines(lines, flags):
+    refuted_start = None
+    for index, line in enumerate(lines):
+        if flags[index]:
+            continue
+        if refuted_start is None:
+            if REFUTED_OPEN_RE.match(line):
+                refuted_start = index
+        elif REFUTED_CLOSE_RE.match(line):
+            count = index + 1 - refuted_start
+            lines[refuted_start:index + 1] = [""] * count
+            flags[refuted_start:index + 1] = [0] * count
+            refuted_start = None
 
 
-def _masked_lines(raw_lines):
-    if not raw_lines:
-        return []
-    text = "\n".join(raw_lines)
-    text = REFUTED_SECTION_RE.sub(_blank_match, text)
-    kept, offset = [], 0
-    for match in criterion_accounts(text):
-        kept.append(text[offset:match.start()])
-        kept.append(_blank_match(match))
-        offset = match.end()
-    text = "".join(kept) + text[offset:]
-    for pattern in (SCOPE_LINE_RE, VERDICT_LINE_RE):
-        text = pattern.sub(_blank_match, text)
-    return text.split("\n")
+def _masked_headed_lines(raw_lines):
+    lines = list(raw_lines)
+    flags = _fence_states(lines)
+    _mask_refuted_lines(lines, flags)
+    for index, line in enumerate(lines):
+        if flags[index]:
+            continue
+        if (CRITERION_LINE_RE.fullmatch(line)
+                or SCOPE_LINE_RE.fullmatch(line)
+                or VERDICT_LINE_RE.fullmatch(line)):
+            lines[index] = ""
+    return lines, flags
 
 
-def _blocker_entries(lines):
-    if (entries := _headed_blocker_entries(lines)) is not None:
-        return entries
-    return [(line.strip(), (index,)) for index, line in enumerate(lines)
-            if line.strip() and not HEADING_RE.fullmatch(line)]
+def _legacy_blocker_items(verdict):
+    reply = without_criteria(without_refuted(verdict))
+    for pattern in (SCOPE_LINE_RE, VERDICT_LINE_RE, HEADING_RE):
+        reply = pattern.sub("", reply)
+    return [line.strip() for line in reply.splitlines() if line.strip()]
 
 
 def _blocker_items(verdict):
-    return [text for text, _ in _blocker_entries(
-        _masked_lines(verdict.splitlines()))]
+    lines, flags = _masked_headed_lines(verdict.splitlines())
+    if (entries := _headed_blocker_entries(lines, flags)) is not None:
+        return [text for text, _ in entries]
+    return _legacy_blocker_items(verdict)
 
 
 def rewrite_description(project, conn, run_id, provider, task_id, branch, wt,
