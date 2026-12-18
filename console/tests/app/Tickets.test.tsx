@@ -301,6 +301,21 @@ test("the sidebar's Views list Ready, Needs spec and Backlog with the project's 
   for (const count of counts) expect(count.classList).toContain("font-mono");
 });
 
+test("each Ticket views link indents its highlight with ml-[34px], mr-2 and pl-2 instead of mx-2 and pl-[34px]", async () => {
+  await mount("#/tickets?project=demo&filter=needs_spec", viewsFleet());
+  const links = viewLinks();
+  expect(links).toHaveLength(3);
+  for (const link of links) {
+    const classes = [...link.classList];
+    expect(classes).toContain("ml-[34px]");
+    expect(classes).toContain("mr-2");
+    expect(classes).toContain("pl-2");
+    expect(classes).not.toContain("mx-2");
+    expect(classes).not.toContain("pl-[34px]");
+  }
+  expect([...links[1]!.classList]).toContain("bg-(image:--nav-on)");
+});
+
 test("a view link shows only its tickets and marks itself current with a zero need you still in need ink, and All drops the filter but keeps the scope", async () => {
   await mount("#/?project=demo", viewsFleet());
   fireEvent.click(screen.getByRole("link", { name: "Needs spec" }));

@@ -380,7 +380,7 @@ test("expanded, Ready, Needs spec and Backlog are 27px links indented 34px with 
   expect(screen.queryByText("Views")).toBeNull();
   for (const name of ["Ready", "Needs spec", "Backlog"]) {
     const link = screen.getByRole("link", { name });
-    expect([...link.classList].filter((token) => /^(h|pl)-\[/.test(token))).toEqual(["h-[27px]", "pl-[34px]"]);
+    expect([...link.classList].filter((token) => /^(h|ml)-\[/.test(token)).toSorted()).toEqual(["h-[27px]", "ml-[34px]"]);
     expect(link.firstElementChild!.textContent).toBe(name);
     expect(link.querySelector("[data-count]")!.textContent).toMatch(/^\d+$/);
   }
