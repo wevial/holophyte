@@ -327,6 +327,123 @@ class DescriptionFindingsTests(unittest.TestCase):
                     description_findings(reply, "REQUEST_CHANGES", []),
                     [HEADED_BLOCKER])
 
+    def test_a_sibling_list_blocker_opening_a_fence_is_not_absorbed(self):
+        bare = '1. [P2] path: "PR description" — Update the summary.'
+        fenced_desc = (
+            '1. [P2] path: "PR description" — Example snippet is stale:\n'
+            "   ```python\n"
+            "   run()\n"
+            "   ```"
+        )
+        fenced_code = (
+            "2. ```text\n"
+            "   factory.py:42 drops the flag\n"
+            "   ```"
+        )
+        fenced_code_with_tail = (
+            f"{fenced_code}\n"
+            "   Guard empty input before calling run()."
+        )
+        for desc, code in ((bare, fenced_code),
+                           (fenced_desc, fenced_code_with_tail)):
+            with self.subTest(desc=desc.splitlines()[0]):
+                reply = _headed_reply(f"{desc}\n{code}", "## Blockers")
+                self.assertEqual(
+                    description_findings(reply, "REQUEST_CHANGES", []), [])
+                kept, described = without_description(reply)
+                self.assertEqual(described, [desc])
+                self.assertIn(code, kept)
+                self.assertNotIn("PR description", kept)
+
+        nested_fence = (
+            '1. [P2] path: "PR description" — Example snippet is stale:\n'
+            "   ~~~~markdown\n"
+            "   2. ```text\n"
+            "      factory.py:42 drops the flag\n"
+            "      ```\n"
+            "   ~~~~"
+        )
+        self.assertEqual(
+            description_findings(_headed_reply(nested_fence),
+                                 "REQUEST_CHANGES", []),
+            [nested_fence])
+
+    def test_indented_emphasized_severity_markers_start_separate_blockers(self):
+        bare = '[P2] path: "PR description" — Update the summary.'
+        for code in (
+            "  - _[P1]_ factory.py:42 drops the flag.",
+            "  - *[P1]* factory.py:42 drops the flag.",
+            "  - **_[P1]_** factory.py:42 drops the flag.",
+            "  - _P1_ factory.py:42 drops the flag.",
+            "  - __P1__ factory.py:42 drops the flag.",
+            "  - _Blocker_: factory.py:42 drops the flag.",
+            "  - __Blocker__: factory.py:42 drops the flag.",
+            "  - _Blocker_ factory.py:42 drops the flag.",
+            "  - _[correctness]_ factory.py:42 drops the flag.",
+            '  - _path: "factory.py"_ — drops the flag.',
+        ):
+            with self.subTest(code=code):
+                reply = _headed_reply(f"{bare}\n{code}", "## Blockers")
+                self.assertEqual(
+                    description_findings(reply, "REQUEST_CHANGES", []), [])
+                kept, described = without_description(reply)
+                self.assertEqual(described, [bare])
+                self.assertIn(code, kept)
+                self.assertNotIn("PR description", kept)
+
+        prose = (
+            f"{bare}\n"
+            "  - _major_ and _minor_ versions are swapped in the Summary.\n"
+            "  - _p1_count_ is omitted from the Changes table."
+        )
+        self.assertEqual(
+            description_findings(_headed_reply(prose, "## Blockers"),
+                                 "REQUEST_CHANGES", []),
+            [prose])
+
+    def test_a_list_blocker_with_lazy_continuation_stays_one_item(self):
+        wrapped = (
+            '1. [P2] path: "PR description" — The pull request description'
+            " does not\n"
+            "match the diff:\n"
+            "   - (a) The Summary omits `tests/test_babysit_description_review.py`.\n"
+            "   - (b) The Verification section lists an outdated command."
+        )
+        self.assertEqual(
+            description_findings(_headed_reply(wrapped), "REQUEST_CHANGES", []),
+            [wrapped])
+
+        mixed = _headed_reply(f"{wrapped}\n{HEADED_CODE}")
+        self.assertEqual(description_findings(mixed, "REQUEST_CHANGES", []), [])
+        kept, described = without_description(mixed)
+        self.assertEqual(described, [wrapped])
+        self.assertIn(HEADED_CODE, kept)
+        self.assertNotIn("match the diff:", kept)
+        self.assertNotIn("(a) The Summary", kept)
+
+        bare = '1. [P2] path: "PR description" — Update the summary.'
+        fenced_desc = (
+            '1. [P2] path: "PR description" — Example snippet is stale:\n'
+            "   ```python\n"
+            "   run()\n"
+            "   ```"
+        )
+        for first, sep, second in (
+            (bare, "\n\n", "The parser crashes on empty input."),
+            (fenced_desc, "\n", "The parser crashes on empty input."),
+            (bare, "\n", "_[P1]_ factory.py:42 drops the flag."),
+            (bare, "\n", "factory.py:42 drops the flag."),
+            (bare, "\n", "- The parser crashes on empty input."),
+        ):
+            with self.subTest(second=second, sep=sep):
+                reply = _headed_reply(f"{first}{sep}{second}", "## Blockers")
+                self.assertEqual(
+                    description_findings(reply, "REQUEST_CHANGES", []), [])
+                kept, described = without_description(reply)
+                self.assertEqual(described, [first])
+                self.assertIn(second, kept)
+                self.assertNotIn("PR description", kept)
+
 
 HEADED_CODE = '2. [P1] path: "src/app.py" — load() drops the tab target.'
 HEADED_BLOCKER = (

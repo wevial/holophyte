@@ -14,6 +14,7 @@ from holophyte.review.reply_parsing import (
     closed_fence_flags,
     criterion_accounts,
 )
+from holophyte.review.review_runner import FENCE_RE
 from holophyte.review.round_account import recorded_account
 
 LEAD = (r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\*\*)?(?:[\[(]?\s*"
@@ -40,14 +41,18 @@ THEMATIC_BREAK_RE = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
 LIST_MARKER_RE = re.compile(r"(?P<marker>[-*+]|\d{1,9}[.)])(?P<spaces> +|$)")
 BLOCKER_START_RE = re.compile(
     r"(?:"
-    r"(?:\*\*|__|`)?[\[(]\s*(?:p[0-3]|nit|blocker|major|minor)\s*[\])]"
-    r"|(?:\*\*|__|`)?p[0-3]\b"
-    r"|(?P<mark>\*\*|__|[*_`])?(?:nit|blocker|major|minor)\b(?P=mark)?"
+    r"[*_`]*[\[(]\s*[*_`]*\s*(?:p[0-3]|nit|blocker|major|minor)\s*[*_`]*\s*[\])]"
+    r"|[*`]*p[0-3]\b"
+    r"|[*_`]*_+[*`]*p[0-3][*_`]*(?!\w)"
+    r"|[*_`]*(?:nit|blocker|major|minor)[*_`]*"
     r"\s*(?:[:\u2013\u2014(\[]|-(?!\w))"
-    r"|(?P<bold>\*\*|__|`)(?:nit|blocker|major|minor)(?P=bold)(?=\s|$)"
-    rf"|\[\s*(?:{'|'.join(FINDING_CATEGORIES)})\s*\](?!\()"
-    r"|[(\[]?(?:\*\*|__|`)?path:\s*"
+    r"|(?:\*{2,}|_{2,}|[*_]{3,}|`+)(?:nit|blocker|major|minor)[*_`]+(?=\s|$)"
+    rf"|[*_`]*\[\s*[*_`]*\s*(?:{'|'.join(FINDING_CATEGORIES)})\s*[*_`]*\s*\](?!\()"
+    r"|[(\[*_`]*path:\s*"
     r")", re.I)
+
+EMPHASIZED_SEVERITY_PREFIX_RE = re.compile(
+    r"^(?P<mark>[*_])(?:nit|blocker|major|minor)(?P=mark)\s+", re.I)
 
 BARE_FILE_EXTENSIONS = frozenset({
     ".py", ".pyi", ".pyx", ".pxd",
@@ -236,13 +241,12 @@ def _matches_special_repo_file(text):
     return bool(match and BARE_FILE_TAIL_RE.match(text[match.end():]))
 
 
-def _starts_blocker(expanded, depth):
-    match = (None if THEMATIC_BREAK_RE.match(expanded)
-             else LIST_MARKER_RE.match(expanded, depth))
-    text = (expanded[match.end():] if match else expanded[depth:]).lstrip()
+def _starts_blocker_text(text):
     if BLOCKER_START_RE.match(text):
         return True
-    if link := MD_LINK_TARGET_RE.match(text.lstrip("*_")):
+    if prefix := EMPHASIZED_SEVERITY_PREFIX_RE.match(text):
+        return _starts_blocker_text(text[prefix.end():].lstrip())
+    if link := MD_LINK_TARGET_RE.match(text.lstrip("*_(")):
         target = link.group(1)
         return (FINDING_PATH_RE.search(target) is not None
                 or _matches_special_repo_file(target))
@@ -259,14 +263,77 @@ def _starts_blocker(expanded, depth):
     return _matches_special_repo_file(unwrapped)
 
 
+def _starts_blocker(expanded, depth):
+    match = (None if THEMATIC_BREAK_RE.match(expanded)
+             else LIST_MARKER_RE.match(expanded, depth))
+    text = (expanded[match.end():] if match else expanded[depth:]).lstrip()
+    return _starts_blocker_text(text)
+
+
+def _fence_states(lines):
+    closed = closed_fence_flags(lines)
+    states, fence, item_indent = [], "", 0
+    for line, is_fenced in zip(lines, closed):
+        if not is_fenced:
+            fence, item_indent = "", 0
+            states.append(0)
+            continue
+        match = FENCE_RE.match(line)
+        run, rest = match.group(2, 3) if match else ("", "")
+        if fence and line.strip() and len(line) - len(line.lstrip()) < item_indent:
+            fence = ""
+        if not fence and run and not (run[0] == "`" and "`" in rest):
+            fence = run
+            item_indent = match.start(2) if match.group(1) else 0
+            states.append(1)
+            continue
+        if fence and run.startswith(fence) and not rest.strip():
+            fence = ""
+        states.append(2)
+    return states
+
+
+def _opens_paragraph(expanded, depth, fenced, indent):
+    if fenced:
+        return False
+    if indent is None:
+        return True
+    if depth < indent and _list_content_indent(expanded, depth) is None:
+        return True
+    inner = expanded[indent:]
+    while True:
+        lead = len(inner) - len(inner.lstrip(" "))
+        if lead >= 4:
+            return False
+        if (nested := _list_content_indent(inner, lead)) is None:
+            break
+        inner = inner[nested:]
+    stripped = inner.strip()
+    if not stripped or inner.lstrip(" ").startswith(">"):
+        return False
+    return not (ATX_HEADING_RE.match(inner)
+                or THEMATIC_BREAK_RE.match(inner)
+                or SETEXT_UNDERLINE_RE.match(inner))
+
+
 def _continues_item(lines, flags, index, expanded, depth, current, base, indent,
-                    blanks):
+                    blanks, in_paragraph):
     if not current:
         return False
-    if flags[index]:
+    fenced = flags[index]
+    if fenced == 2:
+        return True
+    is_list = _list_content_indent(expanded, depth) is not None
+    if fenced == 1 and not is_list:
         return True
     if indent is not None:
-        return depth >= indent
+        if depth >= indent:
+            return True
+        return (not fenced and not blanks and in_paragraph and not is_list
+                and not expanded[depth:].startswith(">")
+                and not _heading(lines, flags, index, expanded, depth)
+                and not THEMATIC_BREAK_RE.match(expanded)
+                and not _starts_blocker(expanded, depth))
     return (not blanks and depth > base
             and not _heading(lines, flags, index, expanded, depth)
             and not THEMATIC_BREAK_RE.match(expanded)
@@ -279,7 +346,7 @@ def _item_entry(current):
 
 
 def _collect_section(lines, flags, index):
-    items, current, blanks, base, indent = [], [], [], 0, None
+    items, current, blanks, base, indent, in_paragraph = [], [], [], 0, None, False
     while index < len(lines):
         line, fenced = lines[index], flags[index]
         expanded = line.expandtabs(4)
@@ -290,22 +357,24 @@ def _collect_section(lines, flags, index):
             index += 1
             continue
         if _continues_item(lines, flags, index, expanded, depth, current, base,
-                           indent, blanks):
+                           indent, blanks, in_paragraph):
             current.extend(blanks)
             blanks.clear()
             current.append((index, expanded[min(base, depth):].rstrip()))
+            in_paragraph = _opens_paragraph(expanded, depth, fenced, indent)
             index += 1
             continue
         if not fenced and _heading(lines, flags, index, expanded, depth):
             break
         if current:
             items.append(_item_entry(current))
-            current, blanks, indent = [], [], None
+            current, blanks, indent, in_paragraph = [], [], None, False
         if not fenced and THEMATIC_BREAK_RE.match(expanded):
             index += 1
             continue
         current, base = [(index, line.strip())], depth
-        indent = None if fenced else _list_content_indent(expanded, depth)
+        indent = None if fenced == 2 else _list_content_indent(expanded, depth)
+        in_paragraph = _opens_paragraph(expanded, depth, fenced, indent)
         index += 1
     if current:
         items.append(_item_entry(current))
@@ -313,7 +382,7 @@ def _collect_section(lines, flags, index):
 
 
 def _headed_blocker_entries(lines):
-    flags = closed_fence_flags(lines)
+    flags = _fence_states(lines)
     items, found, index = [], False, 0
     while index < len(lines):
         expanded = lines[index].expandtabs(4)
