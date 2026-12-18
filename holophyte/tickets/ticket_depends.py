@@ -61,10 +61,8 @@ def _rewrite_header(body, lines, bounds, rewrite):
     if fields is None:
         return body
     deps = fields.get("depends_on", [])
-    if not isinstance(deps, list) or not all(isinstance(d, str) for d in deps):
-        return body
     rewritten = rewrite(deps)
-    if not deps and not rewritten:
+    if rewritten is None or (deps == [] and not rewritten):
         return body
     opening = lines[bounds[0]]
     ending = opening[len(opening.rstrip("\r\n")):]
@@ -91,7 +89,7 @@ def rewrite_depends(body, rewrite):
     match = ticket_template.ESTIMATE_RE.match(line.strip())
     deps = ticket_template._deps(match.group(2))
     rewritten = rewrite(deps)
-    if not deps and not rewritten:
+    if rewritten is None or (not deps and not rewritten):
         return body
     start = line.index(match.group(0))
     lines[index] = (line[:start] + match.group(0)[:match.start(2)]

@@ -277,3 +277,27 @@ class FileStoryCliTests(ConfigTestCase):
         self.assertIn('depends_on = ["NAT-2"]', rows["NAT-4"][1])
         self.assertEqual(rows["NAT-3"][0], ["NAT-2", "NAT-4"])
         self.assertIn('depends_on = ["NAT-2", "NAT-4"]', rows["NAT-3"][1])
+
+    def test_updating_a_header_story_refuses_malformed_depends_on(self):
+        directory = write_story(self.project.holo_dir / "stories", name=SLUG)
+        write_children(directory, [
+            ("first-slug", "completes W1", [], []),
+            ("second-slug", "completes W2", ["first-slug"], []),
+        ], header=True)
+        status, lines = self.cli("--file-story", SLUG)
+        self.assertEqual(status, 0, lines)
+        before = self.state()
+
+        second = directory / "children" / "02-second-slug.md"
+        original = second.read_text()
+        for bad in ('"NAT-2"', "123", '["NAT-2", 123]'):
+            with self.subTest(bad=bad):
+                second.write_text(original.replace(
+                    'depends_on = ["first-slug"]', f"depends_on = {bad}"))
+                status, lines = self.cli("--file-story", SLUG, "--update", "NAT-1",
+                                         "--revision", "1")
+                self.assertEqual(status, 1, lines)
+                self.assertTrue(
+                    any("header depends_on must be a list of ticket keys" in line
+                        for line in lines), lines)
+                self.assertEqual(self.state(), before)
