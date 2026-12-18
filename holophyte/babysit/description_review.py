@@ -28,29 +28,35 @@ PR_TEXT_REVIEW_KIND = "pr_text_review"
 
 VERDICT_LINE_RE = re.compile(r"^\s*(?:[`*_]+\s*)?VERDICT:.*$", re.M)
 
-_HEADING_LEAD = r"^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*)?"
-_HEADING_TAIL = r"[ \t]*:?(?:\*\*)?:?[ \t]*$"
+_TITLE_LEAD = r"(?:\*\*)?"
+_TITLE_TAIL = r"[ \t]*:?(?:\*\*)?:?"
 
-BLOCKER_HEADING_RE = re.compile(
-    rf"{_HEADING_LEAD}(?:"
+ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+(?P<title>.*?))?[ \t]*$")
+ATX_CLOSE_RE = re.compile(r"(?:^|[ \t]+)#+$")
+SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
+THEMATIC_BREAK_RE = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
+LIST_MARKER_RE = re.compile(r"(?P<marker>[-*+]|\d{1,9}[.)])(?P<spaces> +|$)")
+
+BLOCKER_TITLE_RE = re.compile(
+    rf"{_TITLE_LEAD}(?:"
     r"(?:(?:review|open|remaining|description|code|blocking|other|additional)\s+)?"
     r"(?:findings?|blockers?|issues?|problems?)"
     r"|required\s+changes?|changes?\s+requested)"
-    rf"(?:\s*\(\d+\))?{_HEADING_TAIL}", re.I)
+    rf"(?:\s*\(\d+\))?{_TITLE_TAIL}", re.I)
 
-HEADING_RE = re.compile(
-    rf"{_HEADING_LEAD}(?:"
-    r"(?:(?:review|open|remaining|description)\s+)?"
-    r"(?:findings?|blockers?|issues?|comments?|notes?|problems?)"
-    rf"|summary|required\s+changes?|changes?\s+requested){_HEADING_TAIL}",
-    re.M | re.I)
-
-SECTION_END_RE = re.compile(
-    r"^[ \t]*(?:#{1,6}[ \t]+\S|(?:\*\*)?(?:"
+SECTION_END_TITLE_RE = re.compile(
+    rf"{_TITLE_LEAD}(?:"
     r"(?:(?:review|open|remaining|description|non-blocking)\s+)?"
     r"(?:comments?|notes?)(?:\s*\([^)\n]*\))?"
     r"|summary|what\s+i\s+checked|(?:acceptance\s+)?criteria|non-blockers?)"
-    rf"{_HEADING_TAIL})", re.I)
+    rf"{_TITLE_TAIL}", re.I)
+
+HEADING_RE = re.compile(
+    rf"^[ \t]*(?:#{{1,6}}[ \t]+)?{_TITLE_LEAD}(?:"
+    r"(?:(?:review|open|remaining|description)\s+)?"
+    r"(?:findings?|blockers?|issues?|comments?|notes?|problems?)"
+    rf"|summary|required\s+changes?|changes?\s+requested)"
+    rf"{_TITLE_TAIL}(?:[ \t]+#+)?[ \t]*$", re.M | re.I)
 
 TAG_BRIEF = ("List each blocker as its own item, and tag one about the pull"
              " request description rather than the code with"
@@ -117,48 +123,109 @@ def text_review(conn, run_id, findings):
     return "\n".join(filter(None, (pending_text_review(conn, run_id), *findings)))
 
 
-def _blocker_sections(reply):
-    lines = reply.splitlines()
-    sections, current = [], None
-    for line, fenced in zip(lines, closed_fence_flags(lines)):
-        if not fenced and BLOCKER_HEADING_RE.match(line):
-            current = []
-            sections.append(current)
-        elif current is not None and not fenced and SECTION_END_RE.match(line):
-            current = None
-        elif current is not None:
-            current.append((line, fenced))
-    return sections
+def _list_content_indent(expanded, depth):
+    if THEMATIC_BREAK_RE.match(expanded):
+        return None
+    match = LIST_MARKER_RE.match(expanded, depth)
+    if not match:
+        return None
+    spaces = match["spaces"]
+    pad = len(spaces) if 1 <= len(spaces) <= 4 and match.end() < len(expanded) else 1
+    return depth + len(match["marker"]) + pad
 
 
-def _section_items(section):
-    items, current, blanks, base = [], [], [], 0
-    for line, fenced in section:
+def _setext_heading(lines, flags, index, expanded, depth):
+    if index + 1 >= len(lines) or flags[index + 1]:
+        return None
+    if (expanded[depth:].startswith(">")
+            or _list_content_indent(expanded, depth) is not None
+            or THEMATIC_BREAK_RE.match(expanded)
+            or SETEXT_UNDERLINE_RE.match(expanded)):
+        return None
+    if not SETEXT_UNDERLINE_RE.match(lines[index + 1].expandtabs(4)):
+        return None
+    return bool(BLOCKER_TITLE_RE.fullmatch(expanded.strip())), 2
+
+
+def _heading(lines, flags, index, expanded, depth):
+    if depth > 3 or not expanded.strip():
+        return None
+    if match := ATX_HEADING_RE.match(expanded):
+        title = ATX_CLOSE_RE.sub("", (match["title"] or "").rstrip(" \t")).strip()
+        return bool(BLOCKER_TITLE_RE.fullmatch(title)), 1
+    if setext := _setext_heading(lines, flags, index, expanded, depth):
+        return setext
+    title = expanded.strip()
+    if BLOCKER_TITLE_RE.fullmatch(title):
+        return True, 1
+    if SECTION_END_TITLE_RE.fullmatch(title):
+        return False, 1
+    return None
+
+
+def _continues_item(current, fenced, indent, depth):
+    return bool(current) and (fenced or indent is not None and depth >= indent)
+
+
+def _collect_section(lines, flags, index):
+    items, current, blanks, base, indent = [], [], [], 0, None
+    while index < len(lines):
+        line, fenced = lines[index], flags[index]
+        expanded = line.expandtabs(4)
+        depth = len(expanded) - len(expanded.lstrip(" "))
         if not line.strip():
             if current:
                 blanks.append("")
+            index += 1
             continue
-        expanded = line.expandtabs(4)
-        depth = len(expanded) - len(expanded.lstrip(" "))
-        if current and (fenced or depth > base):
+        if _continues_item(current, fenced, indent, depth):
             current.extend(blanks)
             blanks.clear()
             current.append(expanded[min(base, depth):].rstrip())
+            index += 1
             continue
+        if not fenced and _heading(lines, flags, index, expanded, depth):
+            break
         if current:
             items.append("\n".join(current))
-        current, blanks, base = [line.strip()], [], depth
+            current, blanks, indent = [], [], None
+        if not fenced and THEMATIC_BREAK_RE.match(expanded):
+            index += 1
+            continue
+        current, base = [line.strip()], depth
+        indent = None if fenced else _list_content_indent(expanded, depth)
+        index += 1
     if current:
         items.append("\n".join(current))
-    return items
+    return items, index
+
+
+def _headed_blocker_items(reply):
+    lines = reply.splitlines()
+    flags = closed_fence_flags(lines)
+    items, found, index = [], False, 0
+    while index < len(lines):
+        expanded = lines[index].expandtabs(4)
+        depth = len(expanded) - len(expanded.lstrip(" "))
+        heading = (None if flags[index]
+                   else _heading(lines, flags, index, expanded, depth))
+        if not heading:
+            _, index = _collect_section(lines, flags, index)
+            continue
+        is_blocker, step = heading
+        section_items, index = _collect_section(lines, flags, index + step)
+        if is_blocker:
+            found = True
+            items.extend(section_items)
+    return items if found else None
 
 
 def _blocker_items(verdict):
     reply = without_criteria(without_refuted(verdict))
     for pattern in (SCOPE_LINE_RE, VERDICT_LINE_RE):
         reply = pattern.sub("", reply)
-    if sections := _blocker_sections(reply):
-        return [item for section in sections for item in _section_items(section)]
+    if (items := _headed_blocker_items(reply)) is not None:
+        return items
     reply = HEADING_RE.sub("", reply)
     return [line.strip() for line in reply.splitlines() if line.strip()]
 

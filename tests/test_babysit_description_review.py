@@ -162,6 +162,54 @@ class DescriptionFindingsTests(unittest.TestCase):
         self.assertNotIn("PR description", kept)
         self.assertNotIn("(a) The Summary", kept)
 
+    def test_a_sibling_code_blocker_indented_less_than_content_is_not_absorbed(self):
+        reply = _headed_reply(f"{HEADED_BLOCKER}\n  {HEADED_CODE}")
+        self.assertEqual(description_findings(reply, "REQUEST_CHANGES", []), [])
+
+    def test_a_nested_heading_inside_a_blocker_does_not_end_the_blocker_section(self):
+        nested_atx = (
+            f"{HEADED_BLOCKER}\n\n"
+            "   ### Evidence\n"
+            "   The Summary omits the new test module."
+        )
+        nested_setext = (
+            f"{HEADED_BLOCKER}\n\n"
+            "   Evidence\n"
+            "   --------\n"
+            "   The Summary omits the new test module."
+        )
+        for kind, blocker in (("atx", nested_atx), ("setext", nested_setext)):
+            with self.subTest(kind=kind):
+                self.assertEqual(
+                    description_findings(
+                        _headed_reply(f"{blocker}\n\n{HEADED_CODE}"),
+                        "REQUEST_CHANGES", []),
+                    [])
+                self.assertEqual(
+                    description_findings(
+                        _headed_reply(blocker), "REQUEST_CHANGES", []),
+                    [blocker])
+
+    def test_closing_hash_and_setext_headings_scope_the_blocker_section(self):
+        for heading, trailer in (
+                ("## Blocker ##", "## Notes (not blockers) ##"),
+                ("Blocker\n-------", "Further observations\n--------------------"),
+                ("Blockers\n========", "Additional context\n==================")):
+            with self.subTest(heading=heading):
+                reply = (
+                    "What I checked\n"
+                    "==============\n"
+                    "- Ran the focused test module.\n\n"
+                    f"{heading}\n"
+                    f"{HEADED_BLOCKER}\n\n"
+                    f"{trailer}\n"
+                    "- Everything else looks clean."
+                    f"{TAIL}"
+                )
+                self.assertEqual(
+                    description_findings(reply, "REQUEST_CHANGES", []),
+                    [HEADED_BLOCKER])
+
 
 HEADED_CODE = '2. [P1] path: "src/app.py" — load() drops the tab target.'
 HEADED_BLOCKER = (
