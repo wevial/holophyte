@@ -38,25 +38,18 @@ THREAD_SENT_WITH_OTHERS = (
 )
 
 
-def go_body(criterion, *, reproduce=False):
-    body = VALID_BODY.replace(
-        "- [ ] Given the thing, when it runs, then it works"
-        " (a test witnesses this)",
-        f"- [ ] {criterion}",
-    )
-    if reproduce:
-        body = body.replace(
-            "## In scope",
-            "## Reproduce\n\nRun the failing test.\n\n## In scope",
-        )
-    return body
-
-
 class GoSubtestProtectionTests(RetireFixture):
     def run_go_retire(self, criterion, review_note, work, *retire_turns,
                       reproduce=False, verify="true"):
-        task = dict(a_task(), verify=verify, criteria=[criterion],
-                    body=go_body(criterion, reproduce=reproduce))
+        body = VALID_BODY.replace(
+            "- [ ] Given the thing, when it runs, then it works"
+            " (a test witnesses this)",
+            f"- [ ] {criterion}")
+        if reproduce:
+            body = body.replace(
+                "## In scope",
+                "## Reproduce\n\nRun the failing test.\n\n## In scope")
+        task = dict(a_task(), verify=verify, criteria=[criterion], body=body)
         approval = Reply(
             "Reviewed the diff; no blockers.\n"
             f"CRITERION 1: met \u2014 {review_note}\n"
@@ -138,7 +131,6 @@ class GoSubtestProtectionTests(RetireFixture):
             '\tt.Run("Default", func(t *testing.T) {})\n'
             '}\n'
         )
-        verify = "test -f fixed.txt"
         _, result, protected = self.run_go_retire(
             "Given a sent thread, then the bug stays fixed.",
             "verified by running go test",
@@ -151,7 +143,7 @@ class GoSubtestProtectionTests(RetireFixture):
             ),
             Idle("every candidate passes the gate"),
             reproduce=True,
-            verify=verify,
+            verify="test -f fixed.txt",
         )
         self.assertEqual(protected[f"{SENT}::TestThreadSent"],
                          "held at the reproduction commit")

@@ -195,7 +195,7 @@ def _protect_go_subtests(wt, sha, by_file, reasons, cited_go, held_go,
         _, text = _tree(wt, sha, path)
         go_paths = _go_paths(text)
         matched = _matched_go_criteria(text, go_paths, criterion_targets)
-        parents = (set(cited_go.get(path, ()))
+        parents = (cited_go.get(path, set())
                    | {full for name in held_go.get(path, ())
                       for full, _ in go_paths.get(name, ())})
         for test, name in items:
@@ -222,10 +222,9 @@ def _matches_go_criterion(full, is_subtest, target):
 
 
 def _go_subtest_reason(entries, matched, parents):
-    for full, is_subtest in entries:
-        if any(_matches_go_criterion(full, is_subtest, target)
-               for target in matched):
-            return "named by a claimed criterion"
+    if any(_matches_go_criterion(full, is_subtest, target)
+           for full, is_subtest in entries for target in matched):
+        return "named by a claimed criterion"
     for parent in sorted(parents):
         if any(full.startswith(f"{parent}/") for full, _ in entries):
             return f"subtest of protected {parent}"
@@ -233,58 +232,47 @@ def _go_subtest_reason(entries, matched, parents):
 
 
 def _criterion_go_tests(conn, run_id, criteria):
-    targets = set()
-    for _, text in numbered(conn, run_id, criteria):
-        for match in _CRITERION_GO_TEST.finditer(text):
-            cleaned = match.group(1).rstrip("./")
-            if "/" in cleaned:
-                targets.add(cleaned)
-    return targets
-
-
-def _go_span_end(text, match):
-    if match[1] is not None:
-        return match[1], False, _closing(text, _go_body_open(text, match.end() - 1),
-                                         len(text), _GO_TOKEN, {"{": 1, "}": -1})
-    return match[2], True, _closing(text, text.find("(", match.start()),
-                                    len(text), _GO_TOKEN)
+    return {cleaned for _, text in numbered(conn, run_id, criteria)
+            for match in _CRITERION_GO_TEST.finditer(text)
+            if "/" in (cleaned := match.group(1).rstrip("./"))}
 
 
 def _go_paths(text):
     paths, stack = {}, []
     for match in _GO_NAMES.finditer(text):
-        if match[1] is None and match[2] is None:
+        if match[1] is not None:
+            name, is_subtest = match[1], False
+            end = _closing(text, _go_body_open(text, match.end() - 1),
+                           len(text), _GO_TOKEN, {"{": 1, "}": -1})
+        elif match[2] is not None:
+            name, is_subtest = match[2], True
+            end = _closing(text, text.find("(", match.start()),
+                           len(text), _GO_TOKEN)
+        else:
             continue
-        name, is_subtest, end = _go_span_end(text, match)
         while stack and stack[-1][1] <= match.start():
             stack.pop()
-        parts = (*(parent for parent, _ in stack), name)
-        full = "/".join(_go_key(part) for part in parts)
+        full = _go_key("/".join([*(parent for parent, _ in stack), name]))
         paths.setdefault(name, []).append((full, is_subtest))
         if end is not None:
             stack.append((name, end))
     return paths
 
 
-def _entry_refs(entry):
-    refs = [(path, name) for path, _, name
-            in test_references(entry.get("note") or "")]
-    for resolved in entry.get("resolved") or ():
-        path, *_, name = resolved["as"].split("::")
-        refs.append((path, name))
-    return refs
-
-
 def _cited(conn, run_id):
     if conn is None:
         return set(), {}
     events = store.run_reads.criteria_events(conn, [run_id])
-    entries = events[0].payload.get("criteria", []) if events else []
     cited, go_targets = set(), {}
-    for entry in entries:
+    for entry in (events[0].payload.get("criteria", []) if events else ()):
         if entry.get("status") != "met":
             continue
-        for path, name in _entry_refs(entry):
+        refs = [(path, name) for path, _, name
+                in test_references(entry.get("note") or "")]
+        for resolved in entry.get("resolved") or ():
+            path, *_, name = resolved["as"].split("::")
+            refs.append((path, name))
+        for path, name in refs:
             cited |= _cite_keys(path, name)
             if PurePosixPath(path).suffix == ".go":
                 go_targets.setdefault(path, set()).add(_go_key(name))
