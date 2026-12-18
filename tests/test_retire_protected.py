@@ -143,6 +143,109 @@ class GoSubtestProtectionTests(RetireFixture):
         self.assertIn(f"{SENT}::Linked", protected)
         self.assertEqual(result["candidates"], [f"{SENT}::TestExtra"])
 
+    def test_criterion_named_go_subtest_with_punctuation_protects_it(self):
+        punctuated = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\tt.Run("Default:linked", func(t *testing.T) {})\n'
+            '\tt.Run("Linked", func(t *testing.T) {})\n'
+            '}\n'
+            '\nfunc TestUnrelated(t *testing.T) {}\n'
+        )
+        fake, result, protected = self.run_go_retire(
+            "Given a sent thread, then the linked default holds"
+            " (TestThreadSent/Default:linked).",
+            "verified by running go test",
+            (Files("work", {SENT: punctuated}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::Default:linked", f"{SENT}::TestThreadSent"})
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::Linked", f"{SENT}::TestUnrelated"])
+        self.assertNotIn(f"{SENT}::Default:linked", fake.turns[-1].goal)
+
+    def test_cited_go_parent_protects_subtests_in_called_same_file_helper(self):
+        with_helpers = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\trunSent(t)\n'
+            '\t_ = "unusedHelper(t)"\n'
+            '}\n'
+            '\nfunc runSent(t *testing.T) {\n'
+            '\tt.Run("Default", func(t *testing.T) {})\n'
+            '\tt.Run("Group", runInner)\n'
+            '}\n'
+            '\nfunc runInner(t *testing.T) {\n'
+            '\tt.Run("Nested", func(t *testing.T) {})\n'
+            '}\n'
+            '\nfunc unusedHelper(t *testing.T) {\n'
+            '\tt.Run("HelperCase", func(t *testing.T) {})\n'
+            '}\n'
+            '\nfunc TestOther(t *testing.T) {\n'
+            '\totherHelper(t)\n'
+            '}\n'
+            '\nfunc otherHelper(t *testing.T) {\n'
+            '\tt.Run("OtherCase", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        fake, result, protected = self.run_go_retire(
+            "Given a sent thread, then default and nested modes hold.",
+            f"{SENT}::TestThreadSent covers Default and Group/Nested.",
+            (Files("work", {SENT: with_helpers}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestThreadSent", f"{SENT}::Default",
+            f"{SENT}::Group", f"{SENT}::Nested"})
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::HelperCase", f"{SENT}::OtherCase", f"{SENT}::TestOther"])
+        self.assertNotIn(f"{SENT}::Default", fake.turns[-1].goal)
+        self.assertNotIn(f"{SENT}::Nested", fake.turns[-1].goal)
+
+    def test_reproduction_held_base_go_parent_protects_later_subtest(self):
+        base = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\tt.Run("Base", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        repro = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\tt.Run("Base", func(t *testing.T) {})\n'
+            '\tt.Run("Default", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        fixed = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\tt.Run("Base", func(t *testing.T) {})\n'
+            '\tt.Run("Default", func(t *testing.T) {})\n'
+            '\tt.Run("Linked", func(t *testing.T) {})\n'
+            '}\n'
+            '\nfunc TestExtra(t *testing.T) {\n'
+            '\tt.Run("ExtraCase", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        self.on_main(SENT, base)
+        _, result, protected = self.run_go_retire(
+            "Given a sent thread, then the bug stays fixed.",
+            "verified by running go test",
+            (
+                Files("reproduce", {SENT: repro}),
+                Files("fix", {"fixed.txt": "fixed\n", SENT: fixed}),
+            ),
+            Idle("every candidate passes the gate"),
+            reproduce=True,
+            verify="test -f fixed.txt",
+        )
+        self.assertEqual(protected[f"{SENT}::Default"],
+                         "held at the reproduction commit")
+        self.assertIn(f"{SENT}::Linked", protected)
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::ExtraCase", f"{SENT}::TestExtra"])
+
 
 if __name__ == "__main__":
     unittest.main()
