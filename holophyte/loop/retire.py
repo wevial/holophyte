@@ -197,7 +197,7 @@ def _protect_go_subtests(wt, sha, added, reasons, cited_go, held_go,
         _, text = _tree(wt, sha, path)
         go_paths = _go_paths(text)
         matched = _matched_go_criteria(text, go_paths, criterion_targets)
-        parents = (set(cited_go.get(path, ())) | matched
+        parents = (set(cited_go.get(path, ()))
                    | {full for name in held_go.get(path, ())
                       for full, _ in go_paths.get(name, ())})
         for test, name in items:
@@ -289,16 +289,12 @@ def _cited(conn, run_id):
         for path, name in _entry_refs(entry):
             cited |= _cite_keys(path, name)
             if PurePosixPath(path).suffix == ".go":
-                go_targets.setdefault(path, set()).add(_go_full(name))
+                go_targets.setdefault(path, set()).add(_go_key(name))
     return cited, go_targets
 
 
 def _go_key(part):
     return re.sub(r"\s", "_", part)
-
-
-def _go_full(name):
-    return "/".join(_go_key(part) for part in name.split("/"))
 
 
 def _cite_keys(path, name):
