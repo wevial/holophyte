@@ -49,6 +49,47 @@ BLOCKER_START_RE = re.compile(
     r"|[(\[]?(?:\*\*|__|`)?path:\s*"
     r")", re.I)
 
+BARE_FILE_EXTENSIONS = frozenset({
+    ".py", ".pyi", ".pyx", ".pxd",
+    ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts",
+    ".vue", ".svelte", ".astro",
+    ".json", ".jsonc", ".json5", ".jsonl",
+    ".toml", ".yaml", ".yml", ".xml", ".ini", ".cfg", ".conf", ".properties",
+    ".hcl", ".tf", ".tfvars", ".nix", ".cue", ".kdl",
+    ".md", ".mdx", ".markdown", ".rst", ".txt", ".adoc", ".tex", ".csv", ".tsv",
+    ".html", ".htm", ".css", ".scss", ".sass", ".less", ".svg",
+    ".sh", ".bash", ".zsh", ".fish", ".ps1", ".bat",
+    ".sql", ".graphql", ".gql", ".proto", ".prisma",
+    ".rs", ".go", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx",
+    ".java", ".kt", ".kts", ".scala", ".groovy", ".gradle",
+    ".rb", ".php", ".pl", ".pm", ".lua", ".ex", ".exs", ".erl", ".hrl",
+    ".hs", ".ml", ".mli", ".cs", ".fs", ".fsx", ".swift", ".dart", ".zig",
+    ".nim", ".jl", ".clj", ".cljs", ".cljc", ".edn", ".el", ".scm", ".rkt",
+    ".lock", ".mod", ".sum", ".cmake", ".mk", ".bazel", ".bzl",
+    ".gemspec", ".podspec", ".csproj", ".fsproj", ".sln", ".cabal", ".sbt",
+    ".in", ".am", ".ac", ".m4", ".dockerfile",
+    ".ipynb", ".rmd", ".jinja", ".jinja2", ".j2", ".tmpl",
+    ".hbs", ".ejs", ".erb", ".pug", ".twig", ".njk",
+})
+
+BARE_FILE_TAIL_RE = re.compile(
+    r"^(?:$|[\s`*\"')\]:;,\u2013\u2014!?#]|_+(?!\w)|-(?!\w)|\.(?!\w))")
+
+SPECIAL_REPO_FILE_RE = re.compile(
+    r"(?:[\w.-]+/)*(?:"
+    r"(?:(?:GNU)?[Mm]akefile|Dockerfile|Containerfile)(?:\.[A-Za-z0-9._-]+)?"
+    r"|[Jj]ustfile|Gemfile|Rakefile|Procfile|Brewfile|Vagrantfile|Jenkinsfile"
+    r"|Caddyfile|Taskfile|Earthfile|Tiltfile|Snakefile|Podfile|Fastfile"
+    r"|Dangerfile|Guardfile|CMakeLists"
+    r"|CODEOWNERS|LICEN[CS]E|NOTICE|COPYING|AUTHORS|README|CHANGELOG"
+    r"|BUILD|WORKSPACE"
+    r"|\.(?:env(?:\.[A-Za-z0-9._-]+)?|editorconfig|flake8|gitattributes"
+    r"|gitmodules|gitkeep|git-blame-ignore-revs|mailmap|htaccess|htpasswd"
+    r"|nojekyll|clang-format|clang-tidy|tool-versions|profile|rspec"
+    r"|[a-z][a-z0-9_-]*ignore|[a-z][a-z0-9_-]{2,}rc|[a-z][a-z0-9_-]+-versions?)"
+    r"|[A-Za-z0-9_][A-Za-z0-9._-]+\.(?:c|h)"
+    r")(?::\d+|#L\d+)?")
+
 BLOCKER_TITLE_RE = re.compile(
     rf"{_TITLE_LEAD}(?:"
     r"(?:(?:review|open|remaining|description|code|blocking|other|additional)\s+)?"
@@ -179,6 +220,18 @@ def _heading(lines, flags, index, expanded, depth):
     return None
 
 
+def _is_bare_repo_file(name, tail):
+    if not BARE_FILE_TAIL_RE.match(tail):
+        return False
+    dot = name.rfind(".")
+    return dot > 0 and name[dot:].lower() in BARE_FILE_EXTENSIONS
+
+
+def _matches_special_repo_file(text):
+    match = SPECIAL_REPO_FILE_RE.match(text)
+    return bool(match and BARE_FILE_TAIL_RE.match(text[match.end():]))
+
+
 def _starts_blocker(expanded, depth):
     match = (None if THEMATIC_BREAK_RE.match(expanded)
              else LIST_MARKER_RE.match(expanded, depth))
@@ -186,15 +239,19 @@ def _starts_blocker(expanded, depth):
     if BLOCKER_START_RE.match(text):
         return True
     if link := MD_LINK_TARGET_RE.match(text.lstrip("*_")):
-        return FINDING_PATH_RE.search(link.group(1)) is not None
+        target = link.group(1)
+        return (FINDING_PATH_RE.search(target) is not None
+                or _matches_special_repo_file(target))
     unwrapped = text.lstrip("`*_\"'([")
     if path := FINDING_PATH_RE.match(unwrapped):
         tail = unwrapped[path.end():]
         if tail.startswith("("):
             return False
-        return ("/" in path.group(1) or path.group(2) is not None
-                or tail.startswith("#L"))
-    return False
+        if ("/" in path.group(1) or path.group(2) is not None
+                or tail.startswith("#L")
+                or _is_bare_repo_file(path.group(1), tail)):
+            return True
+    return _matches_special_repo_file(unwrapped)
 
 
 def _continues_item(lines, flags, index, expanded, depth, current, base, indent,

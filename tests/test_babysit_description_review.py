@@ -212,6 +212,36 @@ class DescriptionFindingsTests(unittest.TestCase):
                 self.assertIn(code, kept)
                 self.assertNotIn("PR description", kept)
 
+    def test_indented_bare_root_files_start_blockers_and_prose_stays_attached(self):
+        bare = '[P2] path: "PR description" — Update the summary.'
+        for code in (
+            "  - README.md documents the wrong command.",
+            "  - `factory.py` drops the flag.",
+            "  - Makefile fails on a clean checkout.",
+            "  - .gitignore hides the new fixture.",
+            "  - Dockerfile.dev installs test packages in release images.",
+        ):
+            with self.subTest(code=code):
+                reply = _headed_reply(f"{bare}\n{code}", "## Blockers")
+                self.assertEqual(
+                    description_findings(reply, "REQUEST_CHANGES", []), [])
+                kept, described = without_description(reply)
+                self.assertEqual(described, [bare])
+                self.assertIn(code, kept)
+                self.assertNotIn("PR description", kept)
+
+        prose = (
+            f"{bare}\n"
+            "  - e.g. the flag is set when the summary is empty.\n"
+            "  - account.verdict is not mentioned in the Changes table.\n"
+            "  - Notice that the Verification section lists an outdated command.\n"
+            "  - BUILD_DIR is misnamed in the Summary."
+        )
+        self.assertEqual(
+            description_findings(_headed_reply(prose, "## Blockers"),
+                                 "REQUEST_CHANGES", []),
+            [prose])
+
     def test_indented_headings_after_prose_still_scope_the_blocker_section(self):
         unlisted = (
             '[P2] path: "PR description" — The pull request description does not'
