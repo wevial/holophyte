@@ -246,6 +246,161 @@ class GoSubtestProtectionTests(RetireFixture):
         self.assertEqual(result["candidates"], [
             f"{SENT}::ExtraCase", f"{SENT}::TestExtra"])
 
+    def test_criterion_named_literal_child_under_computed_go_subtest_is_protected(self):
+        computed = (
+            'package triage\n\nimport "testing"\n\n'
+            'func TestTriage(t *testing.T) {\n'
+            '\tfor _, tool := range []string{"mark_read", "mark_unread"} {\n'
+            '\t\tt.Run(tool, func(t *testing.T) {\n'
+            '\t\t\tt.Run("missing-uid-mixed", func(t *testing.T) {})\n'
+            '\t\t\tt.Run("other-case", func(t *testing.T) {})\n'
+            '\t\t})\n'
+            '\t}\n'
+            '}\n'
+            '\nfunc TestUnrelated(t *testing.T) {}\n'
+        )
+        triage = "internal/triage_test.go"
+        fake, result, protected = self.run_go_retire(
+            "Given triage, then missing uids fail"
+            " (TestTriage/mark_read/missing-uid-mixed).",
+            "verified by running go test",
+            (Files("work", {triage: computed}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{triage}::TestTriage", f"{triage}::missing-uid-mixed"})
+        self.assertEqual(result["candidates"], [
+            f"{triage}::TestUnrelated", f"{triage}::other-case"])
+        self.assertNotIn(f"{triage}::missing-uid-mixed", fake.turns[-1].goal)
+        self.assertIn(f"{triage}::other-case", fake.turns[-1].goal)
+
+    def test_cited_go_parent_protects_subtests_in_table_driven_callbacks(self):
+        table_callbacks = (
+            'package sent\n\nimport "testing"\n\n'
+            'type row struct { name string; run func(*testing.T) }\n'
+            'var pkgCases = []row{{name: "pkg", run: runPkg}}\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\tcases := []row{{"first", runSent}, {name: "second", run: runLinked}}\n'
+            '\tfor _, tc := range cases { t.Run(tc.name, tc.run) }\n'
+            '\tfor _, tc := range pkgCases { t.Run(tc.name, tc.run) }\n'
+            '}\n'
+            'func runSent(t *testing.T) { t.Run("Nested", func(t *testing.T) {}) }\n'
+            'func runLinked(t *testing.T) {\n'
+            '\tt.Run("LinkedNested", func(t *testing.T) {})\n'
+            '}\n'
+            'func runPkg(t *testing.T) { t.Run("PkgNested", func(t *testing.T) {}) }\n'
+            'func unusedRun(t *testing.T) {\n'
+            '\tt.Run("UnusedCase", func(t *testing.T) {})\n'
+            '}\n'
+            'func TestOther(t *testing.T) {\n'
+            '\tfor _, tc := range []row{{name: "other", run: otherRun}} {\n'
+            '\t\tt.Run(tc.name, tc.run)\n'
+            '\t}\n'
+            '}\n'
+            'func otherRun(t *testing.T) {\n'
+            '\tt.Run("OtherCase", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        fake, result, protected = self.run_go_retire(
+            "Given a sent thread, then table-driven callbacks hold.",
+            f"{SENT}::TestThreadSent covers the table-driven subtests.",
+            (Files("work", {SENT: table_callbacks}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestThreadSent", f"{SENT}::Nested",
+            f"{SENT}::LinkedNested", f"{SENT}::PkgNested"})
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::OtherCase", f"{SENT}::TestOther", f"{SENT}::UnusedCase"])
+        self.assertNotIn(f"{SENT}::Nested", fake.turns[-1].goal)
+        self.assertIn(f"{SENT}::UnusedCase", fake.turns[-1].goal)
+
+    def test_method_resolution_does_not_conflate_t_run_with_same_file_run_method(self):
+        suites = (
+            'package sent\n\nimport "testing"\n\n'
+            'type integrationSuite struct{}\n\n'
+            'func (s *integrationSuite) Run(t *testing.T) {\n'
+            '\tt.Run("IntegrationCase", func(t *testing.T) {})\n'
+            '}\n\n'
+            'type sentSuite struct{}\n\n'
+            'func (s *sentSuite) Run(t *testing.T) {\n'
+            '\tt.Run("SentSuiteCase", func(t *testing.T) {})\n'
+            '}\n\n'
+            'func TestIntegration(t *testing.T) {\n'
+            '\t(&integrationSuite{}).Run(t)\n'
+            '}\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\tt.Run("Default", func(t *testing.T) {})\n'
+            '}\n\n'
+            'func TestSentSuite(t *testing.T) {\n'
+            '\ts := &sentSuite{}\n'
+            '\ts.Run(t)\n'
+            '}\n'
+        )
+        fake, result, protected = self.run_go_retire(
+            "Given a sent thread, then default holds (TestThreadSent/Default).",
+            "verified by running go test",
+            (Files("work", {SENT: suites}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestThreadSent", f"{SENT}::Default"})
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::IntegrationCase", f"{SENT}::SentSuiteCase",
+            f"{SENT}::TestIntegration", f"{SENT}::TestSentSuite"])
+        self.assertIn(f"{SENT}::IntegrationCase", fake.turns[-1].goal)
+
+    def test_cited_go_parent_protects_only_matching_receiver_method_subtests(self):
+        suites = (
+            'package sent\n\nimport "testing"\n\n'
+            'type integrationSuite struct{}\n\n'
+            'func (s *integrationSuite) Run(t *testing.T) {\n'
+            '\tt.Run("IntegrationCase", func(t *testing.T) {})\n'
+            '}\n\n'
+            'type sentSuite struct{}\n\n'
+            'func (s *sentSuite) Run(t *testing.T) {\n'
+            '\tt.Run("SentSuiteCase", func(t *testing.T) {})\n'
+            '}\n\n'
+            'func TestIntegration(t *testing.T) {\n'
+            '\t(&integrationSuite{}).Run(t)\n'
+            '}\n\n'
+            'func TestSentSuite(t *testing.T) {\n'
+            '\ts := &sentSuite{}\n'
+            '\ts.Run(t)\n'
+            '}\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given an integration run, then suite cases hold.",
+            f"{SENT}::TestIntegration covers IntegrationCase.",
+            (Files("work", {SENT: suites}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestIntegration", f"{SENT}::IntegrationCase"})
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::SentSuiteCase", f"{SENT}::TestSentSuite"])
+
+    def test_criterion_named_go_subtest_with_escaped_quotes_protects_it(self):
+        escaped = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\tt.Run("contains \\"quote\\"", func(t *testing.T) {})\n'
+            '\tt.Run("Other", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        fake, result, protected = self.run_go_retire(
+            'Given quoted subtests, then escaping holds'
+            ' (TestThreadSent/contains_"quote").',
+            "verified by running go test",
+            (Files("work", {SENT: escaped}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestThreadSent", f'{SENT}::contains \\"quote\\"'})
+        self.assertEqual(result["candidates"], [f"{SENT}::Other"])
+        self.assertNotIn(f'{SENT}::contains \\"quote\\"', fake.turns[-1].goal)
+        self.assertNotIn(f"{SENT}::TestThreadSent", fake.turns[-1].goal)
+
 
 if __name__ == "__main__":
     unittest.main()

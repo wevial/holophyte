@@ -16,6 +16,14 @@ from holophyte.agents.review_workspace import review_base
 from holophyte.config.config_tables import trim_config
 from holophyte.loop.gates import sh
 from holophyte.loop.implement import OUTPUT_TAIL, _commands_brief, run_cap_reason
+from holophyte.loop.retire_go import (
+    _closing,
+    _go_body_open,
+    criterion_go_tests,
+    go_key,
+    go_unescape,
+    protect_go_subtests,
+)
 from holophyte.loop.steering import adopted_verify
 from holophyte.loop.test_removal import _changed_pairs, removed_outside_scope
 from holophyte.loop.trim import (
@@ -31,12 +39,10 @@ from holophyte.loop.trim import (
 )
 from holophyte.redact import known_secrets, redact_prose
 from holophyte.redact import safe_print as print
-from holophyte.review.criterion_ids import numbered
 from holophyte.review.reply_parsing import (
     _GO_NAMES,
     _GO_TOKEN,
     _JS_TITLE,
-    _scan_go_subtest,
     test_references,
 )
 from holophyte.stages import checks, record
@@ -50,17 +56,6 @@ QUIET_TOKENS = {tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT
                 tokenize.DEDENT, tokenize.ENDMARKER}
 SKIPPED = re.compile(r"'(?:[^'\\\n]|\\.)*'|\"(?:[^\"\\\n]|\\.)*\""
                      r"|`(?:[^`\\]|\\.)*`|//[^\n]*|/\*.*?\*/", re.S)
-_BRACKETS = {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}
-_CRITERION_GO_START = re.compile(r"(?<![\w/.-])Test\w*/")
-_GO_TRAILING_PUNCT = ".,;:!?)]}'\"*`/"
-_GO_FUNC = re.compile(
-    r"\bfunc(?:\s*(?P<recv>\([^)]*\))\s+|\s+)(?P<name>[A-Za-z_]\w*)"
-    r"\s*(?P<open>[\[(])"
-    r"|" + _GO_TOKEN.pattern, re.S)
-_GO_CALL = re.compile(
-    r"(?P<dot>\.)?(?P<name>[A-Za-z_]\w*)\s*"
-    r"(?:(?:\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*)?(?P<paren>\()|(?=[,)]))"
-    r"|" + _GO_TOKEN.pattern, re.S)
 TEST_VALUE_GATE = """\
 **The test-value gate.** Before adding a test, answer four questions: what
 behavior, invariant or contract does it protect? What credible regression
@@ -183,255 +178,24 @@ def _protected(conn, run_id, wt, sha, criteria, added):
     if go_by_file:
         held_go = ({path: set(held_ids[path]) for path in go_by_file}
                    if held else {})
-        _protect_go_subtests(wt, sha, go_by_file, reasons, cited_go, held_go,
-                             _criterion_go_tests(conn, run_id, criteria))
+        protect_go_subtests(wt, sha, go_by_file, reasons, cited_go, held_go,
+                            criterion_go_tests(conn, run_id, criteria), _tree)
     return reasons
 
 
 def _direct_protection(path, name, files, cited, witnessed, in_held):
     if path in files:
         return "in a criterion-named file"
-    if _cite_keys(path, name) & cited:
+    keys = _cite_keys(path, name)
+    if PurePosixPath(path).suffix == ".go":
+        keys |= _cite_keys(path, go_unescape(name))
+    if keys & cited:
         return "cited by the approving review"
     if path in witnessed:
         return "in a story witness file"
     if in_held:
         return "held at the reproduction commit"
     return None
-
-
-def _protect_go_subtests(wt, sha, by_file, reasons, cited_go, held_go,
-                         criterion_targets):
-    for path, items in by_file.items():
-        _, text = _tree(wt, sha, path)
-        go_paths = _go_paths(text)
-        matched = _matched_go_criteria(text, go_paths, criterion_targets)
-        parents = (cited_go.get(path, set())
-                   | {full for name in held_go.get(path, ())
-                      for full, _ in go_paths.get(name, ())})
-        for test, name in items:
-            if why := _go_subtest_reason(go_paths.get(name, ()), matched,
-                                         parents):
-                reasons[test] = why
-
-
-def _resolves_go_target(text, all_fulls, target):
-    return (any(full == target or full.startswith(f"{target}/")
-                for full in all_fulls)
-            or _scan_go_subtest(text, target) is None)
-
-
-def _matched_go_criteria(text, go_paths, target_groups):
-    all_fulls = {full for entries in go_paths.values() for full, _ in entries}
-    matched = set()
-    for group in target_groups:
-        found = next((target for target in group
-                      if _resolves_go_target(text, all_fulls, target)), None)
-        if found is not None:
-            matched.add(found)
-    return matched
-
-
-def _matches_go_criterion(full, is_subtest, target):
-    return (full == target or full.startswith(f"{target}/")
-            or target.startswith(f"{full}/")
-            or (is_subtest and "/" not in full
-                and full in target.split("/")[1:]))
-
-
-def _go_subtest_reason(entries, matched, parents):
-    if any(_matches_go_criterion(full, is_subtest, target)
-           for full, is_subtest in entries for target in matched):
-        return "named by a claimed criterion"
-    for parent in sorted(parents):
-        if any(full.startswith(f"{parent}/") for full, _ in entries):
-            return f"subtest of protected {parent}"
-    return None
-
-
-def _criterion_go_tests(conn, run_id, criteria):
-    return [group for _, text in numbered(conn, run_id, criteria)
-            for group in _criterion_go_mentions(text)]
-
-
-def _criterion_go_mentions(text):
-    starts = [match.start() for match in _CRITERION_GO_START.finditer(text)]
-    groups = []
-    for index, start in enumerate(starts):
-        end = _go_mention_end(text, start)
-        raws = [raw for raw in (
-            _quoted_go_mention(text, start),
-            text[start:end],
-            text[start:starts[index + 1]]
-            if index + 1 < len(starts) and starts[index + 1] < end else None,
-        ) if raw]
-        group = tuple(dict.fromkeys(
-            target for raw in raws for target in _trimmed_go_targets(raw)))
-        if group:
-            groups.append(group)
-    return groups
-
-
-def _go_mention_end(text, start):
-    match = re.search(r"\s", text[start:])
-    return start + match.start() if match else len(text)
-
-
-def _quoted_go_mention(text, start):
-    if start == 0 or text[start - 1] not in "`\"'":
-        return None
-    quote = text[start - 1]
-    close = text.find(quote, start)
-    return None if close == -1 or "\n" in text[start:close] else text[start:close]
-
-
-def _trimmed_go_targets(raw):
-    targets, current = [], _go_key(raw)
-    while "/" in current:
-        if current.partition("/")[2]:
-            targets.append(current)
-        if current[-1] not in _GO_TRAILING_PUNCT:
-            break
-        current = current[:-1]
-    return targets
-
-
-def _go_paths(text):
-    funcs = _go_functions(text)
-    subtests = [_go_body_subtests(text, body_open, body_end)
-                for _, _, body_open, body_end in funcs]
-    free_funcs, methods = _go_func_index(funcs)
-    edges = [_go_body_calls(text, body_open, body_end, subtests[i],
-                            free_funcs, methods, i)
-             for i, (_, _, body_open, body_end) in enumerate(funcs)]
-    paths, reached = {}, set()
-    for i, (name, is_method, _, _) in enumerate(funcs):
-        if not is_method and name.startswith("Test"):
-            _add_go_path(paths, name, (_go_key(name), False))
-            _walk_go_paths(i, (name,), {i}, set(), subtests, edges, paths,
-                           reached)
-    for i, items in enumerate(subtests):
-        if i not in reached:
-            for name, rel, _, _ in items:
-                _add_go_path(paths, name, (_go_key("/".join(rel)), True))
-    _add_orphan_go_runs(text, funcs, paths)
-    return paths
-
-
-def _go_func_index(funcs):
-    free_funcs, methods = {}, {}
-    for i, (name, is_method, _, _) in enumerate(funcs):
-        if is_method:
-            methods.setdefault(name, []).append(i)
-        else:
-            free_funcs[name] = i
-    return free_funcs, methods
-
-
-def _go_functions(text):
-    funcs, prev_end = [], 0
-    for match in _GO_FUNC.finditer(text):
-        name = match.group("name")
-        if name is None or name == "func" or match.start() < prev_end:
-            continue
-        paren = _go_params_open(text, match.end() - 1, match.group("open"))
-        body_open = _go_body_open(text, paren) if paren >= 0 else -1
-        body_end = (_closing(text, body_open, len(text), _GO_TOKEN,
-                             {"{": 1, "}": -1})
-                    if body_open >= 0 else None)
-        if body_end is not None:
-            funcs.append((name, match.group("recv") is not None,
-                          body_open, body_end))
-            prev_end = body_end + 1
-    return funcs
-
-
-def _go_params_open(text, pos, opener):
-    if opener == "(":
-        return pos
-    end = _closing(text, pos, len(text), _GO_TOKEN, {"[": 1, "]": -1})
-    if end is None:
-        return -1
-    i = end + 1
-    while i < len(text) and text[i] in " \t\r\n":
-        i += 1
-    return i if i < len(text) and text[i] == "(" else -1
-
-
-def _go_body_subtests(text, start, end):
-    subtests, stack = [], []
-    for match in _GO_NAMES.finditer(text, start, end):
-        if match[2] is None:
-            continue
-        name = match[2]
-        run_end = _closing(text, text.find("(", match.start()), end + 1,
-                           _GO_TOKEN)
-        while stack and stack[-1][1] <= match.start():
-            stack.pop()
-        rel = tuple(parent for parent, _ in stack) + (name,)
-        subtests.append((name, rel, match.start(),
-                         match.start() if run_end is None else run_end))
-        if run_end is not None:
-            stack.append((name, run_end))
-    return subtests
-
-
-def _go_body_calls(text, start, end, subtests, free_funcs, methods, self_idx):
-    edges = []
-    for match in _GO_CALL.finditer(text, start + 1, end):
-        callees = _go_call_targets(text, match, free_funcs, methods)
-        if not callees:
-            continue
-        prefix = next((rel for _, rel, run_start, run_end in reversed(subtests)
-                       if run_start <= match.start() <= run_end), ())
-        edges.extend((prefix, idx) for idx in callees if idx != self_idx)
-    return list(dict.fromkeys(edges))
-
-
-def _go_call_targets(text, match, free_funcs, methods):
-    name = match.group("name")
-    if name is None:
-        return ()
-    dot = match.group("dot")
-    if (match.group("paren") is None and dot is None
-            and not _after_arg_open(text, match.start())):
-        return ()
-    if dot is not None:
-        return methods.get(name, ())
-    return (free_funcs[name],) if name in free_funcs else ()
-
-
-def _after_arg_open(text, pos):
-    before = text[:pos].rstrip(" \t\r\n")
-    return bool(before) and before[-1] in "(,"
-
-
-def _walk_go_paths(idx, prefix, stack, seen, subtests, edges, paths, reached):
-    state = (idx, prefix)
-    if state in seen:
-        return
-    seen.add(state)
-    reached.add(idx)
-    for name, rel, _, _ in subtests[idx]:
-        _add_go_path(paths, name, (_go_key("/".join(prefix + rel)), True))
-    for call_prefix, callee in edges[idx]:
-        if callee not in stack:
-            _walk_go_paths(callee, prefix + call_prefix, stack | {callee},
-                           seen, subtests, edges, paths, reached)
-
-
-def _add_orphan_go_runs(text, funcs, paths):
-    spans = [(body_open, body_end) for _, _, body_open, body_end in funcs]
-    for match in _GO_NAMES.finditer(text):
-        if match[2] is not None and not any(a <= match.start() <= b
-                                            for a, b in spans):
-            _add_go_path(paths, match[2], (_go_key(match[2]), True))
-
-
-def _add_go_path(paths, name, entry):
-    entries = paths.setdefault(name, [])
-    if entry not in entries:
-        entries.append(entry)
 
 
 def _cited(conn, run_id):
@@ -450,18 +214,14 @@ def _cited(conn, run_id):
         for path, name in refs:
             cited |= _cite_keys(path, name)
             if PurePosixPath(path).suffix == ".go":
-                go_targets.setdefault(path, set()).add(_go_key(name))
+                go_targets.setdefault(path, set()).add(go_key(name))
     return cited, go_targets
-
-
-def _go_key(part):
-    return re.sub(r"\s", "_", part)
 
 
 def _cite_keys(path, name):
     if PurePosixPath(path).suffix != ".go":
         return {f"{path}::{name}"}
-    return {f"{path}::{_go_key(part)}" for part in name.split("/")}
+    return {f"{path}::{go_key(part)}" for part in name.split("/")}
 
 
 def _story_files(conn, run_id):
@@ -806,24 +566,6 @@ def _declaration_spans(text, suffix):
     return spans
 
 
-def _go_body_open(text, paren):
-    end = _closing(text, paren, len(text), _GO_TOKEN)
-    if end is None:
-        return -1
-    i, depth = end + 1, 0
-    while i < len(text):
-        skip = _GO_TOKEN.match(text, i)
-        if skip:
-            i = skip.end()
-            continue
-        char = text[i]
-        if depth == 0 and char in "{\n":
-            return i if char == "{" else -1
-        depth += {"(": 1, ")": -1}.get(char, 0)
-        i += 1
-    return -1
-
-
 def _declarations(text, suffix):
     if suffix == ".go":
         return [(match, match[1] if match[1] is not None else match[2],
@@ -834,20 +576,6 @@ def _declarations(text, suffix):
         return []
     return [(match, match[2] if match[2] is not None else match[3], "(")
             for match in _JS_TITLE.finditer(text)]
-
-
-def _closing(text, i, bound, skipped, deltas=_BRACKETS):
-    depth = 0
-    while 0 <= i < bound:
-        skip = skipped.match(text, i)
-        if skip:
-            i = skip.end()
-            continue
-        depth += deltas.get(text[i], 0)
-        if depth == 0:
-            return i
-        i += 1
-    return None
 
 
 def _head(wt):

@@ -685,6 +685,9 @@ Each module, one line:
   and the merge gate: one turn deleting run-added tests that fail the
   test-value gate, its commit kept only while scope, verify and the
   net-test-removal guard hold.
+- `holophyte/loop/retire_go.py` — Go subtest protection for the retire pass:
+  same-file subtest and callback path resolution, receiver-aware method lookup,
+  and pathless `TestParent/Subtest` criterion matching.
 - `holophyte/loop/shadow.py` — `run_shadow`: one shadow implementation of a
   run's ticket by `[agents.implementer_shadow]` in its own worktree, recorded
   as a `shadow_result` event.

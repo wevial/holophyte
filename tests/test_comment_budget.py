@@ -218,6 +218,7 @@ PINNED = {
     "holophyte/loop/stuck_review.py": 8,
     "holophyte/loop/witness_turns.py": 3,
     "holophyte/loop/retire.py": 1,
+    "holophyte/loop/retire_go.py": 1,
     "holophyte/loop/trim.py": 3,
     "holophyte/loop/trim_brief.py": 0,
     "holophyte/loop/test_removal.py": 2,
