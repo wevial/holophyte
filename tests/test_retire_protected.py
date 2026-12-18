@@ -70,11 +70,9 @@ class GoSubtestProtectionTests(RetireFixture):
         )
         self.assertEqual(fake.roles, ["implement", "review"])
         self.assertEqual(result["candidates"], [])
-        self.assertIn(f"{SENT}::TestThreadSent", protected)
-        self.assertIn(f"{SENT}::Default", protected)
-        self.assertIn(f"{SENT}::Linked", protected)
-        self.assertTrue(protected[f"{SENT}::Default"])
-        self.assertTrue(protected[f"{SENT}::Linked"])
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestThreadSent", f"{SENT}::Default", f"{SENT}::Linked"})
+        self.assertTrue(all(protected.values()))
 
     def test_cited_go_parent_does_not_protect_sibling_tests_or_helper_runs(self):
         fake, result, protected = self.run_go_retire(
@@ -85,13 +83,8 @@ class GoSubtestProtectionTests(RetireFixture):
         )
         self.assertIn(f"{SENT}::Default", protected)
         self.assertIn(f"{SENT}::Linked", protected)
-        self.assertNotIn(f"{SENT}::Default", result["candidates"])
-        self.assertNotIn(f"{SENT}::Linked", result["candidates"])
         self.assertEqual(result["candidates"], [
-            f"{SENT}::HelperCase",
-            f"{SENT}::Noise",
-            f"{SENT}::TestOther",
-        ])
+            f"{SENT}::HelperCase", f"{SENT}::Noise", f"{SENT}::TestOther"])
         self.assertNotIn(f"{SENT}::Default", fake.turns[-1].goal)
         self.assertNotIn(f"{SENT}::Linked", fake.turns[-1].goal)
         self.assertIn(f"{SENT}::TestOther", fake.turns[-1].goal)
@@ -113,14 +106,12 @@ class GoSubtestProtectionTests(RetireFixture):
             }),),
             Idle("every candidate passes the gate"),
         )
-        self.assertIn(f"{SENT}::Default", protected)
-        self.assertIn(f"{SENT}::TestThreadSent", protected)
+        self.assertEqual(set(protected), {
+            f"{SENT}::Default", f"{SENT}::TestThreadSent"})
         self.assertTrue(protected[f"{SENT}::Default"])
-        self.assertNotIn(f"{SENT}::Default", result["candidates"])
-        self.assertNotIn(f"{SENT}::TestThreadSent", result["candidates"])
-        self.assertIn(f"{SENT}::TestUnrelated", result["candidates"])
-        self.assertIn(f"{SENT}::Linked", result["candidates"])
-        self.assertIn("tests/other_test.go::Default", result["candidates"])
+        self.assertEqual(result["candidates"], [
+            "tests/other_test.go::Default", "tests/other_test.go::TestOtherPkg",
+            f"{SENT}::Linked", f"{SENT}::TestUnrelated"])
         self.assertIn(f"{SENT}::TestUnrelated", fake.turns[-1].goal)
         self.assertNotIn(f"{SENT}::Default", fake.turns[-1].goal)
 
