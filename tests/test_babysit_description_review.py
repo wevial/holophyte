@@ -162,6 +162,44 @@ class DescriptionFindingsTests(unittest.TestCase):
         self.assertNotIn("PR description", kept)
         self.assertNotIn("(a) The Summary", kept)
 
+    def test_without_description_keeps_identical_lines_in_code_blockers(self):
+        desc = (
+            '1. [P2] path: "PR description" — Example snippet is stale:\n'
+            "   ```python\n"
+            "   run()\n"
+            "   ```"
+        )
+        code = (
+            '2. [P1] path: "src/app.py" — load() fails on empty input:\n'
+            "   ```python\n"
+            "   run()\n"
+            "   ```\n"
+            "   Guard empty input before calling run()."
+        )
+        kept, described = without_description(_headed_reply(f"{desc}\n{code}"))
+        self.assertEqual(described, [desc])
+        self.assertIn(code, kept)
+        self.assertNotIn("Example snippet is stale", kept)
+
+    def test_an_unlisted_description_blocker_keeps_its_indented_sub_bullets(self):
+        unlisted = (
+            '[P2] path: "PR description" — The pull request description does not'
+            " match the diff:\n"
+            "  - (a) The Summary omits `tests/test_babysit_description_review.py`.\n"
+            "  - (b) The Verification section lists an outdated command."
+        )
+        self.assertEqual(
+            description_findings(_headed_reply(unlisted), "REQUEST_CHANGES", []),
+            [unlisted])
+        for code in ('[P1] path: "src/app.py" — load() drops the tab target.',
+                     '- [P1] path: "src/app.py" — load() drops the tab target.'):
+            with self.subTest(code=code):
+                self.assertEqual(
+                    description_findings(
+                        _headed_reply(f"{unlisted}\n{code}"),
+                        "REQUEST_CHANGES", []),
+                    [])
+
     def test_a_sibling_code_blocker_indented_less_than_content_is_not_absorbed(self):
         reply = _headed_reply(f"{HEADED_BLOCKER}\n  {HEADED_CODE}")
         self.assertEqual(description_findings(reply, "REQUEST_CHANGES", []), [])

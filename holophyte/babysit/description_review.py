@@ -7,10 +7,10 @@ from holophyte.review.briefs import main_merge_base
 from holophyte.review.json_reply import TARGET_FIELD, finding_line
 from holophyte.review.reply_parsing import (
     FINDING_CATEGORIES,
+    REFUTED_SECTION_RE,
     SCOPE_LINE_RE,
     closed_fence_flags,
-    without_criteria,
-    without_refuted,
+    criterion_accounts,
 )
 from holophyte.review.round_account import recorded_account
 
@@ -86,11 +86,15 @@ def round_description_findings(conn, run_id, outcome):
 
 
 def without_description(verdict):
-    described = [item for item in _blocker_items(verdict)
-                 if DESCRIPTION_SUBJECT_RE.match(item)]
-    dropped = {line.strip() for item in described for line in item.splitlines()
-               if line.strip()}
-    kept = [line for line in verdict.splitlines() if line.strip() not in dropped]
+    raw_lines = verdict.splitlines()
+    lines = _masked_lines(raw_lines)
+    described, dropped = [], set()
+    for text, indices in _blocker_entries(lines):
+        if DESCRIPTION_SUBJECT_RE.match(text):
+            described.append(text)
+            dropped.update(i for i in indices
+                           if lines[i] or not raw_lines[i].strip())
+    kept = [line for index, line in enumerate(raw_lines) if index not in dropped]
     return "\n".join(kept), described
 
 
@@ -167,6 +171,16 @@ def _continues_item(current, fenced, indent, depth):
     return bool(current) and (fenced or indent is not None and depth >= indent)
 
 
+def _item_content_indent(expanded, depth):
+    content = _list_content_indent(expanded, depth)
+    return depth + 1 if content is None else content
+
+
+def _item_entry(current):
+    return ("\n".join(text for _, text in current),
+            tuple(index for index, _ in current))
+
+
 def _collect_section(lines, flags, index):
     items, current, blanks, base, indent = [], [], [], 0, None
     while index < len(lines):
@@ -175,33 +189,32 @@ def _collect_section(lines, flags, index):
         depth = len(expanded) - len(expanded.lstrip(" "))
         if not line.strip():
             if current:
-                blanks.append("")
+                blanks.append((index, ""))
             index += 1
             continue
         if _continues_item(current, fenced, indent, depth):
             current.extend(blanks)
             blanks.clear()
-            current.append(expanded[min(base, depth):].rstrip())
+            current.append((index, expanded[min(base, depth):].rstrip()))
             index += 1
             continue
         if not fenced and _heading(lines, flags, index, expanded, depth):
             break
         if current:
-            items.append("\n".join(current))
+            items.append(_item_entry(current))
             current, blanks, indent = [], [], None
         if not fenced and THEMATIC_BREAK_RE.match(expanded):
             index += 1
             continue
-        current, base = [line.strip()], depth
-        indent = None if fenced else _list_content_indent(expanded, depth)
+        current, base = [(index, line.strip())], depth
+        indent = None if fenced else _item_content_indent(expanded, depth)
         index += 1
     if current:
-        items.append("\n".join(current))
+        items.append(_item_entry(current))
     return items, index
 
 
-def _headed_blocker_items(reply):
-    lines = reply.splitlines()
+def _headed_blocker_entries(lines):
     flags = closed_fence_flags(lines)
     items, found, index = [], False, 0
     while index < len(lines):
@@ -220,14 +233,36 @@ def _headed_blocker_items(reply):
     return items if found else None
 
 
-def _blocker_items(verdict):
-    reply = without_criteria(without_refuted(verdict))
+def _blank_match(match):
+    return "\n" * match.group(0).count("\n")
+
+
+def _masked_lines(raw_lines):
+    if not raw_lines:
+        return []
+    text = "\n".join(raw_lines)
+    text = REFUTED_SECTION_RE.sub(_blank_match, text)
+    kept, offset = [], 0
+    for match in criterion_accounts(text):
+        kept.append(text[offset:match.start()])
+        kept.append(_blank_match(match))
+        offset = match.end()
+    text = "".join(kept) + text[offset:]
     for pattern in (SCOPE_LINE_RE, VERDICT_LINE_RE):
-        reply = pattern.sub("", reply)
-    if (items := _headed_blocker_items(reply)) is not None:
-        return items
-    reply = HEADING_RE.sub("", reply)
-    return [line.strip() for line in reply.splitlines() if line.strip()]
+        text = pattern.sub(_blank_match, text)
+    return text.split("\n")
+
+
+def _blocker_entries(lines):
+    if (entries := _headed_blocker_entries(lines)) is not None:
+        return entries
+    return [(line.strip(), (index,)) for index, line in enumerate(lines)
+            if line.strip() and not HEADING_RE.fullmatch(line)]
+
+
+def _blocker_items(verdict):
+    return [text for text, _ in _blocker_entries(
+        _masked_lines(verdict.splitlines()))]
 
 
 def rewrite_description(project, conn, run_id, provider, task_id, branch, wt,
