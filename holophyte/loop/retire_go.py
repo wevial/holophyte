@@ -1,6 +1,25 @@
 """Go subtest protection for the retire pass."""
 import re
+from typing import NamedTuple
 
+from holophyte.loop.retire_go_types import (
+    _BRACKETS,
+    _assign_pairs,
+    _closing_masked,
+    _go_assignments,
+    _go_func_env,
+    _go_recv_type,
+    _go_struct_info,
+    _go_var_block_types,
+    _go_var_types,
+    _GoEnv,
+    _ident_back,
+    _lookup_embedded,
+    _matching_open,
+    _skip_ws_back,
+    _skip_ws_fwd,
+    _split_top_spans,
+)
 from holophyte.review.criterion_ids import numbered
 from holophyte.review.reply_parsing import (
     _GO_NAMES,
@@ -8,7 +27,6 @@ from holophyte.review.reply_parsing import (
     _scan_go_subtest,
 )
 
-_BRACKETS = {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}
 _CRITERION_GO_START = re.compile(r"(?<![\w/.-])Test\w*/")
 _GO_TRAILING_PUNCT = ".,;:!?)]}'\"*`/"
 _GO_ESC = re.compile(
@@ -23,14 +41,22 @@ _GO_FUNC = re.compile(
 _GO_RECV = re.compile(
     r"^\(\s*(?:(?P<var>[A-Za-z_]\w*)\s+)?\*?\s*(?P<type>[A-Za-z_]\w*)"
     r"(?:\[[^\]]*\])?\s*\)$")
-_GO_RUN = re.compile(
-    r"(?P<dot>\.)Run\s*\((?:\s*\"(?P<lit>(?:[^\"\\\n]|\\.)*)\")?"
-    r"|" + _GO_TOKEN.pattern, re.S)
+_GO_RUN = re.compile(r"\.Run\s*\(")
+_GO_DQ_LIT = re.compile(r'^"((?:[^"\\\n]|\\.)*)"$')
+_GO_RAW_LIT = re.compile(r"^`([^`]*)`$")
+_GO_LEAD_DQ = re.compile(r'^"((?:[^"\\\n]|\\.)*)"')
 _GO_REF = re.compile(r"(?P<dot>\.)?(?P<name>[A-Za-z_]\w*)")
-_GO_VAR_DECL = re.compile(
-    r"\b(?:var\s+(?P<vname>[A-Za-z_]\w*)\s+(?:\*|\[\])*\s*(?P<vtype>[A-Za-z_]\w*)"
-    r"|(?P<lhs>[A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*"
-    r"(?P<op>:=|(?<![=!<>])=(?!=))\s*(?P<rhs>[^\n;]+))")
+
+
+class _GoNode(NamedTuple):
+    name: str | None
+    recv: str | None
+    paren: int
+    params_end: int
+    body_open: int
+    body_end: int
+    parent_env: _GoEnv | None = None
+    parent_callees: dict | None = None
 
 
 def go_key(part):
@@ -97,7 +123,7 @@ def _go_body_open(text, paren):
             i = skip.end()
             continue
         char = text[i]
-        if depth == 0 and char in "{\n":
+        if depth == 0 and char in "{});,\n":
             return i if char == "{" else -1
         depth += {"(": 1, ")": -1}.get(char, 0)
         i += 1
@@ -114,10 +140,6 @@ def _pat_exact(pat, tgt, *, multi=True):
         return bool(tgt) and _pat_exact(pat[1:], tgt[1:], multi=False)
     return any(_pat_exact(pat[1:], tgt[k:], multi=True)
                for k in range(1, len(tgt) + 1))
-
-
-def _pat_prefix_matches(pat, tgt, k):
-    return _pat_exact(pat[:k], tgt, multi=pat[k - 1] is not None)
 
 
 def _resolves_go_target(text, all_entries, target):
@@ -144,7 +166,7 @@ def _matches_go_criterion(pat, rooted, tgt):
         return len(tgt) > 1 and any(
             _pat_exact(pat, tgt[i:j])
             for i in range(1, len(tgt)) for j in range(i + 1, len(tgt) + 1))
-    return (any(_pat_prefix_matches(pat, tgt, k)
+    return (any(_pat_exact(pat[:k], tgt, multi=pat[k - 1] is not None)
                 for k in range(1, len(pat) + 1))
             or any(_pat_exact(pat, tgt[:k], multi=pat[-1] is not None)
                    for k in range(1, len(tgt))))
@@ -155,7 +177,8 @@ def _go_subtest_reason(entries, matched, parents):
            for pat, rooted in entries for tgt in matched):
         return "named by a claimed criterion"
     for label, parent in sorted(parents):
-        if any(rooted and any(_pat_prefix_matches(pat, parent, k)
+        if any(rooted and any(_pat_exact(pat[:k], parent,
+                                         multi=pat[k - 1] is not None)
                               for k in range(1, len(pat)))
                for pat, rooted in entries):
             return f"subtest of protected {label}"
@@ -166,7 +189,8 @@ def _criterion_go_mentions(text):
     starts = [match.start() for match in _CRITERION_GO_START.finditer(text)]
     groups = []
     for index, start in enumerate(starts):
-        end = _go_mention_end(text, start)
+        ws = re.search(r"\s", text[start:])
+        end = start + ws.start() if ws else len(text)
         raws = [raw for raw in (
             _quoted_go_mention(text, start),
             text[start:end],
@@ -178,11 +202,6 @@ def _criterion_go_mentions(text):
         if group:
             groups.append(group)
     return groups
-
-
-def _go_mention_end(text, start):
-    match = re.search(r"\s", text[start:])
-    return start + match.start() if match else len(text)
 
 
 def _quoted_go_mention(text, start):
@@ -215,73 +234,118 @@ def _mask_go(text):
     return _GO_TOKEN.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
 
 
-def _split_top(text, sep):
-    parts, start, depth = [], 0, 0
-    for i, ch in enumerate(text):
-        depth += _BRACKETS.get(ch, 0)
-        if depth == 0 and ch == sep:
-            parts.append(text[start:i])
-            start = i + 1
-    parts.append(text[start:])
-    return parts
+def _no_comments(text):
+    return _GO_TOKEN.sub(
+        lambda m: " " if m[2] is not None else m[0], text).strip()
 
 
-def _closing_masked(masked, open_pos):
-    depth = 0
-    for i in range(open_pos, len(masked)):
-        depth += _BRACKETS.get(masked[i], 0)
-        if depth == 0:
-            return i
-    return -1
-
-
-def _matching_open(masked, close_pos):
-    depth = 0
-    for i in range(close_pos, -1, -1):
-        depth += _BRACKETS.get(masked[i], 0)
-        if depth == 0:
-            return i
-    return -1
+def _mask_spans(masked, spans):
+    if not spans:
+        return masked
+    parts, pos = [], 0
+    for start, stop in sorted(spans):
+        if start > pos:
+            parts.append(masked[pos:start])
+        if stop > pos:
+            parts.append(re.sub(r"[^\n]", " ", masked[max(start, pos):stop]))
+            pos = stop
+    parts.append(masked[pos:])
+    return "".join(parts)
 
 
 def _go_paths(text):
     masked = _mask_go(text)
     funcs = _go_functions(text)
-    free_funcs, methods, mtypes, returns, recvs = _go_func_index(masked, funcs)
-    top = _go_top_masked(masked, funcs)
-    pkg_fields = _go_struct_fields(top, mtypes)
-    pkg_vars = _go_var_types(top, _go_var_block_types(top, mtypes),
-                             pkg_fields, returns, mtypes)[0]
+    free_funcs, methods, mtypes, recvs = _go_func_headers(funcs)
+    top = _mask_spans(masked, [(s, e + 1) for s, *_, e in funcs])
+    pkg_fields, pkg_embeds, pkg_structs, pkg_types = _go_struct_info(
+        top, 0, len(top), frozenset(mtypes), {})
+    returns, func_returners = _go_func_returns(masked, funcs, recvs, pkg_types)
+    nodes = [_GoNode(name, recv, paren, pend, bopen, bend)
+             for _, name, recv, paren, pend, bopen, bend in funcs]
+    top_closures = _find_closures(text, top, 0, len(top))
+    top_indexed = _append_closures(nodes, top_closures)
+    top_clean = _mask_spans(top, [(bo + 1, be) for _, _, _, bo, be in top_closures])
+    base_env = _GoEnv({}, pkg_fields, pkg_embeds, returns, pkg_types, pkg_structs)
+    pkg_env = base_env._replace(vars=_go_var_types(
+        top_clean, 0, len(top_clean),
+        _go_var_block_types(top_clean, 0, len(top_clean), base_env), base_env)[0])
     pkg_callees = _go_pkg_var_callees(
-        top, free_funcs, methods, (pkg_vars, pkg_fields, returns, mtypes))
-    subtests, edges = [], []
-    for i, (_, _, paren, params_end, body_open, body_end) in enumerate(funcs):
+        top_clean, free_funcs, methods, pkg_env, top_indexed, func_returners)
+    subtests, edges = _build_go_graph(
+        text, masked, nodes, recvs, free_funcs, methods, pkg_env, pkg_callees,
+        func_returners)
+    return _collect_go_paths(text, nodes, subtests, edges)
+
+
+def _append_closures(nodes, closures, parent_env=None):
+    indexed = []
+    for f_pos, paren, pend, bopen, bend in closures:
+        indexed.append((f_pos, len(nodes)))
+        nodes.append(_GoNode(None, None, paren, pend, bopen, bend, parent_env))
+    return indexed
+
+
+def _build_go_graph(text, masked, nodes, recvs, free_funcs, methods, pkg_env,
+                    pkg_callees, func_returners):
+    subtests, edges, idx = [], [], 0
+    while idx < len(nodes):
+        node = nodes[idx]
+        recv = recvs[idx] if idx < len(recvs) else (None, None)
+        closures = _find_closures(text, masked, node.body_open + 1, node.body_end)
+        body_masked = _mask_spans(
+            masked, [(bo + 1, be) for _, _, _, bo, be in closures])
         env, shadowed = _go_func_env(
-            masked, recvs[i], paren, params_end, body_open, body_end,
-            pkg_vars, pkg_fields, returns, mtypes)
-        subs = _go_body_subtests(text, masked, body_open, body_end, env, methods)
+            body_masked, recv, node.paren, node.params_end,
+            node.body_open, node.body_end, node.parent_env or pkg_env)
+        extra = _find_method_run_closures(
+            text, body_masked, node.body_open + 1, node.body_end, env, methods)
+        if extra:
+            closures = sorted(closures + extra)
+            body_masked = _mask_spans(
+                masked, [(bo + 1, be) for _, _, _, bo, be in closures])
+        child_indexed = _append_closures(nodes, closures, env)
+        subs = _go_body_subtests(text, body_masked, node.body_open,
+                                 node.body_end, env, methods)
+        local_callees, binding_spans, lhs_spans = _go_local_callees(
+            body_masked, node.body_open, node.body_end, subs, free_funcs,
+            methods, env, shadowed, pkg_callees, node.parent_callees or {},
+            child_indexed, func_returners)
+        for _, child_idx in child_indexed:
+            nodes[child_idx] = nodes[child_idx]._replace(
+                parent_callees=local_callees)
         subtests.append(subs)
-        edges.append(_go_body_calls(masked, body_open, body_end, subs,
-                                    free_funcs, methods, env, shadowed,
-                                    pkg_callees, i))
+        edges.append(_go_body_calls(
+            body_masked, node.body_open, node.body_end, subs, free_funcs,
+            methods, env, shadowed, pkg_callees, local_callees, child_indexed,
+            binding_spans, lhs_spans, idx))
+        idx += 1
+    return subtests, edges
+
+
+def _collect_go_paths(text, nodes, subtests, edges):
     paths, reached = {}, set()
-    for i, (name, recv, _, _, _, _) in enumerate(funcs):
-        if recv is None and name.startswith("Test"):
-            _add_go_path(paths, name, ((go_key(name),), True))
-            _walk_go_paths(i, (go_key(name),), {i}, set(), subtests, edges,
-                           paths, reached)
+    for i, node in enumerate(nodes):
+        if node.name is not None and node.recv is None and node.name.startswith("Test"):
+            _add_go_path(paths, node.name, ((go_key(node.name),), True))
+            _walk_go_paths(i, (go_key(node.name),), {i}, set(), subtests,
+                           edges, paths, reached)
     for i, items in enumerate(subtests):
         if i not in reached:
             for name, rel, _, _, _ in items:
                 if name is not None:
                     _add_go_path(paths, name, (rel, False))
-    _add_orphan_go_runs(text, funcs, paths)
+    spans = [(node.body_open, node.body_end) for node in nodes]
+    for match in _GO_NAMES.finditer(text):
+        if match[2] is not None and not any(a <= match.start() <= b
+                                            for a, b in spans):
+            _add_go_path(paths, match[2], (_go_segments(match[2]), False))
     return paths
 
 
-def _go_func_index(masked, funcs):
-    free_funcs, methods, returns, mtypes, recvs = {}, {}, {}, set(), []
-    for i, (name, recv, _, _, _, _) in enumerate(funcs):
+def _go_func_headers(funcs):
+    free_funcs, methods, mtypes, recvs = {}, {}, set(), []
+    for i, (_, name, recv, _, _, _, _) in enumerate(funcs):
         rm = _GO_RECV.match(recv) if recv else None
         rvar, rtype = (rm["var"], rm["type"]) if rm else (None, None)
         recvs.append((rvar, rtype))
@@ -290,184 +354,46 @@ def _go_func_index(masked, funcs):
             mtypes.add(rtype)
         elif recv is None:
             free_funcs[name] = i
-    for i, (name, _, _, params_end, body_open, _) in enumerate(funcs):
-        if ret := _go_return_type(masked[params_end + 1:body_open], mtypes):
-            returns[(recvs[i][1], name)] = ret
-    return free_funcs, methods, mtypes, returns, recvs
+    return free_funcs, methods, mtypes, recvs
 
 
-def _go_return_type(ret_text, mtypes):
-    part = ret_text.strip()
-    if part.startswith("(") and part.endswith(")"):
-        part = part[1:-1].split(",", 1)[0].strip()
-    tokens = re.findall(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?",
-                        re.sub(r"\[[^\]]*\]", "", part))
-    return tokens[-1] if tokens and tokens[-1] in mtypes else None
+def _go_func_returns(masked, funcs, recvs, types):
+    returns, func_returners = {}, set()
+    for i, (_, name, _, _, params_end, body_open, _) in enumerate(funcs):
+        ret_text = masked[params_end + 1:body_open]
+        part = ret_text.strip()
+        if part.startswith("(") and part.endswith(")"):
+            part = part[1:-1].split(",", 1)[0].strip()
+        tokens = re.findall(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?",
+                            re.sub(r"\[[^\]]*\]", "", part))
+        if tokens and tokens[-1] in types:
+            returns[(recvs[i][1], name)] = tokens[-1]
+        if re.match(r"\s*(?:\(\s*)?func\s*\(", ret_text):
+            func_returners.add(i)
+    return returns, func_returners
 
 
-def _go_top_masked(masked, funcs):
-    parts, pos = [], 0
-    for _, _, _, _, body_open, body_end in funcs:
-        parts.append(masked[pos:body_open + 1])
-        parts.append(re.sub(r"[^\n]", " ", masked[body_open + 1:body_end]))
-        pos = body_end
-    parts.append(masked[pos:])
-    return "".join(parts)
-
-
-def _go_func_env(masked, recv, paren, params_end, body_open, body_end,
-                 pkg_vars, pkg_fields, returns, mtypes):
-    base_vars = dict(pkg_vars)
-    shadowed = set()
-    rvar, rtype = recv
-    if rvar and rvar != "_":
-        base_vars[rvar] = rtype
-        shadowed.add(rvar)
-    for name, typ in _go_param_types(masked[paren + 1:params_end], mtypes).items():
-        base_vars[name] = typ
-        shadowed.add(name)
-    body = masked[body_open + 1:body_end]
-    fields = {**pkg_fields, **_go_struct_fields(body, mtypes)}
-    base_vars.update(_go_var_block_types(body, mtypes))
-    var_types, local_shadowed = _go_var_types(body, base_vars, fields, returns,
-                                              mtypes)
-    return (var_types, fields, returns, mtypes), shadowed | local_shadowed
-
-
-def _go_param_types(params_text, mtypes):
-    types, pending = {}, []
-    for part in _split_top(params_text, ","):
-        part = re.sub(r"\[[^\]]*\]", "", part).strip()
-        if not part:
-            continue
-        if re.fullmatch(r"[A-Za-z_]\w*", part):
-            pending.append(part)
-            continue
-        match = re.match(r"^(?P<name>[A-Za-z_]\w*)\s+(?P<typ>.+)$", part)
-        if not match:
-            pending.clear()
-            continue
-        tmatch = re.fullmatch(r"(?:\*|\[\]|\.\.\.)*\s*([A-Za-z_]\w*)",
-                              match["typ"].strip())
-        resolved = tmatch[1] if tmatch and tmatch[1] in mtypes else None
-        for name in (*pending, match["name"]):
-            if name != "_":
-                types[name] = resolved
-        pending.clear()
-    return types
-
-
-def _go_struct_fields(masked, mtypes):
-    if not mtypes:
-        return {}
-    fields = {}
-    for match in re.finditer(r"\bstruct\s*\{", masked):
-        end = _closing_masked(masked, match.end() - 1)
-        if end < 0:
-            continue
-        for fm in re.finditer(
-                r"\b([A-Za-z_]\w*)\s+(?:\*|\[\])*\s*([A-Za-z_]\w*)\b",
-                masked[match.end():end]):
-            if fm[2] in mtypes:
-                fields[fm[1]] = fm[2]
-    return fields
-
-
-def _go_var_block_types(masked, mtypes):
-    if not mtypes:
-        return {}
-    found = {}
-    for match in re.finditer(r"\bvar\s*\(", masked):
-        end = _closing_masked(masked, match.end() - 1)
-        if end < 0:
-            continue
-        for vm in re.finditer(
-                r"(?m)^[ \t]*([A-Za-z_]\w*)[ \t]+(?:\*|\[\])*\s*([A-Za-z_]\w*)\b",
-                masked[match.end():end]):
-            if vm[2] in mtypes:
-                found[vm[1]] = vm[2]
-    return found
-
-
-def _go_var_types(masked, base_vars, field_types, returns, mtypes):
-    var_types, shadowed = dict(base_vars), set()
-    for match in _GO_VAR_DECL.finditer(masked):
-        if match["vname"] is not None:
-            if match["vname"] != "_":
-                shadowed.add(match["vname"])
-                var_types[match["vname"]] = (
-                    match["vtype"] if match["vtype"] in mtypes else None)
-        else:
-            _bind_go_assign(match, var_types, shadowed, field_types, returns,
-                            mtypes)
-    return var_types, shadowed
-
-
-def _bind_go_assign(match, var_types, shadowed, field_types, returns, mtypes):
-    names = [n.strip() for n in match["lhs"].split(",")]
-    rhs = match["rhs"].strip()
-    inferred = (_infer_go_expr(rhs, var_types, field_types, returns, mtypes)
-                if mtypes else None)
-    target = names[1] if rhs.startswith("range ") and len(names) > 1 else names[0]
-    if match["op"] == ":=":
-        for name in names:
-            if name != "_":
-                shadowed.add(name)
-                var_types[name] = inferred if name == target else None
-    elif target != "_" and inferred is not None:
-        var_types[target] = inferred
-
-
-def _infer_go_expr(rhs, var_types, field_types, returns, mtypes):
-    if rhs.startswith("range "):
-        rhs = rhs[6:].strip()
-        if match := re.match(r"^(?:\[\d*\]|map\[[^\]]+\])\*?([A-Za-z_]\w*)\b",
-                             rhs):
-            return match[1] if match[1] in mtypes else None
-        rhs = rhs.split("{", 1)[0].strip()
-    for pattern in (
-            r"^(?:\[\d*\]|map\[[^\]]+\])\*?([A-Za-z_]\w*)\b",
-            r"^\(?&?\s*([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*\{",
-            r"^new\(\s*([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*\)",
-            r"\.\(\s*\*?([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*\)"):
-        if match := re.search(pattern, rhs):
-            return match[1] if match[1] in mtypes else None
-    if match := re.match(
-            r"^(?:(?P<recv>[A-Za-z_]\w*)\.)?(?P<fn>[A-Za-z_]\w*)"
-            r"(?:\[[^\]]*\])?\s*\(", rhs):
-        rtype = var_types.get(match["recv"]) if match["recv"] else None
-        return returns.get((rtype, match["fn"]))
-    if match := re.match(
-            r"^[&*]?\s*(?:(?P<recv>[A-Za-z_]\w*)\.)?(?P<v>[A-Za-z_]\w*)\s*$",
-            rhs):
-        return (field_types.get(match["v"]) if match["recv"]
-                else var_types.get(match["v"]))
-    return None
-
-
-def _go_pkg_var_callees(top, free_funcs, methods, env):
+def _go_pkg_var_callees(top, free_funcs, methods, env, top_closures,
+                        func_returners):
     callees = {}
-    for match in re.finditer(
-            r"(?m)(?:\bvar[ \t]+|^[ \t]+)([A-Za-z_]\w*)(?:[ \t]+[^=\n]+)?[ \t]*=(?!=)",
-            top):
-        end = _go_stmt_end(top, match.end())
-        found = []
-        for ref in _GO_REF.finditer(top, match.end(), end):
-            targets, _ = _go_ref_targets(top, ref, free_funcs, methods, env,
-                                         (), {})
-            found.extend(targets)
+    for _, _, names, _, _, rhs_start, rhs_end in _go_assignments(
+            top, 0, len(top)):
+        if rhs_start is None:
+            continue
+        found = [idx for f_pos, idx in top_closures
+                 if rhs_start <= f_pos < rhs_end]
+        for ref in _GO_REF.finditer(top, rhs_start, rhs_end):
+            targets, is_call = _go_ref_targets(
+                top, ref, free_funcs, methods, env, (), {}, {})
+            if targets and (not is_call or any(t in func_returners
+                                               for t in targets)):
+                found.extend(targets)
         if found:
-            callees[match[1]] = tuple(dict.fromkeys(found))
+            uniq = tuple(dict.fromkeys(found))
+            for name in names:
+                if name != "_":
+                    callees[name] = uniq
     return callees
-
-
-def _go_stmt_end(masked, start):
-    depth = 0
-    for i in range(start, len(masked)):
-        depth += _BRACKETS.get(masked[i], 0)
-        if depth < 0 or (depth == 0 and masked[i] in ";\n"):
-            return i
-    return len(masked)
 
 
 def _go_functions(text):
@@ -484,8 +410,8 @@ def _go_functions(text):
                              {"{": 1, "}": -1})
                     if body_open >= 0 else None)
         if body_end is not None:
-            funcs.append((name, match.group("recv"), paren, params_end,
-                          body_open, body_end))
+            funcs.append((match.start(), name, match.group("recv"), paren,
+                          params_end, body_open, body_end))
             prev_end = body_end + 1
     return funcs
 
@@ -496,65 +422,186 @@ def _go_params_open(text, pos, opener):
     end = _closing(text, pos, len(text), _GO_TOKEN, {"[": 1, "]": -1})
     if end is None:
         return -1
-    i = end + 1
-    while i < len(text) and text[i] in " \t\r\n":
-        i += 1
+    i = _skip_ws_fwd(text, end + 1)
     return i if i < len(text) and text[i] == "(" else -1
+
+
+def _find_closures(text, masked, start, end):
+    closures, prev_end = [], start
+    for match in re.finditer(r"\bfunc\s*\(", masked[start:end]):
+        f_pos = start + match.start()
+        if f_pos < prev_end:
+            continue
+        prev = _skip_ws_back(masked, f_pos - 1)
+        if prev >= 0 and masked[prev] == "]":
+            continue
+        span = _closure_span(text, masked, f_pos, start + match.end() - 1, end)
+        if span is None:
+            continue
+        body_end = span[4]
+        nxt = _skip_ws_fwd(masked, body_end + 1, end)
+        if (nxt < end and masked[nxt] == "(") or _is_inline_run_cb(
+                text, masked, f_pos, body_end, start):
+            continue
+        closures.append(span)
+        prev_end = body_end + 1
+    return closures
+
+
+def _closure_span(text, masked, f_pos, paren, end):
+    params_end = _closing_masked(masked, paren)
+    body_open = (_go_body_open(text, paren)
+                 if 0 <= params_end < end else -1)
+    body_end = _closing_masked(masked, body_open) if 0 <= body_open < end else -1
+    return ((f_pos, paren, params_end, body_open, body_end)
+            if 0 <= body_end < end else None)
+
+
+def _is_inline_run_cb(text, masked, f_pos, body_end, bound):
+    prev = _skip_ws_back(masked, f_pos - 1)
+    if prev < bound or masked[prev] != ",":
+        return False
+    open_p = _matching_open(masked, f_pos - 1, target=1, bound=bound)
+    if open_p < bound or masked[open_p] != "(":
+        return False
+    if not re.search(r"\.Run\s*$", masked[bound:open_p]):
+        return False
+    run_end = _closing_masked(masked, open_p)
+    if run_end < 0 or masked[body_end + 1:run_end].strip() not in ("", ","):
+        return False
+    return len(_go_run_args(text, masked, open_p, run_end)) == 2
+
+
+def _find_method_run_closures(text, masked, start, end, env, methods):
+    if not methods:
+        return []
+    found = []
+    for match in _GO_RUN.finditer(masked, start, end):
+        if _lookup_embedded(methods, env.embeds,
+                            _go_recv_type(masked, match.start(), env),
+                            "Run") is None:
+            continue
+        run_end = _closing_masked(masked, match.end() - 1)
+        args = (_go_run_args(text, masked, match.end() - 1, run_end)
+                if 0 <= run_end <= end else ())
+        if len(args) != 2 or not args[1][3].endswith("}"):
+            continue
+        a1_start, a1_end = args[1][0], args[1][1]
+        if fm := re.match(r"\s*func\s*\(", masked[a1_start:a1_end]):
+            f_pos = _skip_ws_fwd(masked, a1_start, a1_end)
+            if span := _closure_span(text, masked, f_pos,
+                                     a1_start + fm.end() - 1, end):
+                found.append(span)
+    return found
+
+
+def _go_run_args(text, masked, open_p, run_end):
+    return [(s, e, code, masked[s:e].strip())
+            for s, e in _split_top_spans(masked, open_p + 1, run_end, ",")
+            if (code := _no_comments(text[s:e]))]
+
+
+def _go_run_first_arg(arg0_code):
+    if m := _GO_DQ_LIT.match(arg0_code):
+        return m[1], _go_segments(m[1])
+    if m := _GO_RAW_LIT.match(arg0_code):
+        return None, tuple(go_key(m[1]).split("/"))
+    lead = _GO_LEAD_DQ.match(arg0_code)
+    return (lead[1] if lead else None), (None,)
 
 
 def _go_body_subtests(text, masked, start, end, env, methods):
     subtests, stack = [], []
-    for match in _GO_RUN.finditer(text, start, end):
-        if match.group("dot") is None:
+    for match in _GO_RUN.finditer(masked, start, end):
+        dot_pos, open_p = match.start(), match.end() - 1
+        if _lookup_embedded(methods, env.embeds,
+                            _go_recv_type(masked, dot_pos, env),
+                            "Run") is not None:
             continue
-        lit = match.group("lit")
-        open_p = text.find("(", match.start())
         run_end = _closing_masked(masked, open_p)
-        run_end = None if run_end < 0 or run_end > end else run_end
-        if lit is None and not _is_computed_go_run(
-                masked, match.start(), open_p, run_end, env, methods):
+        args = (_go_run_args(text, masked, open_p, run_end)
+                if 0 <= run_end <= end else ())
+        if len(args) != 2:
             continue
-        while stack and stack[-1][1] <= match.start():
+        name, segs = _go_run_first_arg(args[0][2])
+        while stack and stack[-1][1] <= dot_pos:
             stack.pop()
-        segs = (None,) if lit is None else _go_segments(lit)
         rel = tuple(seg for parent, _ in stack for seg in parent) + segs
-        indirect = (lit is None or (run_end is not None and _is_indirect_run(
-            masked, open_p, run_end)))
-        subtests.append((lit, rel, match.start(),
-                         match.start() if run_end is None else run_end,
-                         indirect))
-        if run_end is not None:
-            stack.append((segs, run_end))
+        arg1 = args[1][3]
+        indirect = not (re.match(r"func\s*\(", arg1) and arg1.endswith("}"))
+        subtests.append((name, rel, dot_pos, run_end, indirect))
+        stack.append((segs, run_end))
     return subtests
 
 
-def _go_run_args(masked, open_p, run_end):
-    return [part.strip() for part in _split_top(masked[open_p + 1:run_end], ",")
-            if part.strip()]
+def _enclosing_sub_idx(subtests, pos):
+    return next((i for i in range(len(subtests) - 1, -1, -1)
+                 if subtests[i][2] <= pos <= subtests[i][3]), None)
 
 
-def _is_computed_go_run(masked, dot_pos, open_p, run_end, env, methods):
-    if run_end is None or len(_go_run_args(masked, open_p, run_end)) != 2:
-        return False
-    return (_go_recv_type(masked, dot_pos, *env), "Run") not in methods
+def _go_local_callees(masked, start, end, subtests, free_funcs, methods, env,
+                      shadowed, pkg_callees, parent_callees, child_closures,
+                      func_returners):
+    local = {k: v for k, v in parent_callees.items() if k not in shadowed}
+    binding_spans, lhs_spans = [], []
+    for lstart, lend, names, _, _, rhs_start, rhs_end in _go_assignments(
+            masked, start + 1, end):
+        lhs_spans.append((lstart, lend))
+        if rhs_start is None:
+            continue
+        asub = _enclosing_sub_idx(subtests, rhs_start)
+        binding_spans.append((rhs_start, rhs_end, asub))
+        pairs, _ = _assign_pairs(masked, names, rhs_start, rhs_end)
+        for name, (pstart, pend) in pairs:
+            if name == "_":
+                continue
+            found = _rhs_callees(
+                masked, pstart, pend, asub, subtests, free_funcs, methods, env,
+                shadowed, pkg_callees, local, child_closures, func_returners)
+            if found:
+                local[name] = tuple(dict.fromkeys((*local.get(name, ()), *found)))
+    return local, binding_spans, lhs_spans
 
 
-def _is_indirect_run(masked, open_p, run_end):
-    args = _go_run_args(masked, open_p, run_end)
-    return len(args) == 2 and not re.match(r"func\s*\(", args[1])
+def _rhs_callees(masked, start, end, asub, subtests, free_funcs, methods, env,
+                 shadowed, pkg_callees, local_callees, child_closures,
+                 func_returners):
+    found = [idx for f_pos, idx in child_closures
+             if start <= f_pos < end and _enclosing_sub_idx(subtests, f_pos) == asub]
+    for ref in _GO_REF.finditer(masked, start, end):
+        if _enclosing_sub_idx(subtests, ref.start()) != asub:
+            continue
+        targets, is_call = _go_ref_targets(
+            masked, ref, free_funcs, methods, env, shadowed, pkg_callees,
+            local_callees, allow_chain=True)
+        if targets and (not is_call or any(t in func_returners for t in targets)):
+            found.extend(targets)
+    return found
 
 
 def _go_body_calls(masked, start, end, subtests, free_funcs, methods, env,
-                   shadowed, pkg_callees, self_idx):
+                   shadowed, pkg_callees, local_callees, child_closures,
+                   binding_spans, lhs_spans, self_idx):
     edges = []
     indirect = list(dict.fromkeys(rel for _, rel, _, _, ind in subtests if ind))
+    for f_pos, child_idx in child_closures:
+        sub_idx = _enclosing_sub_idx(subtests, f_pos)
+        if not any(rs <= f_pos < re_ and sub_idx == asub
+                   for rs, re_, asub in binding_spans):
+            edges.append((subtests[sub_idx][1] if sub_idx is not None else (),
+                          child_idx))
     for match in _GO_REF.finditer(masked, start + 1, end):
-        targets, is_call = _go_ref_targets(
-            masked, match, free_funcs, methods, env, shadowed, pkg_callees)
-        if not targets:
+        if any(ls <= match.start() < le for ls, le in lhs_spans):
             continue
-        prefix = next((rel for _, rel, a, b, _ in reversed(subtests)
-                       if a <= match.start() <= b), ())
+        sub_idx = _enclosing_sub_idx(subtests, match.start())
+        targets, is_call = _go_ref_targets(
+            masked, match, free_funcs, methods, env, shadowed, pkg_callees,
+            local_callees, in_run=sub_idx is not None)
+        if not targets or (not is_call and any(
+                rs <= match.start() < re_ and sub_idx == asub
+                for rs, re_, asub in binding_spans)):
+            continue
+        prefix = subtests[sub_idx][1] if sub_idx is not None else ()
         prefixes = (prefix,) if is_call or prefix else ((), *indirect)
         edges.extend((p, idx) for p in prefixes for idx in targets
                      if idx != self_idx)
@@ -562,14 +609,22 @@ def _go_body_calls(masked, start, end, subtests, free_funcs, methods, env,
 
 
 def _go_ref_targets(masked, match, free_funcs, methods, env, shadowed,
-                    pkg_callees):
+                    pkg_callees, local_callees, *, in_run=False,
+                    allow_chain=False):
     name = match.group("name")
     is_call = _after_call_open(masked, match.end())
     if match.group("dot") is not None:
         if not methods or (not is_call and not _after_value_end(masked, match.end())):
             return (), False
-        idx = methods.get((_go_recv_type(masked, match.start(), *env), name))
+        idx = _lookup_embedded(methods, env.embeds,
+                               _go_recv_type(masked, match.start(), env), name)
         return ((idx,), is_call) if idx is not None else ((), False)
+    if name in local_callees and not _after_colon(masked, match.end()):
+        call = is_call or _chain_is_call(masked, match.end())
+        if (call or in_run or allow_chain
+                or _is_go_value_ref(masked, match.start(), match.end())):
+            return local_callees[name], call
+        return (), False
     if name in shadowed:
         return (), False
     if name in free_funcs and (is_call or _is_go_value_ref(
@@ -580,17 +635,33 @@ def _go_ref_targets(masked, match, free_funcs, methods, env, shadowed,
     return (), False
 
 
+def _chain_is_call(masked, pos):
+    i, n = pos, len(masked)
+    while i < n:
+        i = _skip_ws_fwd(masked, i, n)
+        if i < n and masked[i] == "(":
+            return True
+        if i < n and masked[i] == "[":
+            close = _closing_masked(masked, i)
+            if close < 0:
+                return False
+            i = close + 1
+        elif i < n and masked[i] == ".":
+            i = _skip_ws_fwd(masked, i + 1, n)
+            m = re.match(r"[A-Za-z_]\w*", masked[i:])
+            if not m:
+                return False
+            i += m.end()
+        else:
+            return False
+    return False
+
+
 def _after_call_open(masked, pos):
-    j = pos
-    while j < len(masked) and masked[j] in " \t\r\n":
-        j += 1
+    j = _skip_ws_fwd(masked, pos)
     if j < len(masked) and masked[j] == "[":
         close = _closing_masked(masked, j)
-        if close < 0:
-            return False
-        j = close + 1
-        while j < len(masked) and masked[j] in " \t\r\n":
-            j += 1
+        j = _skip_ws_fwd(masked, close + 1) if close >= 0 else len(masked)
     return j < len(masked) and masked[j] == "("
 
 
@@ -611,100 +682,13 @@ def _after_colon(masked, pos):
 def _is_go_value_ref(masked, start, end):
     if not _after_value_end(masked, end):
         return False
-    i = start - 1
-    while i >= 0 and masked[i] in " \t\r\n":
-        i -= 1
+    i = _skip_ws_back(masked, start - 1)
     if i < 0:
         return False
     if masked[i] in "(,{:=":
         return True
-    k = i
-    while k >= 0 and (masked[k].isalnum() or masked[k] == "_"):
-        k -= 1
-    return masked[k + 1:i + 1] == "return"
-
-
-def _go_recv_type(masked, end_pos, var_types, field_types, returns, mtypes):
-    i = end_pos - 1
-    while i >= 0 and masked[i] in " \t\r\n":
-        i -= 1
-    if i < 0:
-        return None
-    if masked[i] == ")":
-        open_p = _matching_open(masked, i)
-        return (_go_paren_recv(masked, open_p, i, var_types, field_types,
-                               returns, mtypes) if open_p >= 0 else None)
-    if masked[i] == "}":
-        open_b = _matching_open(masked, i)
-        return _go_type_before(masked, open_b, mtypes) if open_b >= 0 else None
-    if masked[i] == "]":
-        open_s = _matching_open(masked, i)
-        return (_go_recv_type(masked, open_s, var_types, field_types,
-                              returns, mtypes) if open_s >= 0 else None)
-    return _go_ident_recv(masked, i, var_types, field_types)
-
-
-def _go_paren_recv(masked, open_p, close_p, var_types, field_types, returns,
-                   mtypes):
-    j = _skip_ws_and_brackets_back(masked, open_p - 1)
-    if j >= 0 and (masked[j].isalnum() or masked[j] == "_"):
-        k = j
-        while k >= 0 and (masked[k].isalnum() or masked[k] == "_"):
-            k -= 1
-        fn = masked[k + 1:j + 1]
-        if fn == "new":
-            inner = re.sub(r"\[[^\]]*\]", "", masked[open_p + 1:close_p]).strip()
-            return inner if inner in mtypes else None
-        prev = _skip_ws_back(masked, k)
-        rtype = (_go_recv_type(masked, prev, var_types, field_types, returns,
-                               mtypes)
-                 if prev >= 0 and masked[prev] == "." else None)
-        return returns.get((rtype, fn))
-    if j >= 0 and masked[j] == ".":
-        inner = re.sub(r"\[[^\]]*\]", "",
-                       masked[open_p + 1:close_p]).strip().lstrip("*").strip()
-        return inner if inner in mtypes else None
-    return _go_recv_type(masked, close_p, var_types, field_types, returns, mtypes)
-
-
-def _go_type_before(masked, open_b, mtypes):
-    j = _skip_ws_and_brackets_back(masked, open_b - 1)
-    if j < 0 or not (masked[j].isalnum() or masked[j] == "_"):
-        return None
-    k = j
-    while k >= 0 and (masked[k].isalnum() or masked[k] == "_"):
-        k -= 1
-    prev = _skip_ws_back(masked, k)
-    if prev >= 0 and masked[prev] == ".":
-        return None
-    name = masked[k + 1:j + 1]
-    return name if name in mtypes else None
-
-
-def _go_ident_recv(masked, end, var_types, field_types):
-    if not (masked[end].isalnum() or masked[end] == "_"):
-        return None
-    k = end
-    while k >= 0 and (masked[k].isalnum() or masked[k] == "_"):
-        k -= 1
-    name = masked[k + 1:end + 1]
-    prev = _skip_ws_back(masked, k)
-    if prev >= 0 and masked[prev] == ".":
-        return field_types.get(name)
-    return var_types.get(name)
-
-
-def _skip_ws_back(masked, i):
-    while i >= 0 and masked[i] in " \t\r\n":
-        i -= 1
-    return i
-
-
-def _skip_ws_and_brackets_back(masked, i):
-    i = _skip_ws_back(masked, i)
-    if i >= 0 and masked[i] == "]":
-        return _skip_ws_back(masked, _matching_open(masked, i) - 1)
-    return i
+    name, _ = _ident_back(masked, i)
+    return name == "return"
 
 
 def _walk_go_paths(idx, prefix, stack, seen, subtests, edges, paths, reached):
@@ -720,14 +704,6 @@ def _walk_go_paths(idx, prefix, stack, seen, subtests, edges, paths, reached):
         if callee not in stack:
             _walk_go_paths(callee, prefix + call_prefix, stack | {callee},
                            seen, subtests, edges, paths, reached)
-
-
-def _add_orphan_go_runs(text, funcs, paths):
-    spans = [(body_open, body_end) for _, _, _, _, body_open, body_end in funcs]
-    for match in _GO_NAMES.finditer(text):
-        if match[2] is not None and not any(a <= match.start() <= b
-                                            for a, b in spans):
-            _add_go_path(paths, match[2], (_go_segments(match[2]), False))
 
 
 def _add_go_path(paths, name, entry):

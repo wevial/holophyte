@@ -688,6 +688,9 @@ Each module, one line:
 - `holophyte/loop/retire_go.py` — Go subtest protection for the retire pass:
   same-file subtest and callback path resolution, receiver-aware method lookup,
   and pathless `TestParent/Subtest` criterion matching.
+- `holophyte/loop/retire_go_types.py` — Go type, struct field, and receiver
+  resolution helpers used by `holophyte/loop/retire_go.py` to distinguish
+  containing types and custom `Run` methods.
 - `holophyte/loop/shadow.py` — `run_shadow`: one shadow implementation of a
   run's ticket by `[agents.implementer_shadow]` in its own worktree, recorded
   as a `shadow_result` event.

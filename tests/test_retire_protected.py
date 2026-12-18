@@ -401,6 +401,148 @@ class GoSubtestProtectionTests(RetireFixture):
         self.assertNotIn(f'{SENT}::contains \\"quote\\"', fake.turns[-1].goal)
         self.assertNotIn(f"{SENT}::TestThreadSent", fake.turns[-1].goal)
 
+    def test_criterion_named_subtest_via_local_var_callback_preserves_group(self):
+        callback_var = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\tcb := runSent\n'
+            '\tt.Run("Group", cb)\n'
+            '\tt.Run("Other", func(t *testing.T) {})\n'
+            '}\n\n'
+            'func runSent(t *testing.T) {\n'
+            '\tt.Run("Nested", func(t *testing.T) {})\n'
+            '}\n\n'
+            'func TestOther(t *testing.T) {\n'
+            '\tt.Run("Unrelated", func(t *testing.T) {})\n'
+            '}\n'
+        )
+        fake, result, protected = self.run_go_retire(
+            "Given a sent thread, then nested holds (TestThreadSent/Group/Nested).",
+            "verified by running go test",
+            (Files("work", {SENT: callback_var}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestThreadSent", f"{SENT}::Group", f"{SENT}::Nested"})
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::Other", f"{SENT}::TestOther", f"{SENT}::Unrelated"])
+        self.assertNotIn(f"{SENT}::Nested", fake.turns[-1].goal)
+
+    def test_struct_field_receiver_resolution_distinguishes_containing_types(self):
+        holders = (
+            'package sent\n\nimport "testing"\n\n'
+            'type sentSuite struct{}\n'
+            'func (s *sentSuite) Run(t *testing.T) {\n'
+            '\tt.Run("Default", func(t *testing.T) {})\n'
+            '}\n\n'
+            'type otherSuite struct{}\n'
+            'func (s *otherSuite) Run(t *testing.T) {\n'
+            '\tt.Run("OtherCase", func(t *testing.T) {})\n'
+            '}\n\n'
+            'type sentHolder struct { suite *sentSuite }\n'
+            'type otherHolder struct { suite *otherSuite }\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\th := sentHolder{suite: &sentSuite{}}\n'
+            '\th.suite.Run(t)\n'
+            '}\n\n'
+            'func TestOther(t *testing.T) {\n'
+            '\th := otherHolder{suite: &otherSuite{}}\n'
+            '\th.suite.Run(t)\n'
+            '}\n'
+        )
+        fake, result, protected = self.run_go_retire(
+            "Given a sent holder, then default holds.",
+            f"{SENT}::TestThreadSent covers Default.",
+            (Files("work", {SENT: holders}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestThreadSent", f"{SENT}::Default"})
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::OtherCase", f"{SENT}::TestOther"])
+        self.assertNotIn(f"{SENT}::Default", fake.turns[-1].goal)
+        self.assertIn(f"{SENT}::OtherCase", fake.turns[-1].goal)
+
+    def test_criterion_named_child_under_string_prefix_computed_group(self):
+        computed_prefix = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\tfor _, mode := range []string{"send", "draft"} {\n'
+            '\t\tt.Run("mode="+mode, func(t *testing.T) {\n'
+            '\t\t\tt.Run("Default", func(t *testing.T) {})\n'
+            '\t\t\tt.Run("Other", func(t *testing.T) {})\n'
+            '\t\t})\n'
+            '\t}\n'
+            '}\n\n'
+            'func TestUnrelated(t *testing.T) {}\n'
+        )
+        fake, result, protected = self.run_go_retire(
+            "Given a sent mode, then default holds"
+            " (TestThreadSent/mode=send/Default).",
+            "verified by running go test",
+            (Files("work", {SENT: computed_prefix}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestThreadSent", f"{SENT}::mode=", f"{SENT}::Default"})
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::Other", f"{SENT}::TestUnrelated"])
+        self.assertNotIn(f"{SENT}::Default", fake.turns[-1].goal)
+        self.assertNotIn(f"{SENT}::TestThreadSent", fake.turns[-1].goal)
+
+    def test_local_anonymous_callback_inherits_invoking_group_path(self):
+        local_cb = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\tcb := func(t *testing.T) {\n'
+            '\t\tt.Run("Nested", func(t *testing.T) {})\n'
+            '\t}\n'
+            '\totherCb := func(t *testing.T) {\n'
+            '\t\tt.Run("OtherNested", func(t *testing.T) {})\n'
+            '\t}\n'
+            '\tt.Run("Group", cb)\n'
+            '\tt.Run("OtherGroup", otherCb)\n'
+            '}\n'
+        )
+        fake, result, protected = self.run_go_retire(
+            "Given a local callback, then nested holds"
+            " (TestThreadSent/Group/Nested).",
+            "verified by running go test",
+            (Files("work", {SENT: local_cb}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestThreadSent", f"{SENT}::Group", f"{SENT}::Nested"})
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::OtherGroup", f"{SENT}::OtherNested"])
+        self.assertNotIn(f"{SENT}::Nested", fake.turns[-1].goal)
+
+    def test_custom_run_method_with_literal_first_arg_protects_inner_subtest(self):
+        literal_run = (
+            'package sent\n\nimport "testing"\n\n'
+            'type sentSuite struct{}\n'
+            'func (s *sentSuite) Run(name string, t *testing.T) {\n'
+            '\tt.Run("Default", func(t *testing.T) {})\n'
+            '\tt.Run("Other", func(t *testing.T) {})\n'
+            '}\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\tsuite := &sentSuite{}\n'
+            '\tsuite.Run("sent", t)\n'
+            '}\n\n'
+            'func TestUnrelated(t *testing.T) {}\n'
+        )
+        fake, result, protected = self.run_go_retire(
+            "Given a custom runner, then default holds (TestThreadSent/Default).",
+            "verified by running go test",
+            (Files("work", {SENT: literal_run}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestThreadSent", f"{SENT}::Default"})
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::Other", f"{SENT}::TestUnrelated", f"{SENT}::sent"])
+        self.assertNotIn(f"{SENT}::Default", fake.turns[-1].goal)
+
 
 if __name__ == "__main__":
     unittest.main()
