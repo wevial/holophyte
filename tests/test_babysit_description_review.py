@@ -444,6 +444,92 @@ class DescriptionFindingsTests(unittest.TestCase):
                 self.assertIn(second, kept)
                 self.assertNotIn("PR description", kept)
 
+    def test_blank_separated_prose_stays_attached_to_an_unlisted_blocker(self):
+        unlisted = (
+            '[P2] path: "PR description" — Update the summary.\n'
+            "  It promises an unsupported handshake.\n"
+            "\n"
+            "  This paragraph explains the same description mismatch."
+        )
+        self.assertEqual(
+            description_findings(_headed_reply(unlisted), "REQUEST_CHANGES", []),
+            [unlisted])
+        for code in (
+            '[P1] path: "src/app.py" — load() drops the tab target.',
+            "  - load() crashes on empty input.",
+        ):
+            with self.subTest(code=code):
+                reply = _headed_reply(f"{unlisted}\n\n{code}", "## Blockers")
+                self.assertEqual(
+                    description_findings(reply, "REQUEST_CHANGES", []), [])
+                kept, described = without_description(reply)
+                self.assertEqual(described, [unlisted])
+                self.assertIn(code, kept)
+                self.assertNotIn("PR description", kept)
+                self.assertNotIn("This paragraph explains", kept)
+
+    def test_a_list_prefixed_fence_line_inside_a_fenced_example_does_not_close_it(self):
+        desc = (
+            '1. [P2] path: "PR description" — Example snippet is stale:\n'
+            "   ```markdown\n"
+            "   - ```\n"
+            "   ```"
+        )
+        code = (
+            '2. [P1] path: "src/app.py" — load() fails on empty input:\n'
+            "   ```python\n"
+            "   run()\n"
+            "   ```"
+        )
+        self.assertEqual(
+            description_findings(_headed_reply(desc), "REQUEST_CHANGES", []),
+            [desc])
+        reply = _headed_reply(f"{desc}\n{code}")
+        self.assertEqual(
+            description_findings(reply, "REQUEST_CHANGES", []), [])
+        kept, described = without_description(reply)
+        self.assertEqual(described, [desc])
+        self.assertIn(code, kept)
+        self.assertNotIn("PR description", kept)
+
+    def test_underscore_emphasized_blocker_headings_are_recognized(self):
+        for heading in ("## __Blocker__", "## __Blockers__"):
+            with self.subTest(heading=heading):
+                self.assertEqual(
+                    description_findings(
+                        _headed_reply(HEADED_BLOCKER, heading),
+                        "REQUEST_CHANGES", []),
+                    [HEADED_BLOCKER])
+        mixed = (
+            "## Blocker\n"
+            f"{HEADED_BLOCKER}\n\n"
+            "## __Blockers__\n"
+            f"{HEADED_CODE}"
+            f"{TAIL}"
+        )
+        self.assertEqual(
+            description_findings(mixed, "REQUEST_CHANGES", []), [])
+        kept, described = without_description(mixed)
+        self.assertEqual(described, [HEADED_BLOCKER])
+        self.assertIn(HEADED_CODE, kept)
+        self.assertNotIn("PR description", kept)
+
+    def test_a_reply_without_a_blocker_heading_keeps_the_legacy_heading_filter(self):
+        self.assertEqual(
+            description_findings(f"## Note\n{TAGGED}{TAIL}",
+                                 "REQUEST_CHANGES", []),
+            [])
+        headed = (
+            "## Blocker\n"
+            f"{HEADED_BLOCKER}\n\n"
+            "## Note\n"
+            "- Everything else looks clean."
+            f"{TAIL}"
+        )
+        self.assertEqual(
+            description_findings(headed, "REQUEST_CHANGES", []),
+            [HEADED_BLOCKER])
+
 
 HEADED_CODE = '2. [P1] path: "src/app.py" — load() drops the tab target.'
 HEADED_BLOCKER = (

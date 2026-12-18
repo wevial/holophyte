@@ -11,10 +11,8 @@ from holophyte.review.reply_parsing import (
     MD_LINK_TARGET_RE,
     REFUTED_SECTION_RE,
     SCOPE_LINE_RE,
-    closed_fence_flags,
     criterion_accounts,
 )
-from holophyte.review.review_runner import FENCE_RE
 from holophyte.review.round_account import recorded_account
 
 LEAD = (r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\*\*)?(?:[\[(]?\s*"
@@ -31,8 +29,8 @@ PR_TEXT_REVIEW_KIND = "pr_text_review"
 
 VERDICT_LINE_RE = re.compile(r"^\s*(?:[`*_]+\s*)?VERDICT:.*$", re.M)
 
-_TITLE_LEAD = r"(?:\*\*)?"
-_TITLE_TAIL = r"[ \t]*:?(?:\*\*)?:?"
+FENCE_OPEN_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+FENCE_CLOSE_RE = re.compile(r" {0,3}(`{3,}|~{3,})[ \t]*$")
 
 ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+(?P<title>.*?))?[ \t]*$")
 ATX_CLOSE_RE = re.compile(r"(?:^|[ \t]+)#+$")
@@ -96,25 +94,23 @@ SPECIAL_REPO_FILE_RE = re.compile(
     r")(?::\d+|#L\d+)?")
 
 BLOCKER_TITLE_RE = re.compile(
-    rf"{_TITLE_LEAD}(?:"
-    r"(?:(?:review|open|remaining|description|code|blocking|other|additional)\s+)?"
+    r"(?:(?:(?:review|open|remaining|description|code|blocking|other|additional)\s+)?"
     r"(?:findings?|blockers?|issues?|problems?)"
     r"|required\s+changes?|changes?\s+requested)"
-    rf"(?:\s*\(\d+\))?{_TITLE_TAIL}", re.I)
+    r"(?:\s*\(\d+\))?[ \t]*:?", re.I)
 
 SECTION_END_TITLE_RE = re.compile(
-    rf"{_TITLE_LEAD}(?:"
-    r"(?:(?:review|open|remaining|description|non-blocking)\s+)?"
+    r"(?:(?:(?:review|open|remaining|description|non-blocking)\s+)?"
     r"(?:comments?|notes?)(?:\s*\([^)\n]*\))?"
     r"|summary|what\s+i\s+checked|(?:acceptance\s+)?criteria|non-blockers?)"
-    rf"{_TITLE_TAIL}", re.I)
+    r"[ \t]*:?", re.I)
 
 HEADING_RE = re.compile(
-    rf"^[ \t]*(?:#{{1,6}}[ \t]+)?{_TITLE_LEAD}(?:"
-    r"(?:(?:review|open|remaining|description)\s+)?"
-    r"(?:findings?|blockers?|issues?|comments?|notes?|problems?)"
-    rf"|summary|required\s+changes?|changes?\s+requested)"
-    rf"{_TITLE_TAIL}(?:[ \t]+#+)?[ \t]*$", re.M | re.I)
+    r"^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*)?"
+    r"(?:(?:(?:review|open|remaining|description)\s+)?"
+    r"(?:findings|blockers|issues|comments|notes|problems)"
+    r"|summary|required\s+changes|changes\s+requested)"
+    r"[ \t]*:?(?:\*\*)?:?[ \t]*$", re.M | re.I)
 
 TAG_BRIEF = ("List each blocker as its own item, and tag one about the pull"
              " request description rather than the code with"
@@ -196,6 +192,21 @@ def _list_content_indent(expanded, depth):
     return depth + len(match["marker"]) + pad
 
 
+def _unwrap_title(title):
+    text = title.strip()
+    if text.endswith(":"):
+        text = text[:-1].rstrip(" \t")
+    for _ in range(3):
+        for mark in ("**", "__", "*", "_"):
+            if (len(text) > 2 * len(mark)
+                    and text.startswith(mark) and text.endswith(mark)):
+                text = text[len(mark):-len(mark)].strip()
+                break
+        else:
+            break
+    return text
+
+
 def _setext_heading(lines, flags, index, expanded, depth):
     if index + 1 >= len(lines) or flags[index + 1]:
         return None
@@ -206,18 +217,19 @@ def _setext_heading(lines, flags, index, expanded, depth):
         return None
     if not SETEXT_UNDERLINE_RE.match(lines[index + 1].expandtabs(4)):
         return None
-    return bool(BLOCKER_TITLE_RE.fullmatch(expanded.strip())), 2
+    return bool(BLOCKER_TITLE_RE.fullmatch(_unwrap_title(expanded))), 2
 
 
 def _heading(lines, flags, index, expanded, depth):
     if depth > 3 or not expanded.strip():
         return None
     if match := ATX_HEADING_RE.match(expanded):
-        title = ATX_CLOSE_RE.sub("", (match["title"] or "").rstrip(" \t")).strip()
+        title = _unwrap_title(
+            ATX_CLOSE_RE.sub("", (match["title"] or "").rstrip(" \t")))
         return bool(BLOCKER_TITLE_RE.fullmatch(title)), 1
     if setext := _setext_heading(lines, flags, index, expanded, depth):
         return setext
-    title = expanded.strip()
+    title = _unwrap_title(expanded)
     if BLOCKER_TITLE_RE.fullmatch(title):
         return True, 1
     if SECTION_END_TITLE_RE.fullmatch(title):
@@ -270,26 +282,57 @@ def _starts_blocker(expanded, depth):
     return _starts_blocker_text(text)
 
 
+def _advance_list_indents(list_indents, expanded, depth):
+    while list_indents and depth < list_indents[-1]:
+        list_indents.pop()
+    col = list_indents[-1] if list_indents else 0
+    pos = depth
+    while pos - col <= 3:
+        next_indent = _list_content_indent(expanded, pos)
+        if next_indent is None:
+            break
+        list_indents.append(next_indent)
+        col = next_indent
+        pos = len(expanded) - len(expanded[col:].lstrip(" "))
+    return col
+
+
+def _opening_fence(expanded, col):
+    match = FENCE_OPEN_RE.match(expanded, col)
+    if not match:
+        return ""
+    run, rest = match.group(1, 2)
+    return "" if run[0] == "`" and "`" in rest else run
+
+
 def _fence_states(lines):
-    closed = closed_fence_flags(lines)
-    states, fence, item_indent = [], "", 0
-    for line, is_fenced in zip(lines, closed):
-        if not is_fenced:
-            fence, item_indent = "", 0
+    states, list_indents, fence, fence_indent, open_index = [], [], "", 0, None
+    for index, line in enumerate(lines):
+        expanded = line.expandtabs(4)
+        stripped = expanded.strip()
+        depth = len(expanded) - len(expanded.lstrip(" "))
+        if fence:
+            if not stripped:
+                states.append(2)
+                continue
+            if depth >= fence_indent:
+                close = FENCE_CLOSE_RE.match(expanded, fence_indent)
+                if close and close.group(1).startswith(fence):
+                    fence, open_index = "", None
+                states.append(2)
+                continue
+            fence, open_index = "", None
+        if not stripped:
             states.append(0)
             continue
-        match = FENCE_RE.match(line)
-        run, rest = match.group(2, 3) if match else ("", "")
-        if fence and line.strip() and len(line) - len(line.lstrip()) < item_indent:
-            fence = ""
-        if not fence and run and not (run[0] == "`" and "`" in rest):
-            fence = run
-            item_indent = match.start(2) if match.group(1) else 0
+        col = _advance_list_indents(list_indents, expanded, depth)
+        if run := _opening_fence(expanded, col):
+            fence, fence_indent, open_index = run, col, index
             states.append(1)
             continue
-        if fence and run.startswith(fence) and not rest.strip():
-            fence = ""
-        states.append(2)
+        states.append(0)
+    if fence:
+        states[open_index:] = [0] * (len(states) - open_index)
     return states
 
 
@@ -334,7 +377,7 @@ def _continues_item(lines, flags, index, expanded, depth, current, base, indent,
                 and not _heading(lines, flags, index, expanded, depth)
                 and not THEMATIC_BREAK_RE.match(expanded)
                 and not _starts_blocker(expanded, depth))
-    return (not blanks and depth > base
+    return ((not blanks or not is_list) and depth > base
             and not _heading(lines, flags, index, expanded, depth)
             and not THEMATIC_BREAK_RE.match(expanded)
             and not _starts_blocker(expanded, depth))
