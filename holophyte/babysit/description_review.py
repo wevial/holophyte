@@ -28,27 +28,22 @@ PR_TEXT_REVIEW_KIND = "pr_text_review"
 
 VERDICT_LINE_RE = re.compile(r"^\s*(?:[`*_]+\s*)?VERDICT:.*$", re.M)
 
-BLOCKER_HEADING_WORDS = (
-    r"(?:(?:review|open|remaining|description|code|blocking|other|additional)\s+)?"
-    r"(?:findings?|blockers?|issues?|problems?)"
-    r"|required\s+changes?|changes?\s+requested"
-)
-
-HEADING_WORDS = (
-    r"(?:(?:review|open|remaining|description)\s+)?"
-    r"(?:findings?|blockers?|issues?|comments?|notes?|problems?)"
-    r"|summary|required\s+changes?|changes?\s+requested"
-)
-
 _HEADING_LEAD = r"^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*)?"
 _HEADING_TAIL = r"[ \t]*:?(?:\*\*)?:?[ \t]*$"
 
 BLOCKER_HEADING_RE = re.compile(
-    rf"{_HEADING_LEAD}(?:{BLOCKER_HEADING_WORDS})"
+    rf"{_HEADING_LEAD}(?:"
+    r"(?:(?:review|open|remaining|description|code|blocking|other|additional)\s+)?"
+    r"(?:findings?|blockers?|issues?|problems?)"
+    r"|required\s+changes?|changes?\s+requested)"
     rf"(?:\s*\(\d+\))?{_HEADING_TAIL}", re.I)
 
 HEADING_RE = re.compile(
-    rf"{_HEADING_LEAD}(?:{HEADING_WORDS}){_HEADING_TAIL}", re.M | re.I)
+    rf"{_HEADING_LEAD}(?:"
+    r"(?:(?:review|open|remaining|description)\s+)?"
+    r"(?:findings?|blockers?|issues?|comments?|notes?|problems?)"
+    rf"|summary|required\s+changes?|changes?\s+requested){_HEADING_TAIL}",
+    re.M | re.I)
 
 SECTION_END_RE = re.compile(
     r"^[ \t]*(?:#{1,6}[ \t]+\S|(?:\*\*)?(?:"
@@ -122,15 +117,6 @@ def text_review(conn, run_id, findings):
     return "\n".join(filter(None, (pending_text_review(conn, run_id), *findings)))
 
 
-def _indent(line):
-    expanded = line.expandtabs(4)
-    return len(expanded) - len(expanded.lstrip(" "))
-
-
-def _is_heading(line):
-    return bool(SECTION_END_RE.match(line))
-
-
 def _blocker_sections(reply):
     lines = reply.splitlines()
     sections, current = [], None
@@ -138,11 +124,9 @@ def _blocker_sections(reply):
         if not fenced and BLOCKER_HEADING_RE.match(line):
             current = []
             sections.append(current)
-            continue
-        if not fenced and current is not None and _is_heading(line):
+        elif current is not None and not fenced and SECTION_END_RE.match(line):
             current = None
-            continue
-        if current is not None:
+        elif current is not None:
             current.append((line, fenced))
     return sections
 
@@ -154,11 +138,11 @@ def _section_items(section):
             if current:
                 blanks.append("")
             continue
-        depth = _indent(line)
+        expanded = line.expandtabs(4)
+        depth = len(expanded) - len(expanded.lstrip(" "))
         if current and (fenced or depth > base):
             current.extend(blanks)
             blanks.clear()
-            expanded = line.expandtabs(4)
             current.append(expanded[min(base, depth):].rstrip())
             continue
         if current:
@@ -173,8 +157,7 @@ def _blocker_items(verdict):
     reply = without_criteria(without_refuted(verdict))
     for pattern in (SCOPE_LINE_RE, VERDICT_LINE_RE):
         reply = pattern.sub("", reply)
-    sections = _blocker_sections(reply)
-    if sections:
+    if sections := _blocker_sections(reply):
         return [item for section in sections for item in _section_items(section)]
     reply = HEADING_RE.sub("", reply)
     return [line.strip() for line in reply.splitlines() if line.strip()]
