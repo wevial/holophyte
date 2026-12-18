@@ -31,10 +31,12 @@ from holophyte.loop.trim import (
 )
 from holophyte.redact import known_secrets, redact_prose
 from holophyte.redact import safe_print as print
+from holophyte.review.criterion_ids import numbered
 from holophyte.review.reply_parsing import (
     _GO_NAMES,
     _GO_TOKEN,
     _JS_TITLE,
+    _scan_go_subtest,
     test_references,
 )
 from holophyte.stages import checks, record
@@ -49,6 +51,7 @@ QUIET_TOKENS = {tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT
 SKIPPED = re.compile(r"'(?:[^'\\\n]|\\.)*'|\"(?:[^\"\\\n]|\\.)*\""
                      r"|`(?:[^`\\]|\\.)*`|//[^\n]*|/\*.*?\*/", re.S)
 _BRACKETS = {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}
+_CRITERION_GO_TEST = re.compile(r"(?<![\w/.-])(Test\w*(?:/[\w.-]+)+)")
 TEST_VALUE_GATE = """\
 **The test-value gate.** Before adding a test, answer four questions: what
 behavior, invariant or contract does it protect? What credible regression
@@ -152,47 +155,156 @@ def _run_added(wt, base, sha):
 
 def _protected(conn, run_id, wt, sha, criteria, added):
     files = criterion_files(conn, run_id, wt, sha, criteria)
-    cited = _cited(conn, run_id)
+    cited, cited_go = _cited(conn, run_id)
     witnessed = _story_files(conn, run_id)
     held = _reproduced_sha(conn, run_id)
     renamed = ({new: old for old, new in _changed_pairs(wt, held, sha) if new}
                if held else {})
-    reasons = {}
+    reasons, held_go = {}, {}
     for test in added:
         path, _, name = test.partition("::")
-        why = ("in a criterion-named file" if path in files
-               else "cited by the approving review" if _cite_keys(path, name) & cited
-               else "in a story witness file" if path in witnessed
-               else "held at the reproduction commit"
-               if held and _test_ids(wt, held, renamed.get(path, path))[name]
-               else None)
+        in_held = bool(held and _test_ids(wt, held, renamed.get(path, path))[name])
+        why = _direct_protection(path, name, files, cited, witnessed, in_held)
         if why:
             reasons[test] = why
+        if in_held and PurePosixPath(path).suffix == ".go":
+            held_go.setdefault(path, set()).add(name)
+    _protect_go_subtests(wt, sha, added, reasons, cited_go, held_go,
+                         _criterion_go_tests(conn, run_id, criteria))
     return reasons
+
+
+def _direct_protection(path, name, files, cited, witnessed, in_held):
+    if path in files:
+        return "in a criterion-named file"
+    if _cite_keys(path, name) & cited:
+        return "cited by the approving review"
+    if path in witnessed:
+        return "in a story witness file"
+    if in_held:
+        return "held at the reproduction commit"
+    return None
+
+
+def _protect_go_subtests(wt, sha, added, reasons, cited_go, held_go,
+                         criterion_targets):
+    by_file = {}
+    for test in added:
+        path, _, name = test.partition("::")
+        if test not in reasons and PurePosixPath(path).suffix == ".go":
+            by_file.setdefault(path, []).append((test, name))
+    for path, items in by_file.items():
+        _, text = _tree(wt, sha, path)
+        go_paths = _go_paths(text)
+        matched = _matched_go_criteria(text, go_paths, criterion_targets)
+        parents = (set(cited_go.get(path, ())) | matched
+                   | {full for name in held_go.get(path, ())
+                      for full, _ in go_paths.get(name, ())})
+        for test, name in items:
+            if why := _go_subtest_reason(go_paths.get(name, ()), matched,
+                                         parents):
+                reasons[test] = why
+
+
+def _matched_go_criteria(text, go_paths, targets):
+    all_fulls = {full for entries in go_paths.values() for full, _ in entries}
+    return {
+        target for target in targets
+        if any(full == target or full.startswith(f"{target}/")
+               for full in all_fulls)
+        or _scan_go_subtest(text, target) is None
+    }
+
+
+def _matches_go_criterion(full, is_subtest, target):
+    return (full == target or full.startswith(f"{target}/")
+            or target.startswith(f"{full}/")
+            or (is_subtest and "/" not in full
+                and full in target.split("/")[1:]))
+
+
+def _go_subtest_reason(entries, matched, parents):
+    for full, is_subtest in entries:
+        if any(_matches_go_criterion(full, is_subtest, target)
+               for target in matched):
+            return "named by a claimed criterion"
+    for parent in sorted(parents):
+        if any(full.startswith(f"{parent}/") for full, _ in entries):
+            return f"subtest of protected {parent}"
+    return None
+
+
+def _criterion_go_tests(conn, run_id, criteria):
+    targets = set()
+    for _, text in numbered(conn, run_id, criteria):
+        for match in _CRITERION_GO_TEST.finditer(text):
+            cleaned = match.group(1).rstrip("./")
+            if "/" in cleaned:
+                targets.add(cleaned)
+    return targets
+
+
+def _go_span_end(text, match):
+    if match[1] is not None:
+        return match[1], False, _closing(text, _go_body_open(text, match.end() - 1),
+                                         len(text), _GO_TOKEN, {"{": 1, "}": -1})
+    return match[2], True, _closing(text, text.find("(", match.start()),
+                                    len(text), _GO_TOKEN)
+
+
+def _go_paths(text):
+    paths, stack = {}, []
+    for match in _GO_NAMES.finditer(text):
+        if match[1] is None and match[2] is None:
+            continue
+        name, is_subtest, end = _go_span_end(text, match)
+        while stack and stack[-1][1] <= match.start():
+            stack.pop()
+        parts = (*(parent for parent, _ in stack), name)
+        full = "/".join(_go_key(part) for part in parts)
+        paths.setdefault(name, []).append((full, is_subtest))
+        if end is not None:
+            stack.append((name, end))
+    return paths
+
+
+def _entry_refs(entry):
+    refs = [(path, name) for path, _, name
+            in test_references(entry.get("note") or "")]
+    for resolved in entry.get("resolved") or ():
+        path, *_, name = resolved["as"].split("::")
+        refs.append((path, name))
+    return refs
 
 
 def _cited(conn, run_id):
     if conn is None:
-        return set()
+        return set(), {}
     events = store.run_reads.criteria_events(conn, [run_id])
     entries = events[0].payload.get("criteria", []) if events else []
-    cited = set()
+    cited, go_targets = set(), {}
     for entry in entries:
         if entry.get("status") != "met":
             continue
-        for ref in test_references(entry.get("note") or ""):
-            path, _, name = ref
+        for path, name in _entry_refs(entry):
             cited |= _cite_keys(path, name)
-        for resolved in entry.get("resolved") or ():
-            path, *_, name = resolved["as"].split("::")
-            cited |= _cite_keys(path, name)
-    return cited
+            if PurePosixPath(path).suffix == ".go":
+                go_targets.setdefault(path, set()).add(_go_full(name))
+    return cited, go_targets
+
+
+def _go_key(part):
+    return re.sub(r"\s", "_", part)
+
+
+def _go_full(name):
+    return "/".join(_go_key(part) for part in name.split("/"))
 
 
 def _cite_keys(path, name):
     if PurePosixPath(path).suffix != ".go":
         return {f"{path}::{name}"}
-    return {path + "::" + re.sub(r"\s", "_", part) for part in name.split("/")}
+    return {f"{path}::{_go_key(part)}" for part in name.split("/")}
 
 
 def _story_files(conn, run_id):
