@@ -1,4 +1,5 @@
 """A valid story directory: story.md, a witnesses tree and a children directory."""
+import json
 import re
 from pathlib import Path
 
@@ -48,7 +49,7 @@ def write_story(parent, witnesses=2, standing_orders=1, extra="", name="story"):
     return directory
 
 
-def child_body(slug, role, depends_on=(), notes=()):
+def child_body(slug, role, depends_on=(), notes=(), header=False):
     """A valid child ticket; `role` None leaves out its Story section."""
     module = f"tests/test_story_{slug.replace('-', '_')}.py"
     witnesses = re.findall(r"W(\d+)", role or "") if (
@@ -59,7 +60,20 @@ def child_body(slug, role, depends_on=(), notes=()):
             f"`{witness_path(n)}`" for n in witnesses) + "."
     notes = [f"- {note}" for note in notes] or ["- Keep the CSV header."]
     story = ["## Story", "", f"Role: {role}", ""] if role else []
+    if header:
+        deps = (json.dumps(list(depends_on))
+                if isinstance(depends_on, (list, tuple)) else depends_on)
+        front = ["+++", 'ui_change = "none"', "estimate = 20",
+                 f"depends_on = {deps}", "+++"]
+        estimate = []
+    else:
+        front = []
+        estimate = [
+            "## Estimate & dependencies", "",
+            f"Estimate: 20 min · Depends on: {', '.join(depends_on) or 'none'}",
+            ""]
     return "\n".join([
+        *front,
         f"# Orders export step {slug}", "",
         "## Summary", "", summary, "",
         "## What / Why / How", "",
@@ -76,12 +90,11 @@ def child_body(slug, role, depends_on=(), notes=()):
         "```", "",
         "## Implementation notes", "", *notes, "",
         *story,
-        "## Estimate & dependencies", "",
-        f"Estimate: 20 min · Depends on: {', '.join(depends_on) or 'none'}", "",
+        *estimate,
         "## Open questions", "", "- None", ""])
 
 
-def write_children(directory, children):
+def write_children(directory, children, header=False):
     """Replace the children with each (slug, role, depends_on, notes) as
     NN-slug.md, in order."""
     folder = Path(directory) / "children"
@@ -90,5 +103,5 @@ def write_children(directory, children):
         old.unlink()
     for number, (slug, role, depends_on, notes) in enumerate(children, 1):
         (folder / f"{number:02d}-{slug}.md").write_text(
-            child_body(slug, role, depends_on, notes))
+            child_body(slug, role, depends_on, notes, header=header))
     return folder

@@ -517,7 +517,10 @@ def _merged_issue_ids(conn, project_id, child, siblings):
 def _resolve(body, identifiers):
     """`body` with its `Depends on:` sibling slugs made their identifiers."""
     return rewrite_depends(
-        body, lambda deps: [identifiers.get(dep, dep) for dep in deps])
+        body, lambda deps: ([identifiers.get(dep, dep) for dep in deps]
+                            if isinstance(deps, list)
+                            and all(isinstance(dep, str) for dep in deps)
+                            else None))
 
 
 def _ticket_id(conn, project_id, identifier):

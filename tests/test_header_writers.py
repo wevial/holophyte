@@ -189,6 +189,39 @@ class CancelRewireTests(unittest.TestCase):
         self.assertIn("depends_on = []\n", body.split("+++")[1])
         self.assertEqual(json.loads(depends), [])
 
+    def test_canceling_a_dependency_rewrites_malformed_imported_depends_on(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        conn = store.open(str(Path(tmp.name) / "store.db"))
+        self.addCleanup(conn.close)
+        store.init(conn)
+        project_id = store.tickets.ensure_project(conn, "KO", Path(tmp.name))
+        first_body = header_body("First", "estimate = 30\n")
+        second_body = header_body("Second", 'estimate = 30\ndepends_on = "KO-1"\n')
+        store.tickets.mirror_ticket(
+            conn, project_id, linear_issue_id="issue-1", linear_identifier="KO-1",
+            title="First", acceptance_criteria=[], verification_commands=[],
+            time_box_ms=30 * 60 * 1000, body=first_body, board_column="backlog",
+            depends_on=[])
+        store.tickets.mirror_ticket(
+            conn, project_id, linear_issue_id="issue-2", linear_identifier="KO-2",
+            title="Second", acceptance_criteria=[], verification_commands=[],
+            time_box_ms=30 * 60 * 1000, body=second_body, board_column="backlog",
+            depends_on=["issue-1"])
+        (revision,) = conn.execute(
+            "SELECT revision FROM tickets WHERE linearIdentifier = 'KO-1'"
+        ).fetchone()
+
+        store.board.cancel_ticket(conn, project_id, "KO-1", revision,
+                                  "not needed")
+
+        body, depends = conn.execute(
+            "SELECT body, dependsOn FROM tickets WHERE linearIdentifier = 'KO-2'"
+        ).fetchone()
+        self.assertIn("depends_on = []\n", body.split("+++")[1])
+        self.assertNotIn("KO-1", body.split("+++")[1])
+        self.assertEqual(json.loads(depends), [])
+
 
 EVIDENCE_HEADER = '''+++
 estimate = 30
