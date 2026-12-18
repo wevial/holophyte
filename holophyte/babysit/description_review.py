@@ -40,21 +40,22 @@ HEADING_WORDS = (
     r"|summary|required\s+changes?|changes?\s+requested"
 )
 
+_HEADING_LEAD = r"^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*)?"
+_HEADING_TAIL = r"[ \t]*:?(?:\*\*)?:?[ \t]*$"
+
 BLOCKER_HEADING_RE = re.compile(
-    rf"^[ \t]*(?:#{{1,6}}[ \t]+)?(?:\*\*)?(?:{BLOCKER_HEADING_WORDS})"
-    r"(?:\s*\(\d+\))?[ \t]*:?(?:\*\*)?:?[ \t]*$", re.I)
+    rf"{_HEADING_LEAD}(?:{BLOCKER_HEADING_WORDS})"
+    rf"(?:\s*\(\d+\))?{_HEADING_TAIL}", re.I)
 
 HEADING_RE = re.compile(
-    rf"^[ \t]*(?:#{{1,6}}[ \t]+)?(?:\*\*)?(?:{HEADING_WORDS})[ \t]*:?"
-    r"(?:\*\*)?:?[ \t]*$", re.M | re.I)
-
-ATX_HEADING_RE = re.compile(r"^[ \t]*#{1,6}[ \t]+\S")
+    rf"{_HEADING_LEAD}(?:{HEADING_WORDS}){_HEADING_TAIL}", re.M | re.I)
 
 SECTION_END_RE = re.compile(
-    r"^[ \t]*(?:\*\*)?(?:(?:(?:review|open|remaining|description|non-blocking)\s+)?"
+    r"^[ \t]*(?:#{1,6}[ \t]+\S|(?:\*\*)?(?:"
+    r"(?:(?:review|open|remaining|description|non-blocking)\s+)?"
     r"(?:comments?|notes?)(?:\s*\([^)\n]*\))?"
     r"|summary|what\s+i\s+checked|(?:acceptance\s+)?criteria|non-blockers?)"
-    r"[ \t]*:?(?:\*\*)?:?[ \t]*$", re.I)
+    rf"{_HEADING_TAIL})", re.I)
 
 TAG_BRIEF = ("List each blocker as its own item, and tag one about the pull"
              " request description rather than the code with"
@@ -127,7 +128,7 @@ def _indent(line):
 
 
 def _is_heading(line):
-    return bool(ATX_HEADING_RE.match(line) or SECTION_END_RE.match(line))
+    return bool(SECTION_END_RE.match(line))
 
 
 def _blocker_sections(reply):

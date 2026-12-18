@@ -130,9 +130,7 @@ class DescriptionFindingsTests(unittest.TestCase):
                     [HEADED_BLOCKER])
 
     def test_a_code_item_in_a_blocker_section_keeps_the_review_on_a_fix_turn(self):
-        reply = _headed_reply(
-            f'{HEADED_BLOCKER}\n2. [P1] path: "src/app.py" — load() drops the'
-            " tab target.")
+        reply = _headed_reply(f"{HEADED_BLOCKER}\n{HEADED_CODE}")
         self.assertEqual(description_findings(reply, "REQUEST_CHANGES", []), [])
 
     def test_a_reply_without_a_blocker_heading_returns_every_description_item(self):
@@ -150,22 +148,22 @@ class DescriptionFindingsTests(unittest.TestCase):
             "   # not a heading\n"
             "   run()\n"
             "   ```\n"
-            '2. [P1] path: "src/app.py" — load() drops the tab target.'
+            f"{HEADED_CODE}"
         )
         self.assertEqual(
             description_findings(_headed_reply(fenced), "REQUEST_CHANGES", []),
             [])
 
     def test_without_description_strips_a_multiline_blocker_and_sub_bullets(self):
-        code = '2. [P1] path: "src/app.py" — load() drops the tab target.'
         kept, described = without_description(
-            _headed_reply(f"{HEADED_BLOCKER}\n{code}"))
+            _headed_reply(f"{HEADED_BLOCKER}\n{HEADED_CODE}"))
         self.assertEqual(described, [HEADED_BLOCKER])
-        self.assertIn(code, kept)
+        self.assertIn(HEADED_CODE, kept)
         self.assertNotIn("PR description", kept)
         self.assertNotIn("(a) The Summary", kept)
 
 
+HEADED_CODE = '2. [P1] path: "src/app.py" — load() drops the tab target.'
 HEADED_BLOCKER = (
     '1. [P2] path: "PR description" — The pull request description does not'
     " match the diff:\n"
