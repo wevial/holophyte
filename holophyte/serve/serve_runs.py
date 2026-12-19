@@ -137,6 +137,50 @@ def origin_web_url(project):
     return None
 
 
+def _git_stdin(repo, args, text):
+    try:
+        return subprocess.run(
+            ["git", *args], cwd=repo, input=text,
+            capture_output=True, text=True, timeout=GIT_TIMEOUT)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+
+def commit_urls(project, shas, origin):
+    if not origin:
+        return {}
+    candidates = list(dict.fromkeys(
+        sha for sha in shas
+        if sha and not sha.startswith("-") and not any(ch.isspace() for ch in sha)))
+    if not candidates:
+        return {}
+    queries = ["origin/main^{commit}", *(f"{sha}^{{commit}}" for sha in candidates)]
+    checked = _git_stdin(
+        project.path, ("cat-file", "--batch-check=%(objectname) %(objecttype)"),
+        "\n".join(queries) + "\n")
+    if checked is None or checked.returncode != 0:
+        return {}
+    lines = checked.stdout.splitlines()
+    if len(lines) != len(queries):
+        return {}
+    origin_parts = lines[0].split()
+    if len(origin_parts) != 2 or origin_parts[1] != "commit":
+        return {}
+    valid = {
+        sha: parts[0] for sha, line in zip(candidates, lines[1:])
+        if len(parts := line.split()) == 2 and parts[1] == "commit"}
+    if not valid:
+        return {}
+    walked = _git_stdin(
+        project.path, ("rev-list", "--stdin"),
+        "\n".join(["^" + origin_parts[0], *dict.fromkeys(valid.values())]) + "\n")
+    if walked is None or walked.returncode != 0:
+        return {}
+    outside = set(walked.stdout.splitlines())
+    return {sha: f"{origin}/commit/{sha}"
+            for sha, oid in valid.items() if oid not in outside}
+
+
 def commit_url(project, sha, origin):
     """A sha not on `origin/main` would link to a page that does not exist."""
     if not sha or not origin:
@@ -202,12 +246,12 @@ def shipped(project, query=""):
         more = len(runs) > limit
         runs = runs[:limit]
         chains = store.read.run_chains(conn, [run.id for run in runs])
-        turn_counts = {run.id: chain_turns(conn, chains[run.id])
-                       for run in runs}
+        turn_counts = chains_turn_counts(conn, chains)
         reverted = store.read.reverted_runs(conn, [run.id for run in runs])
     finally:
         conn.close()
     origin = origin_web_url(project)
+    urls = commit_urls(project, (run.mergeSha for run in runs), origin)
     return 200, {
         "rows": [{"id": run.id, "ticket": run.linearIdentifier,
                   "ticket_url": run.ticketUrl, "title": run.title,
@@ -218,7 +262,7 @@ def shipped(project, query=""):
                   "estimate_min": (run.timeBoxMs / 60000
                                    if run.timeBoxMs else None),
                   "merge_sha": run.mergeSha,
-                  "commit_url": commit_url(project, run.mergeSha, origin),
+                  "commit_url": urls.get(run.mergeSha),
                   "outcome": run.outcome,
                   "outcome_reason": (run.outcomeReason[:400]
                                      if run.outcomeReason is not None else None),
@@ -241,6 +285,27 @@ def chain_figures(chain, now=None):
             "agent_ms": chain_work(agent_work, chain, now),
             "verify_ms": chain_work(verify_work, chain, now),
             "run_count": len(chain)}
+
+
+def chains_turn_counts(conn, chains):
+    from holophyte.agents.transcripts import TURN_ROLES
+    run_ids = tuple({link.id for chain in chains.values() for link in chain})
+    if not run_ids:
+        return {run_id: 0 for run_id in chains}
+    roles = ", ".join("?" * len(TURN_ROLES))
+    per_run = {}
+    for start in range(0, len(run_ids), 500):
+        chunk = run_ids[start:start + 500]
+        ids = ", ".join("?" * len(chunk))
+        rows = conn.execute(
+            "SELECT runId, COUNT(*) FROM runEvents"
+            f" WHERE runId IN ({ids}) AND kind = 'agent_turn'"
+            " AND json_valid(payload)"
+            f" AND json_extract(payload, '$.role') IN ({roles})"
+            " GROUP BY runId", (*chunk, *TURN_ROLES)).fetchall()
+        per_run.update(rows)
+    return {run_id: sum(per_run.get(link.id, 0) for link in chain)
+            for run_id, chain in chains.items()}
 
 
 def chain_turns(conn, chain):

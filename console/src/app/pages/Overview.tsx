@@ -1,5 +1,4 @@
 import { useContext, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
-import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useHeaderEffect } from "../appearance";
 import { projectColours, useMergedRows } from "../dayLog";
@@ -16,7 +15,7 @@ import { STATE_ICONS, TONE_TEXT } from "../components/StateDot";
 import { WeekBars } from "../components/WeekBars";
 import { firstLoadLine, noticeLines, silentHosts, staleConsole, tokenWanted } from "../notices";
 import { useOverview } from "../overview";
-import { dayAfter, localMonday, prefetchMergedSince, useDayLedger, useMergedSince, usePeerList } from "../queries";
+import { dayAfter, localMonday, useDayLedger, useMergedSince, usePeerList } from "../queries";
 import { keepScope, OriginContext, PollDepsContext, useConsolePeers, type ScopeSearch } from "../scope";
 import type { Tone } from "../state";
 import type { ShippedRow } from "../../lib/types";
@@ -83,7 +82,6 @@ const COLUMNS = [
 export function Overview() {
   const view = useOverview();
   const deps = useContext(PollDepsContext);
-  const client = useQueryClient();
   const [range, setRange] = useState<MergedRange>("today");
   const { mergedRows } = useMergedRows();
   const pageSize = mergedRows === "all" ? Number.POSITIVE_INFINITY : mergedRows;
@@ -94,8 +92,10 @@ export function Overview() {
   const picked = MERGED_RANGES.find((option) => option.value === range) ?? MERGED_RANGES[0];
   const since = rangeSince(picked.value, view.now);
   const log = useDayLedger(view.hosts, view.now, deps);
-  const week = useMergedSince(view.hosts, localMonday(view.now), deps.fetch);
-  const ranged = useMergedSince(view.hosts, since, deps.fetch);
+  const monday = localMonday(view.now);
+  const recent = useMergedSince(view.hosts, rangeSince("7d", view.now), deps.fetch);
+  const weekRows = recent.rows.filter((row) => row.ended_ms >= monday);
+  const rangedRows = since == null ? [] : recent.rows.filter((row) => row.ended_ms >= since);
   const colours = projectColours(view.hosts);
   const origin = useContext(OriginContext);
   const { hosts: everyHost } = useConsolePeers();
@@ -109,8 +109,8 @@ export function Overview() {
   const witnesses = witnessLines(lanes, view.now);
   const waiting = waitingRows(view.hosts, view.pullRequests, view.now);
   const shown = (count: number) => (loaded ? count : undefined);
-  const merged = since == null ? view.mergedToday : ranged.rows;
-  const mergedReady = since == null || ranged.settled;
+  const merged = since == null ? view.mergedToday : rangedRows;
+  const mergedReady = since == null || recent.settled;
   const displayed = merged.slice(0, mergedLimit);
   const lastMerged = useRef<ShippedRow[]>([]);
   const hostBases = new Set(view.hosts.map((host) => host.base));
@@ -192,7 +192,7 @@ export function Overview() {
         </div>
         <div data-overview-column="landed" className="contents min-[1680px]:col-start-2 min-[1680px]:row-start-1 min-[1680px]:flex min-[1680px]:min-w-0 min-[1680px]:flex-col min-[1680px]:gap-10">
           <div ref={weekBars} className={`relative z-20 col-start-2 row-span-full hidden min-w-0 self-start min-[1200px]:sticky min-[1200px]:top-(--column-top) min-[1200px]:block min-[1680px]:static min-[1680px]:z-auto min-[1680px]:self-auto${sectionTop}`}>
-            <WeekBars rows={week.rows} now={view.now} colours={colours} />
+            <WeekBars rows={weekRows} now={view.now} colours={colours} />
           </div>
           <div className="col-start-1 row-start-2 mt-10 min-w-0 min-[1680px]:mt-0">
             <Section
@@ -207,7 +207,7 @@ export function Overview() {
                       {more} more <span aria-hidden="true">→</span>
                     </Link>
                   )}
-                  <Segmented label="Merged range" options={MERGED_RANGES} value={range} onPick={setRange} onPreview={(option) => prefetchMergedSince(client, view.hosts, rangeSince(option, view.now), deps.fetch)} />
+                  <Segmented label="Merged range" options={MERGED_RANGES} value={range} onPick={setRange} />
                 </>
               )}
             >

@@ -281,12 +281,14 @@ def follows_turn(marks, at, trails):
     return before and trails.get(route, True)
 
 
+TURN_ROLES = ('implement', 'review', 'adjudicate', 'write', 'trim')
+
+
 def turns(events):
     """A session beside one turn pairs with it; between two, the route's habit."""
     rows = [(seq, kind, decoded(payload), ended_ms)
             for seq, kind, payload, ended_ms in events]
-    rows = [row for row in rows if row[2].get('role') in
-            ('implement', 'review', 'adjudicate', 'write', 'trim')]
+    rows = [row for row in rows if row[2].get('role') in TURN_ROLES]
     marks = [(kind, data.get('role'), data.get('route')) for _, kind, data, _ in rows]
     result, pending, latest, trails = [], {}, {}, {}
     for at, (seq, kind, data, ended_ms) in enumerate(rows):

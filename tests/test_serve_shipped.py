@@ -138,6 +138,24 @@ class CommitUrlTests(ServeTestCase):
         self.assertEqual({row["merge_sha"] for row in body["rows"]},
                          {self.pushed, self.local, None})
 
+    def test_missing_or_malformed_sha_does_not_drop_valid_links_in_same_page(self):
+        self.build_repository("https://github.com/example/repo.git")
+        missing = "deadbeef" * 5
+        self.seed_merged([self.pushed, missing, "--bad", "has space", self.local])
+        self.start()
+
+        code, _, body = self.request("GET", "/shipped")
+
+        self.assertEqual(code, 200)
+        by_sha = {row["merge_sha"]: row["commit_url"] for row in body["rows"]}
+        self.assertEqual(
+            by_sha[self.pushed],
+            f"https://github.com/example/repo/commit/{self.pushed}")
+        self.assertIsNone(by_sha[missing])
+        self.assertIsNone(by_sha["--bad"])
+        self.assertIsNone(by_sha["has space"])
+        self.assertIsNone(by_sha[self.local])
+
     def test_history_links_a_pushed_merge_as_shipped_does(self):
         self.build_repository("https://github.com/example/repo.git")
         self.seed_merged([self.pushed, self.local])

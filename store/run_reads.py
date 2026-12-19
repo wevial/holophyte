@@ -347,12 +347,16 @@ def finished_runs(conn, limit, before=None, outcomes=None):
             and not SQLITE_INT64_MIN <= before <= SQLITE_INT64_MAX):
         # No run has such an id, and binding it would raise OverflowError.
         return []
-    where = ("r.endedAt IS NOT NULL AND (r.outcome = 'merged' OR r.id ="
-             " (SELECT MAX(x.id) FROM runs x WHERE x.ticketId = r.ticketId))")
-    params = []
-    if outcomes is not None:
-        where += f" AND r.outcome IN ({', '.join('?' for _ in outcomes)})"
-        params.extend(outcomes)
+    if outcomes == ("merged",):
+        where = "r.endedAt IS NOT NULL AND r.outcome = 'merged'"
+        params = []
+    else:
+        where = ("r.endedAt IS NOT NULL AND (r.outcome = 'merged' OR r.id ="
+                 " (SELECT MAX(x.id) FROM runs x WHERE x.ticketId = r.ticketId))")
+        params = []
+        if outcomes is not None:
+            where += f" AND r.outcome IN ({', '.join('?' for _ in outcomes)})"
+            params.extend(outcomes)
     if before is not None:
         where += (" AND (r.endedAt, r.id) < (SELECT endedAt, id FROM runs"
                   " WHERE id = ? AND endedAt IS NOT NULL)")
@@ -364,9 +368,13 @@ def finished_runs(conn, limit, before=None, outcomes=None):
         "    FROM reviewRounds rr WHERE rr.runId = r.id),"
         " r.host, r.mergeSha, r.prUrl, r.outcome, r.outcomeReason,"
         " r.workingMs, r.workStartedAt, t.url, r.verifyMs, r.verifyStartedAt"
-        " FROM runs r JOIN tickets t ON t.id = r.ticketId"
-        f" WHERE {where}"
-        " ORDER BY r.endedAt DESC, r.id DESC LIMIT ?",
+        " FROM (SELECT id, ticketId, startedAt, endedAt, timeBoxMs,"
+        "   reviewRoundCount, host, mergeSha, prUrl, outcome, outcomeReason,"
+        "   workingMs, workStartedAt, verifyMs, verifyStartedAt"
+        f"  FROM runs r WHERE {where}"
+        "  ORDER BY r.endedAt DESC, r.id DESC LIMIT ?) r"
+        " JOIN tickets t ON t.id = r.ticketId"
+        " ORDER BY r.endedAt DESC, r.id DESC",
         (*params, limit)).fetchall()
     return [MergedRun(id=row[0], linearIdentifier=row[1], title=row[2],
                       startedAt=row[3], endedAt=row[4], timeBoxMs=row[5],
