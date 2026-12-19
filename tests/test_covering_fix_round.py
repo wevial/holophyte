@@ -253,9 +253,6 @@ class CoveringFixRoundTests(cases.BabysitHelpers, MergeModeFixture):
         with closing(store.open(str(self.project.store_path))) as conn:
             (run_id,), = conn.execute("SELECT MAX(id) FROM runs").fetchall()
             send_back(conn, run_id, "close the leaked file handle", "maintainer")
-        for path in self.api_dir.iterdir():
-            path.unlink()
-        self.serve(self.pr_state(), self.pr_state())
 
         fake, _ = self.loop(Commit("fix: close the leaked file handle"),
                             changes(FOURTH_FINDING), provider=self.provider())
@@ -288,8 +285,6 @@ class CoveringFixRoundTests(cases.BabysitHelpers, MergeModeFixture):
         self.open_answer.write_text(json.dumps(
             {"data": {"repository":
                       {"pullRequests": {"nodes": [{"url": self.URL}]}}}}))
-        for path in self.api_dir.iterdir():
-            path.unlink()
         self.serve(self.pr_state([self.DEFECT]), self.pr_state())
 
         fake, _ = self.loop(Commit("fresh candidate"), APPROVE, Idle(""),
@@ -316,8 +311,6 @@ class CoveringFixRoundTests(cases.BabysitHelpers, MergeModeFixture):
             store.requeue(conn, ticket.id, "fresh attempt on a new PR")
         gh = self.calls.parent / "gh"
         gh.write_text(gh.read_text().replace(self.URL, second_url))
-        for path in self.api_dir.iterdir():
-            path.unlink()
         self.serve(self.pr_state([self.DEFECT]), self.pr_state())
 
         self.loop(Commit("fresh candidate"), APPROVE, Idle(""),
