@@ -56,8 +56,7 @@ def fix_or_park(project, conn, run_id, provider, task_id, sha, pull, ticket,
         return None, (f"the review of the fix at {sha[:12]} repeated its"
                       f" findings (round {rnd} shares {shared:.2f} of"
                       f" round {earlier}'s){findings}")
-    made = sum(event.kind == ROUND_KIND
-               for event in store.read.narrative_events(conn, run_id))
+    made = _automatic_rounds(conn, run_id)
     if made >= cap:
         return None, (f"{asked} and the automatic fix rounds are used up"
                       f" ([merge] covering_fix_rounds = {cap}){findings}")
@@ -103,7 +102,14 @@ def _round_detail(project, conn, run_id, rnd, sha):
                                                             ALLOWANCE_KIND)]
     if kinds[-1:] == [ALLOWANCE_KIND]:
         return {**detail, "allowance": True}
-    return {**detail, "round": kinds.count(ROUND_KIND)}
+    return {**detail, "round": _automatic_rounds(conn, run_id)}
+
+
+def _automatic_rounds(conn, run_id):
+    return sum(
+        event.kind == ROUND_KIND
+        for run, _ in store.read.pull_request_runs(conn, run_id)
+        for event in store.read.narrative_events(conn, run))
 
 
 def _code_goal(conn, run_id, pull, ticket, verdict, label, note):
