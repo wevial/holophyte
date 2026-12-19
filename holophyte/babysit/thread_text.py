@@ -4,6 +4,7 @@ from holophyte.agents.review_workspace import review_refs
 from holophyte.babysit import maintainer_notes, thread_mentions
 from holophyte.babysit.plain_text import readable
 from holophyte.pr.github import NO_AUTHOR
+from holophyte.review.briefs import CORNER_CASE_RULE
 
 CONVENTIONS_FILES = ("AGENTS.md", "CLAUDE.md")
 CONVENTIONS_CAP = 4000
@@ -102,7 +103,9 @@ def adjudication_brief(pull, threads, ticket, sha, conventions=(), run_id=None):
         "own conventions (its AGENTS.md or CLAUDE.md, quoted above when it "
         "has one) are the reviewer's standard: a thread asking for what "
         "they ask for is concrete. DECLINE is for a thread that asks for "
-        "nothing specific, or asks for what the ticket puts out of scope. "
+        "nothing specific, asks for what the ticket puts out of scope, or "
+        "rests on a trigger no real producer input reaches, including a "
+        f"fixture the reviewer built. {CORNER_CASE_RULE} "
         "HUMAN is for a genuine question, a rejection of the approach, or "
         "anything you would not answer on the operator's behalf. Judge each "
         "thread by its whole conversation: a concrete change stated by a later reply "

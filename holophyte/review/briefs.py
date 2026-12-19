@@ -355,6 +355,18 @@ CORNER_CASE_RULE = (
     "or the ticket is about concurrency.")
 
 
+def covering_reply_brief(project, tag_brief):
+    from holophyte.review.json_reply import reply_brief
+
+    rules = f" {ONE_PASS_RULE} {CORNER_CASE_RULE}"
+    return reply_brief(
+        project,
+        f"{tag_brief}Do not modify anything. End your reply with exactly "
+        "one line:\nVERDICT: APPROVE  or  VERDICT: REQUEST_CHANGES\n"
+        f"If REQUEST_CHANGES, list only concrete blockers.{rules}",
+        rules)
+
+
 EARLIER_ROUNDS = "Findings of the earlier review rounds, by round:"
 
 

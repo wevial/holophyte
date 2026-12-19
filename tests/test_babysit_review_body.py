@@ -346,6 +346,42 @@ class ReviewBodyFindingTests(MergeModeFixture):
                             provider=self.provider())
         self.assertIn(reply, fake.turns[fake.roles.index("adjudicate")].goal)
 
+    def test_adjudication_brief_requires_a_realistic_trigger_and_keeps_human_rule(self):
+        from holophyte.babysit.thread_text import adjudication_brief
+        from holophyte.pr.github import PullRequest, Thread
+        from holophyte.review.briefs import CORNER_CASE_RULE
+
+        self.configure('[merge]\nmode = "pr"\napprove = "human"\n')
+        self.fake_route(states=[self.with_review(self.pr_state()),
+                                self.pr_state()])
+        fake, _ = self.loop(Commit("initial work"), APPROVE, Idle(""),
+                            Reply("THREAD 1: DECLINE -- no real input reaches it"),
+                            provider=self.provider())
+        brief = fake.turns[fake.roles.index("adjudicate")].goal
+        self.assertEqual(brief.count(CORNER_CASE_RULE), 1)
+        self.assertIn(
+            "DECLINE is for a thread that asks for nothing specific, asks for "
+            "what the ticket puts out of scope, or rests on a trigger no real "
+            "producer input reaches, including a fixture the reviewer built.",
+            brief)
+        human_rule = (
+            "HUMAN is for a genuine question, a rejection of the approach, or "
+            "anything you would not answer on the operator's behalf.")
+        self.assertIn(human_rule, brief)
+
+        pull = PullRequest(host="github.com", owner="o", name="n", number=7,
+                           url=self.URL)
+        person = Thread(
+            id="T_1", path="src/app.py", line=10, author="maintainer",
+            body="Why this shape?", url=f"{self.URL}#discussion_r1",
+            author_kind="user")
+        person_brief = adjudication_brief(pull, (person,), "the ticket", "a" * 40)
+        self.assertIn(human_rule, person_brief)
+        self.assertIn(
+            "Never DECLINE a person's thread: the factory does not argue with "
+            "a person; a DECLINE on it is read as HUMAN.",
+            person_brief)
+
 
 class NoteTriageParseTests(unittest.TestCase):
     def test_a_verdict_without_a_reason_does_not_swallow_the_next_line(self):
