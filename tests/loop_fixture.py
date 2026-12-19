@@ -581,7 +581,11 @@ class MergeModeFixture(LoopFixture):
         every branch, is swallowed, or with `fetch_from`
         runs the real fetch of that repository's branches into origin's
         remote-tracking refs; the merge's fetch of `main` alone leaves an
-        `origin/main` a test set, and otherwise points it at the target's.
+        `origin/main` a test set, and otherwise points it at the target's;
+        a single-branch `git fetch origin REF` while `origin` still points at
+        `ORIGIN` stays local too (fetching from `fetch_from` or failing
+        without touching the network), while a test that repointed `origin` at
+        a local bare repository runs real `git`.
         `push_exit` and `push_sh` control push failure and an optional
         delay; a pull request's REST close (`PATCH`, KO-611) answers
         closed, or fails with `close_exit`. A push
@@ -637,6 +641,10 @@ class MergeModeFixture(LoopFixture):
             f' >/dev/null || "{real_git}" update-ref refs/remotes/origin/main'
             " refs/heads/main; exit 0" if fetch_from is None else
             f'exec "{real_git}" fetch -q "{fetch_from}" "$3"')
+        branch_fetch = (
+            'echo "fake origin: no remote branch" >&2; exit 1'
+            if fetch_from is None else
+            f'exec "{real_git}" fetch -q "{fetch_from}" "$3"')
         # Pushes are witnessed in push_log, and ls-remote reads that remote
         # head independently of the API; ancestry and worktrees use real git.
         (bindir / "git").write_text(
@@ -648,6 +656,9 @@ class MergeModeFixture(LoopFixture):
             'if [ "$1" = fetch ] && [ "$#" = 3 ] && [ "$2" = origin ] &&'
             ' [ "$3" = +refs/heads/main:refs/remotes/origin/main ];'
             f" then {main_fetch}; fi\n"
+            'if [ "$1" = fetch ] && [ "$#" = 3 ] && [ "$2" = origin ] &&'
+            f' [ "$("{real_git}" remote get-url origin 2>/dev/null)" ='
+            f' "{self.ORIGIN}" ]; then {branch_fetch}; fi\n'
             'if [ "$1" = ls-remote ] && [ "$2" = origin ]; then\n'
             f'  tail -1 "{self.push_log}" | awk -v ref="$3"'
             ' \'{print $2 "\\t" ref}\'\n'

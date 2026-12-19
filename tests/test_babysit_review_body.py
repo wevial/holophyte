@@ -346,6 +346,32 @@ class ReviewBodyFindingTests(MergeModeFixture):
                             provider=self.provider())
         self.assertIn(reply, fake.turns[fake.roles.index("adjudicate")].goal)
 
+    def test_adjudication_brief_requires_a_realistic_trigger_and_keeps_human_rule(self):
+        from holophyte.review.briefs import CORNER_CASE_RULE
+
+        self.configure('[merge]\nmode = "pr"\napprove = "human"\n'
+                       'human_threads = "act"\n')
+        person = ("src/app.py", 10, ("maintainer", "User"), "Why this shape?")
+        self.fake_route(states=[self.with_review(self.pr_state([person]))])
+        fake, _ = self.loop(
+            Commit("initial work"), APPROVE, Idle(""),
+            Reply("THREAD 1: HUMAN -- genuine question\n"
+                  "THREAD 2: DECLINE -- no real input reaches it"),
+            provider=self.provider())
+        brief = fake.turns[fake.roles.index("adjudicate")].goal
+        self.assertEqual(brief.count(CORNER_CASE_RULE), 1)
+        self.assertIn(
+            "DECLINE is for a thread that asks for nothing specific, asks for "
+            "what the ticket puts out of scope, or rests on a trigger no real "
+            "producer input reaches, including a fixture the reviewer built.",
+            brief)
+        self.assertIn(
+            "HUMAN is for a genuine question, a rejection of the approach, or "
+            "anything you would not answer on the operator's behalf.", brief)
+        self.assertIn(
+            "Never DECLINE a person's thread: the factory does not argue with "
+            "a person; a DECLINE on it is read as HUMAN.", brief)
+
 
 class NoteTriageParseTests(unittest.TestCase):
     def test_a_verdict_without_a_reason_does_not_swallow_the_next_line(self):

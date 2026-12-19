@@ -137,8 +137,9 @@ class AdjudicationBriefTests(unittest.TestCase):
         self.assertIn("The repository's AGENTS.md:\n\n# Guide\n\nKeep it KISS "
                       "and DRY.", text)
         self.assertIn("DECLINE is for a thread that asks for nothing "
-                      "specific, or asks for what the ticket puts out of "
-                      "scope.", text)
+                      "specific, asks for what the ticket puts out of "
+                      "scope, or rests on a trigger no real producer input "
+                      "reaches, including a fixture the reviewer built.", text)
         self.assertNotIn("style preference", text)
 
     def test_the_rule_and_no_excerpt_without_a_conventions_file(self):
