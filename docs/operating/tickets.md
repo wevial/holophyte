@@ -174,6 +174,35 @@ verdict line says. So:
   and a plural that a one-item fixture cannot produce both failed real
   runs.
 
+A ticket that adds a parser, matcher, classifier or protection rule lists
+its supported forms, states the fail-safe behaviour for any unlisted form
+(for example "when unsure, keep the test"), and puts "other forms are
+follow-ups" in Out of scope. A closed list of forms gives the reviewer a
+boundary, and the fail-safe direction makes an unlisted form a follow-up
+instead of a blocker. For example, a matcher ticket:
+
+```
+## What / Why / How
+
+**What:** Match top-level `def test_*` functions and `def test_*` methods
+inside a `class …(unittest.TestCase)` body to guard tests against accidental
+removal. When unsure or given any unlisted form, keep the test.
+
+## Out of scope
+
+- Other forms are follow-ups (nested helpers, aliased base classes,
+  dynamically generated tests).
+
+## Acceptance criteria
+
+- [ ] Given a top-level `def test_a` or a `def test_b` inside a
+  `unittest.TestCase` subclass, when matched, then both are classified as
+  protected tests (a test in `tests/test_test_matcher.py` witnesses both).
+- [ ] Given an unlisted form such as an aliased base class, when matched,
+  then the matcher falls back to keeping the test (a test in
+  `tests/test_test_matcher.py` witnesses the fallback).
+```
+
 ## Filing and editing
 
 ```
