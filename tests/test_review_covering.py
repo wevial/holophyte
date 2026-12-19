@@ -1,6 +1,7 @@
 """Covering reviewers can see which prior-approval witnesses are void."""
 
 import contextlib
+import itertools
 import json
 import re
 import shlex
@@ -199,36 +200,47 @@ class CoveringReviewFixture(unittest.TestCase):
             ["git", *args], cwd=self.root, text=True, stderr=subprocess.PIPE
         ).strip()
 
-    def commit(self, *paths):
+    def commit(self, *paths, text="changed\n"):
         for path in paths:
             file = self.root / path
             file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_text("changed\n")
+            file.write_text(text)
         self.git("add", ".")
         self.git("commit", "-qm", "commit")
         return self.git("rev-parse", "HEAD")
 
-    def review_fix(self, rest, evidence=None, config=None):
+    def review_fix(self, rest=None, evidence=None, config=None, *,
+                   replies=(), fix=None, fix_note=None):
         from holophyte.babysit import babysitter
-        from holophyte.loop import review_round
+        from holophyte.loop import implement, review_round
 
         self.prompts = []
+        pending = iter(replies)
 
         def capture(target, role, goal, *args, **kwargs):
             self.prompts.append(goal)
-            raise Captured
+            try:
+                return next(pending)
+            except StopIteration:
+                raise Captured
 
         with contextlib.ExitStack() as stack:
             stack.enter_context(
                 patch.object(review_round, "agent", side_effect=capture))
             stack.enter_context(patch.object(review_round, "set_phase"))
-            stack.enter_context(patch.object(babysitter, "_next_round", return_value=2))
+            stack.enter_context(patch.object(
+                babysitter, "_next_round", side_effect=itertools.count(2)))
             stack.enter_context(
                 patch.object(babysitter, "run_verify", return_value=(True, "ok")))
-            stack.enter_context(patch.object(github, "rest", rest))
+            stack.enter_context(patch.object(
+                github, "rest", rest or Mock(return_value={"body": DESCRIPTION})))
             if evidence is not None:
                 stack.enter_context(patch.object(
                     babysitter, "evidence_brief", return_value=evidence))
+            if fix is not None:
+                stack.enter_context(patch.object(
+                    implement, "_transport_timed", side_effect=fix))
+                stack.enter_context(patch.object(github, "push_branch"))
             with self.assertRaises(Captured):
                 babysitter._review_fix(
                     project=Mock(config=Mock(
@@ -237,9 +249,8 @@ class CoveringReviewFixture(unittest.TestCase):
                     branch="task", wt=self.root, sha=self.head,
                     reviewed=self.approved, beat_s=1, pull=PULL,
                     ticket="Fix `holophyte/fix.py`.", verify_cmd="true",
-                    contracts=())
-        (prompt,) = self.prompts
-        return prompt
+                    contracts=(), fix_note=fix_note)
+        return self.prompts if replies else self.prompts[0]
 
 
 class CoveringScopeQuestionTests(CoveringReviewFixture):
@@ -285,11 +296,10 @@ class CoveringPullRequestDescriptionTests(CoveringReviewFixture):
 
 class CoveringReviewRulesTests(CoveringReviewFixture):
     def test_prompt_carries_one_pass_and_corner_case_rules_in_json_and_text_forms(self):
-        rest = Mock(return_value={"body": DESCRIPTION})
-        json_prompt = self.review_fix(rest)
+        json_prompt = self.review_fix()
         text_prompt = self.review_fix(
-            rest, config={"merge": {"approve": "auto"},
-                          "agents": {"reviewer": "reviewer --lines"}})
+            config={"merge": {"approve": "auto"},
+                    "agents": {"reviewer": "reviewer --lines"}})
 
         self.assertIn("Your reply is one JSON object", json_prompt)
         self.assertIn("VERDICT: APPROVE  or  VERDICT: REQUEST_CHANGES", text_prompt)
@@ -301,59 +311,30 @@ class CoveringReviewRulesTests(CoveringReviewFixture):
 
     def test_rejected_covering_review_keeps_reviewed_none_after_fix(self):
         from holophyte.babysit import babysitter
-        from holophyte.loop import implement, review_round
 
-        prompts, reviewed_args, fixed_shas = [], [], []
+        reviewed_args, fixed_shas = [], []
         original_covering = babysitter._covering_review
 
         def record_covering(*args, **kwargs):
             reviewed_args.append(args[8])
             return original_covering(*args, **kwargs)
 
-        def fake_agent(target, role, goal, *args, **kwargs):
-            prompts.append(goal)
-            if len(prompts) == 1:
-                return ("- holophyte/fix.py:1 [p1] [correctness] guard missing\n"
-                        "SCOPE late/drift.py: needed — prior change\n"
-                        "VERDICT: REQUEST_CHANGES")
-            raise Captured
-
         def fake_fix(*args, **kwargs):
-            (self.root / "holophyte/fix.py").write_text("changed\n# guarded\n")
-            self.git("add", "holophyte/fix.py")
-            self.git("commit", "-qm", "fix: add guard")
-            fixed_shas.append(self.git("rev-parse", "HEAD"))
+            fixed_shas.append(self.commit("holophyte/fix.py",
+                                          text="changed\n# guarded\n"))
             return ("Fixed.", False)
 
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(patch.object(
-                babysitter, "_covering_review", side_effect=record_covering))
-            stack.enter_context(
-                patch.object(review_round, "agent", side_effect=fake_agent))
-            stack.enter_context(patch.object(review_round, "set_phase"))
-            stack.enter_context(
-                patch.object(implement, "_transport_timed", side_effect=fake_fix))
-            stack.enter_context(
-                patch.object(babysitter, "_next_round", side_effect=[2, 3]))
-            stack.enter_context(
-                patch.object(babysitter, "run_verify", return_value=(True, "ok")))
-            stack.enter_context(patch.object(github, "push_branch"))
-            stack.enter_context(
-                patch.object(github, "rest", return_value={"body": DESCRIPTION}))
-            with self.assertRaises(Captured):
-                babysitter._review_fix(
-                    project=Mock(path=self.root, config=Mock(
-                        return_value={"merge": {"approve": "auto"}})),
-                    conn=None, run_id=602, provider=None, task_id=1,
-                    branch="task", wt=self.root, sha=self.head,
-                    reviewed=self.approved, beat_s=1, pull=PULL,
-                    ticket="Fix `holophyte/fix.py`.", verify_cmd="true",
-                    contracts=(), fix_note="add the missing guard")
+        with patch.object(babysitter, "_covering_review",
+                          side_effect=record_covering):
+            first, second = self.review_fix(
+                replies=("- holophyte/fix.py:1 [p1] [correctness] guard missing\n"
+                         "SCOPE late/drift.py: needed — prior change\n"
+                         "VERDICT: REQUEST_CHANGES",),
+                fix=fake_fix, fix_note="add the missing guard")
 
         self.assertEqual(len(fixed_shas), 1)
         self.assertNotEqual(fixed_shas[0], self.head)
         self.assertEqual(reviewed_args, [self.approved, None])
-        first, second = prompts
         self.assertIn(f"candidate was approved at {self.approved}", first)
         self.assertNotIn("early/drift.py", first)
         self.assertIn("read the whole candidate, the fixes included", second)
