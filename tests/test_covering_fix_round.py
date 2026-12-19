@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import sys
 import unittest
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -14,10 +16,16 @@ import babysit_fixture as cases  # noqa: E402
 from fake_agent import APPROVE, Commit, Idle, Reply  # noqa: E402
 from loop_fixture import BRANCH, MergeModeFixture  # noqa: E402
 
+import store  # noqa: E402
+import store.read  # noqa: E402
+from holophyte.loop.stop import abort_run  # noqa: E402
 from holophyte.review.json_reply import read_reply  # noqa: E402
+from store.operator_notes import send_back  # noqa: E402
 
 NEW_FINDING = "Blocker: src/loader.py:4 drops the empty-input default."
 OTHER_FINDING = "Blocker: src/parser.py:9 reads past the end of the buffer."
+THIRD_FINDING = "Blocker: src/writer.py:12 leaks the file handle."
+FOURTH_FINDING = "Blocker: src/encoder.py:21 truncates multibyte output."
 CONTRACT_PATH = "app/(client)/contracts/[id]/page.tsx"
 
 
@@ -231,6 +239,103 @@ class CoveringFixRoundTests(cases.BabysitHelpers, MergeModeFixture):
                       self.fix_note(fake, 8))
         self.assertEqual(self.automatic_rounds(), 2)
         self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
+    def spend_two_rounds(self):
+        self.rejected_fix('approve = "auto"\n',
+                          Commit("fix: keep the empty-input default"),
+                          changes(OTHER_FINDING),
+                          Commit("fix: bound buffer read"),
+                          changes(THIRD_FINDING))
+        self.assertEqual(self.automatic_rounds(), 2)
+
+    def test_second_attempt_on_same_pr_after_two_rounds_parks_as_used_up(self):
+        self.spend_two_rounds()
+        with closing(store.open(str(self.project.store_path))) as conn:
+            (run_id,), = conn.execute("SELECT MAX(id) FROM runs").fetchall()
+            send_back(conn, run_id, "close the leaked file handle", "maintainer")
+        for path in self.api_dir.iterdir():
+            path.unlink()
+        self.serve(self.pr_state(), self.pr_state())
+
+        fake, _ = self.loop(Commit("fix: close the leaked file handle"),
+                            changes(FOURTH_FINDING), provider=self.provider())
+
+        self.assertEqual(fake.roles, ["implement", "review"])
+        self.assertIn("the automatic fix rounds are used up ([merge]"
+                      " covering_fix_rounds = 2)", self.question())
+        self.assertEqual(self.automatic_rounds(), 2)
+        self.assertEqual(self.read("SELECT outcome, prUrl FROM runs ORDER BY id"),
+                         [("abandoned", self.URL), (None, self.URL)])
+        self.assertFalse(self.merges())
+
+    def test_failed_attempt_automatic_rounds_count_against_same_pr_cap(self):
+        class DirtyReply(Idle):
+            def play(self, cwd, turn):
+                (cwd / "unfinished.txt").write_text("unfinished\n")
+                return self.reply
+
+        with patch("holophyte.loop.implement._sweep_tree"):
+            self.rejected_fix('approve = "auto"\n',
+                              Commit("fix: keep the empty-input default"),
+                              changes(OTHER_FINDING),
+                              DirtyReply("stuck mid-fix"))
+        self.assertEqual(self.automatic_rounds(), 2)
+        self.assertEqual(self.read("SELECT outcome, prUrl FROM runs ORDER BY id"),
+                         [("failed", self.URL)])
+        with closing(store.open(str(self.project.store_path))) as conn:
+            ticket = store.read.ticket_by_identifier(conn, "KO-131")
+            store.requeue(conn, ticket.id, "retry the same pull request")
+        self.open_answer.write_text(json.dumps(
+            {"data": {"repository":
+                      {"pullRequests": {"nodes": [{"url": self.URL}]}}}}))
+        for path in self.api_dir.iterdir():
+            path.unlink()
+        self.serve(self.pr_state([self.DEFECT]), self.pr_state())
+
+        fake, _ = self.loop(Commit("fresh candidate"), APPROVE, Idle(""),
+                            Reply("THREAD 1: ADDRESS -- a real crash"),
+                            Commit("fix: retry default load()"),
+                            changes(FOURTH_FINDING), provider=self.provider())
+
+        self.assertEqual(fake.roles[4:], ["implement", "review"])
+        self.assertIn("the automatic fix rounds are used up ([merge]"
+                      " covering_fix_rounds = 2)", self.question())
+        self.assertEqual(self.automatic_rounds(), 2)
+        self.assertEqual(self.read("SELECT outcome, prUrl FROM runs ORDER BY id"),
+                         [("failed", self.URL), (None, self.URL)])
+        self.assertFalse(self.merges())
+
+    def test_second_attempt_on_different_pr_gets_its_own_automatic_fix_rounds(self):
+        second_url = "https://github.com/example/repo/pull/8"
+        self.spend_two_rounds()
+        with closing(store.open(str(self.project.store_path))) as conn:
+            (run_id,), = conn.execute("SELECT MAX(id) FROM runs").fetchall()
+            abort_run(self.project, conn, run_id, "start over on a new PR",
+                      provider=self.provider(), close=True)
+            ticket = store.read.ticket_by_identifier(conn, "KO-131")
+            store.requeue(conn, ticket.id, "fresh attempt on a new PR")
+        gh = self.calls.parent / "gh"
+        gh.write_text(gh.read_text().replace(self.URL, second_url))
+        for path in self.api_dir.iterdir():
+            path.unlink()
+        self.serve(self.pr_state([self.DEFECT]), self.pr_state())
+
+        self.loop(Commit("fresh candidate"), APPROVE, Idle(""),
+                  Reply("THREAD 1: ADDRESS -- a real crash"),
+                  Commit("fix: new PR default load()"), changes(NEW_FINDING),
+                  Commit("fix: new PR empty-input default"),
+                  changes(OTHER_FINDING),
+                  Commit("fix: new PR buffer read"), APPROVE, Idle(""),
+                  provider=self.provider())
+
+        self.assertEqual(self.read("SELECT outcome, prUrl FROM runs ORDER BY id"),
+                         [("abandoned", self.URL), ("merged", second_url)])
+        self.assertEqual(
+            self.read("SELECT runId, count(*) FROM runEvents"
+                      " WHERE kind = 'covering_fix_round'"
+                      " GROUP BY runId ORDER BY runId"),
+            [(1, 2), (2, 2)])
+        self.assertEqual(len(self.merges()), 1)
 
 
 if __name__ == "__main__":
