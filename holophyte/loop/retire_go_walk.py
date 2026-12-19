@@ -81,7 +81,7 @@ def _frame_arg_items(cur, param_specs):
     spec = param_specs[fn_idx] if kind == "ret" else None
     for slot_or_idx, vals in raw_args:
         slot = (_param_index(spec, slot_or_idx)
-                if spec is not None else slot_or_idx)
+                if spec is not None and slot_or_idx >= 0 else slot_or_idx)
         if slot is not None:
             for val in vals:
                 items.append((slot, val))

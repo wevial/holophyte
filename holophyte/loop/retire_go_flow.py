@@ -16,6 +16,7 @@ from holophyte.loop.retire_go_types import (
     _is_go_ident,
     _is_lit_brace,
     _is_shadowed,
+    _preceded_by_kw,
     _scope_lookup,
     _skip_ws_back,
     _skip_ws_fwd,
@@ -554,6 +555,11 @@ def _specialize_target(tgt, self_idx, cells, specialize):
                 _specialize_target(v, self_idx, cells, specialize)
                 for v in vals)))
             for j, vals in tgt[2])
+        if tgt[0] == "ret":
+            spec_fn = specialize(tgt[1], self_idx, cells)
+            if isinstance(spec_fn, tuple) and spec_fn[0] == "snap":
+                return ("ret", spec_fn[1], new_args + spec_fn[2])
+            return ("ret", spec_fn, new_args)
         return (tgt[0], tgt[1], new_args)
     return tgt
 
@@ -664,7 +670,8 @@ def _emit_known_calls(masked, sites, site_args, flow, func_returners, t_paths,
                                        t_paths, base_t_paths)
             ctp = ch_tps[0][1] if ch_tps else site.t_prefix
             for rv in ret_vals:
-                edges.append((ctp[0], ctp[1], rv, (), ch_tps))
+                spec_rv = _specialize_target(rv, self_idx, cells, specialize)
+                edges.append((ctp[0], ctp[1], spec_rv, (), ch_tps))
         outer, outer_idx = _enclosing_call(sites, site.start)
         _dispatch_value(
             site.start, ret_vals, outer, outer_idx, cells, flow.return_spans,
@@ -732,3 +739,89 @@ def _is_go_value_ref(masked, start, end):
         return True
     name, _ = _ident_back(masked, i)
     return name == "return"
+
+
+def _preceded_by_call_target(masked, paren_pos, bound):
+    prev = _skip_ws_back(masked, paren_pos - 1)
+    if prev < bound:
+        return False
+    if masked[prev] in ")]}":
+        return True
+    name, _ = _ident_back(masked, prev)
+    return bool(name) and name not in ("return", "go", "defer", "case")
+
+
+def _iife_call_span(masked, f_pos, bend, bound, limit):
+    lo, hi = f_pos, bend
+    while True:
+        prev = _skip_ws_back(masked, lo - 1)
+        nxt = _skip_ws_fwd(masked, hi + 1, limit)
+        if (prev >= bound and masked[prev] == "("
+                and nxt < limit and masked[nxt] == ")"
+                and not _preceded_by_call_target(masked, prev, bound)):
+            lo, hi = prev, nxt
+        else:
+            break
+    nxt = hi + 1
+    while nxt < limit and masked[nxt] in " \t\r":
+        nxt += 1
+    if nxt < limit and masked[nxt] == "(":
+        close = _closing_masked(masked, nxt)
+        if 0 <= close <= limit:
+            return lo, nxt, close
+    return None
+
+
+def _iife_call_spans(masked, closures, indexed, bound, limit):
+    calls = {}
+    for (_, _, _, _, bend), (f_pos, cidx) in zip(closures, indexed):
+        if span := _iife_call_span(masked, f_pos, bend, bound, limit):
+            calls[cidx] = span
+    return calls
+
+
+def _record_iife_cells(body_masked, owner_idx, child_iifes, flow,
+                       all_iife_cells):
+    for cidx, (call_start, _, _) in child_iifes.items():
+        cells = (flow.exit_cells
+                 if _preceded_by_kw(body_masked, call_start - 1, "defer")
+                 else flow.closure_cells.get(cidx, {}))
+        all_iife_cells[cidx] = (owner_idx, cells)
+
+
+def _iife_rhs_sites(masked, start, end, asub, subtests, child_closures,
+                    iife_calls, seen_open):
+    sites = []
+    for f_pos, idx in child_closures:
+        call = iife_calls.get(idx)
+        if (call is None or not (start <= f_pos < end)
+                or _enclosing_sub_idx(subtests, f_pos) != asub):
+            continue
+        _, open_p, close_p = call
+        if open_p not in seen_open:
+            seen_open.add(open_p)
+            sites.append(_CallSite(
+                f_pos, open_p, close_p,
+                _call_arg_spans(masked, open_p, close_p),
+                "known", (idx,), (), (), None, False))
+    return sites
+
+
+def _make_iife_site(masked, f_pos, call_start, open_p, close_p, cidx, end,
+                    subtests, self_idx, t_paths, base_t_paths):
+    arg_t_paths = _call_arg_t_paths(
+        masked, open_p, close_p, t_paths, base_t_paths)
+    arg_tp = arg_t_paths[0][1] if arg_t_paths else None
+    sub_idx = _enclosing_sub_idx(subtests, f_pos)
+    fallback = ((subtests[sub_idx].owner, subtests[sub_idx].rel)
+                if sub_idx is not None else ((self_idx, -1), ()))
+    nxt = _skip_ws_fwd(masked, close_p + 1, end)
+    chained = None
+    if nxt < end and masked[nxt] == "(":
+        close2 = _closing_masked(masked, nxt)
+        if close2 >= 0:
+            chained = (nxt, close2)
+    return _CallSite(
+        f_pos, open_p, close_p, _call_arg_spans(masked, open_p, close_p),
+        "known", (cidx,), arg_tp or fallback, arg_t_paths, chained,
+        _preceded_by_kw(masked, call_start - 1, "defer"))

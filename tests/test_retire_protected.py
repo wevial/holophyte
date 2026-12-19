@@ -1473,6 +1473,28 @@ class GoSubtestProtectionTests(RetireFixture):
         self.assertIn(f"{SENT}::G0", result["candidates"])
         self.assertIn(f"{SENT}::G0Again", result["candidates"])
 
+    def test_iife_keeps_callback_bindings_and_ignores_unused_args(self):
+        code = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestThreadSent(t *testing.T) {\n'
+            '\tfunc(cb func(*testing.T)) { cb(t) }(leaf)\n'
+            '\tfunc(cb func(*testing.T)) {\n'
+            '\t\tt.Run("In", func(t *testing.T) {})\n\t}(unused)\n'
+            '\tt.Run("G", func(f, _ func(*testing.T)) func(*testing.T) {\n'
+            '\t\treturn f\n\t}(fac, unused))\n}\n'
+            'func leaf(t *testing.T) { t.Run("Default", func(t *testing.T) {}) }\n'
+            'func fac(t *testing.T) { t.Run("Fac", func(t *testing.T) {}) }\n'
+            'func unused(t *testing.T) { t.Run("Extra", func(t *testing.T) {}) }\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given an IIFE with callbacks, invoked ones stay protected.",
+            f"verified by {SENT}::TestThreadSent",
+            (Files("work", {SENT: code}),), Idle("keep all"),
+        )
+        want = {f"{SENT}::{n}" for n in ("TestThreadSent", "Default", "In", "G", "Fac")}
+        self.assertEqual(set(protected), want)
+        self.assertEqual(result["candidates"], [f"{SENT}::Extra"])
+
 
 if __name__ == "__main__":
     unittest.main()

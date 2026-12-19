@@ -21,10 +21,13 @@ from holophyte.loop.retire_go_flow import (
     _filter_closure_snap,
     _go_local_callees,
     _go_param_spec,
+    _iife_call_spans,
+    _iife_rhs_sites,
     _in_binding_only,
     _is_go_value_ref,
-    _param_names,
+    _make_iife_site,
     _place_rhs_target,
+    _record_iife_cells,
 )
 from holophyte.loop.retire_go_types import (
     _BRACKETS,
@@ -339,13 +342,16 @@ def _go_paths(text):
     nodes = [_GoNode(name, recv, paren, pend, bopen, bend)
              for _, name, recv, paren, pend, bopen, bend in funcs]
     top_closures = _find_closures(text, top, 0, len(top))
-    top_indexed = _append_closures(nodes, top, top_closures)
-    top_clean = _mask_spans(top, [(bo + 1, be) for _, _, _, bo, be in top_closures])
+    top_indexed = _append_closures(
+        nodes, top, top_closures, func_returners=func_returners)
+    top_iifes = _iife_call_spans(top, top_closures, top_indexed, 0, len(top))
+    top_clean = _mask_closures(top, top_closures)
     base_env = _GoEnv({}, pkg_fields, pkg_embeds, returns, pkg_types,
                       pkg_structs, {})
     pkg_env = base_env._replace(vars=_go_pkg_vars(top_clean, base_env))
     pkg_callees = _go_pkg_var_callees(
-        top_clean, free_funcs, methods, pkg_env, top_indexed, func_returners)
+        top_clean, free_funcs, methods, pkg_env, top_indexed, top_iifes,
+        func_returners)
     (subtests, edges, ret_targets, param_specs,
      test_param_idxs, closure_owners) = _build_go_graph(
         text, masked, nodes, recvs, free_funcs, methods, pkg_env, pkg_callees,
@@ -365,26 +371,43 @@ def _t_paths_at(t_paths, base_t_paths, pos):
     return snap
 
 
+def _returns_func(masked, params_end, body_open):
+    return bool(re.match(
+        r"\s*(?:\(\s*(?:[^\W\d]\w*\s+)?)?func\s*\(",
+        masked[params_end + 1:body_open]))
+
+
+def _mask_closures(masked, closures):
+    spans = []
+    for _, paren, pend, bopen, bend in closures:
+        spans.append((paren + 1, pend))
+        spans.append((pend + 1, bopen))
+        spans.append((bopen + 1, bend))
+    return _mask_spans(masked, spans)
+
+
 def _append_closures(nodes, masked, closures, parent_env=None, t_paths=None,
-                     base_t_paths=None, owner_idx=None):
+                     base_t_paths=None, owner_idx=None, func_returners=None):
     indexed = []
     for f_pos, paren, pend, bopen, bend in closures:
-        indexed.append((f_pos, len(nodes)))
+        cidx = len(nodes)
+        indexed.append((f_pos, cidx))
         c_env = _go_env_at(parent_env, f_pos) if parent_env is not None else None
         c_t_paths = (_t_paths_at(t_paths, base_t_paths or {}, f_pos)
                      if t_paths is not None else None)
         nodes.append(_GoNode(None, None, paren, pend, bopen, bend,
                              c_env, None, c_t_paths, owner_idx))
+        if func_returners is not None and _returns_func(masked, pend, bopen):
+            func_returners.add(cidx)
     return indexed
 
 
 def _prepare_go_node(text, masked, nodes, idx, recvs, methods, pkg_env,
-                     closure_owners, templates):
+                     closure_owners, templates, func_returners):
     node = nodes[idx]
     recv = recvs[idx] if idx < len(recvs) else (None, None)
     closures = _find_closures(text, masked, node.body_open + 1, node.body_end)
-    body_masked = _mask_spans(
-        masked, [(bo + 1, be) for _, _, _, bo, be in closures])
+    body_masked = _mask_closures(masked, closures)
     env, shadowed = _go_func_env(
         body_masked, recv, node.paren, node.params_end,
         node.body_open, node.body_end, node.parent_env or pkg_env)
@@ -392,33 +415,37 @@ def _prepare_go_node(text, masked, nodes, idx, recvs, methods, pkg_env,
         text, body_masked, node.body_open + 1, node.body_end, env, methods)
     if extra:
         closures = sorted(closures + extra)
-        body_masked = _mask_spans(
-            masked, [(bo + 1, be) for _, _, _, bo, be in closures])
+        body_masked = _mask_closures(masked, closures)
     spec = _go_param_spec(body_masked, node.paren + 1, node.params_end)
     test_params = _go_test_params(body_masked, node.paren + 1, node.params_end)
     base_t_paths = node.parent_t_paths or {}
     subs, t_paths, tp_idxs = _go_body_subtests(
         text, body_masked, node, idx, env, methods, spec[0], test_params)
     child_indexed = _append_closures(
-        nodes, body_masked, closures, env, t_paths, base_t_paths, idx)
+        nodes, masked, closures, env, t_paths, base_t_paths, idx,
+        func_returners=func_returners)
+    child_iifes = _iife_call_spans(
+        body_masked, closures, child_indexed, node.body_open + 1, node.body_end)
     if child_indexed:
         closure_owners.add(idx)
         templates.update(cidx for _, cidx in child_indexed)
     return (body_masked, env, shadowed, subs, t_paths, base_t_paths,
-            child_indexed, spec, test_params, tp_idxs)
+            child_indexed, child_iifes, spec, test_params, tp_idxs)
 
 
 def _build_go_graph(text, masked, nodes, recvs, free_funcs, methods, pkg_env,
                     pkg_callees, func_returners):
     subtests, edges, ret_targets, param_specs, test_param_idxs = (
         [], [], [], [], [])
-    closure_owners, all_cbindings = set(), {}
+    closure_owners, all_cbindings, all_iife_cells = set(), {}, {}
     templates, variants, variant_counts = set(), {}, {}
     fallbacks, in_progress = {}, set()
 
     def specialize(cidx, self_idx, cells):
         if cidx not in all_cbindings:
             return cidx
+        if cidx in all_iife_cells:
+            self_idx, cells = all_iife_cells[cidx]
         snap = _filter_closure_snap(
             _closure_snap(cidx, self_idx, cells, all_cbindings, nodes),
             cidx, nodes)
@@ -426,11 +453,17 @@ def _build_go_graph(text, masked, nodes, recvs, free_funcs, methods, pkg_env,
         if key in variants:
             return variants[key]
         if variant_counts.get(cidx, 0) >= 64:
-            return _closure_fallback(
+            res = _closure_fallback(
                 cidx, self_idx, cells, snap, nodes, fallbacks, in_progress,
                 specialize)
+            fb_idx = res if isinstance(res, int) else res[1]
+            if cidx in func_returners:
+                func_returners.add(fb_idx)
+            return res
         v_idx = len(nodes)
         nodes.append(nodes[cidx]._replace(parent_callees=snap))
+        if cidx in func_returners:
+            func_returners.add(v_idx)
         variants[key] = v_idx
         variant_counts[cidx] = variant_counts.get(cidx, 0) + 1
         return v_idx
@@ -446,29 +479,34 @@ def _build_go_graph(text, masked, nodes, recvs, free_funcs, methods, pkg_env,
             next_new += 1
             continue
         (body_masked, env, shadowed, subs, t_paths, base_t_paths,
-         child_indexed, spec, test_params, tp_idxs) = _prepare_go_node(
-            text, masked, nodes, next_new, recvs, methods, pkg_env,
-            closure_owners, templates)
+         child_indexed, child_iifes, spec, test_params, tp_idxs) = (
+            _prepare_go_node(
+                text, masked, nodes, next_new, recvs, methods, pkg_env,
+                closure_owners, templates, func_returners))
         subtests.append(subs)
         param_specs.append(spec)
         test_param_idxs.append(tp_idxs)
         node = nodes[next_new]
 
         def rhs_callees(s, e, asub, state, _bm=body_masked, _subs=subs,
-                        _env=env, _sh=shadowed, _ci=child_indexed):
+                        _env=env, _sh=shadowed, _ci=child_indexed,
+                        _ii=child_iifes):
             return _rhs_callees(
                 _bm, s, e, asub, _subs, free_funcs, methods, _env, _sh,
-                pkg_callees, state, _ci, func_returners)
+                pkg_callees, state, _ci, _ii, func_returners)
 
         flow = _go_local_callees(
             body_masked, node.body_open, node.body_end, subs, env, shadowed,
             pkg_callees, node.parent_callees or {}, child_indexed, rhs_callees,
             next_new, spec[0], test_params)
         all_cbindings.update(flow.closure_bindings)
+        _record_iife_cells(
+            body_masked, next_new, child_iifes, flow, all_iife_cells)
         n_edges, n_rets = _go_body_calls(
             body_masked, node.body_open, node.body_end, subs, free_funcs,
             methods, env, shadowed, pkg_callees, func_returners, flow,
-            child_indexed, next_new, t_paths, base_t_paths, specialize)
+            child_indexed, child_iifes, next_new, t_paths, base_t_paths,
+            specialize)
         edges.append(n_edges)
         ret_targets.append(n_rets)
         next_new += 1
@@ -514,20 +552,20 @@ def _go_func_returns(masked, funcs, recvs, types):
                             re.sub(r"\[[^\]]*\]", "", part))
         if tokens and tokens[-1] in types:
             returns[(recvs[i][1], name)] = tokens[-1]
-        if re.match(r"\s*(?:\(\s*)?func\s*\(", ret_text):
+        if _returns_func(masked, params_end, body_open):
             func_returners.add(i)
     return returns, func_returners
 
 
 def _pkg_rhs_callees(top, start, end, free_funcs, methods, env, top_closures,
-                     func_returners):
+                     top_iifes, func_returners):
     return tuple(dict.fromkeys(_rhs_callees(
         top, start, end, None, (), free_funcs, methods, env, {}, {}, {},
-        top_closures, func_returners)))
+        top_closures, top_iifes, func_returners)))
 
 
 def _go_pkg_var_callees(top, free_funcs, methods, env, top_closures,
-                        func_returners):
+                        top_iifes, func_returners):
     callees = {}
     for _, _, names, _, _, rhs_start, rhs_end in _go_assignments(
             top, 0, len(top)):
@@ -538,11 +576,11 @@ def _go_pkg_var_callees(top, free_funcs, methods, env, top_closures,
             for name, (pstart, pend) in zip(names, parts):
                 if name != "_" and (found := _pkg_rhs_callees(
                         top, pstart, pend, free_funcs, methods, env,
-                        top_closures, func_returners)):
+                        top_closures, top_iifes, func_returners)):
                     callees[name] = found
         elif found := _pkg_rhs_callees(
                 top, rhs_start, rhs_end, free_funcs, methods, env,
-                top_closures, func_returners):
+                top_closures, top_iifes, func_returners):
             for name in names:
                 if name != "_":
                     callees[name] = found
@@ -592,9 +630,7 @@ def _find_closures(text, masked, start, end):
         if span is None:
             continue
         body_end = span[4]
-        nxt = _skip_ws_fwd(masked, body_end + 1, end)
-        if (nxt < end and masked[nxt] == "(") or _is_inline_run_cb(
-                text, masked, f_pos, body_end, start):
+        if _is_inline_run_cb(text, masked, f_pos, body_end, start):
             continue
         closures.append(span)
         prev_end = body_end + 1
@@ -680,41 +716,6 @@ def _go_cb_param_span(text, masked, a1_start, a1_end):
     return (params[0] if params else None), bopen, bend
 
 
-def _find_inline_iifes(text, masked, start, end):
-    found = []
-    for match in re.finditer(r"\bfunc\s*\(", masked[start:end]):
-        f_pos = start + match.start()
-        open_p = start + match.end() - 1
-        params_end = _closing_masked(masked, open_p)
-        bopen = _go_body_open(text, open_p) if 0 <= params_end < end else -1
-        bend = _closing_brace(masked, bopen, end) if 0 <= bopen < end else -1
-        if bopen < 0 or bend >= end:
-            continue
-        call_open = _skip_ws_fwd(masked, bend + 1, end)
-        if call_open < end and masked[call_open] == "(":
-            call_end = _closing_masked(masked, call_open)
-            if 0 <= call_end <= end:
-                found.append((f_pos, open_p, params_end, bopen, bend,
-                              call_open, call_end))
-    return found
-
-
-def _bind_iife_t_paths(masked, payload, t_paths, base_t_paths):
-    _, open_p, params_end, bopen, bend, call_open, call_end = payload
-    pnames = _param_names(masked, open_p + 1, params_end)
-    args = _split_top_spans(masked, call_open + 1, call_end, ",")
-    for idx, pname in enumerate(pnames):
-        if pname == "_":
-            continue
-        val = None
-        if idx < len(args):
-            rname, rpos = _go_simple_ident(
-                masked, args[idx][1], args[idx][0], whole=True)
-            if rname:
-                val = _scope_lookup(t_paths, base_t_paths, rname, rpos)
-        t_paths.setdefault(pname, []).append((bopen, bend, val))
-
-
 def _bind_t_path_assign(masked, item, body_open, body_end, env,
                         t_paths, base_t_paths):
     lstart, _, names, type_span, op, rhs_start, rhs_end = item
@@ -792,8 +793,6 @@ def _go_body_subtests(text, masked, node, self_idx, env, methods, pnames,
     events = (
         [(m.start(), 0, m) for m in _GO_RUN.finditer(masked, start + 1, end)]
         + [(item[0], 1, item) for item in _go_assignments(masked, start + 1, end)]
-        + [(item[0], 2, item)
-           for item in _find_inline_iifes(text, masked, start + 1, end)]
     )
     events.sort(key=lambda entry: (entry[0], entry[1]))
     subtests = []
@@ -801,17 +800,15 @@ def _go_body_subtests(text, masked, node, self_idx, env, methods, pnames,
         if kind == 0:
             _record_go_run(text, masked, payload, start, end, self_idx, env,
                            methods, subtests, t_paths, base_t_paths)
-        elif kind == 1:
+        else:
             _bind_t_path_assign(masked, payload, start, end, env,
                                 t_paths, base_t_paths)
-        else:
-            _bind_iife_t_paths(masked, payload, t_paths, base_t_paths)
     return subtests, t_paths, tuple(tp_idxs)
 
 
 def _rhs_callees(masked, start, end, asub, subtests, free_funcs, methods, env,
                  shadowed, pkg_callees, local_callees, child_closures,
-                 func_returners):
+                 iife_calls, func_returners):
     known, refs, seen_open = [], [], set()
     for ref in _GO_REF.finditer(masked, start, end):
         if _enclosing_sub_idx(subtests, ref.start()) != asub:
@@ -831,9 +828,13 @@ def _rhs_callees(masked, start, end, asub, subtests, free_funcs, methods, env,
                     "known", targets, (), (), None, False))
         else:
             refs.append((ref.start(), targets))
+    known.extend(_iife_rhs_sites(
+        masked, start, end, asub, subtests, child_closures, iife_calls,
+        seen_open))
     found, site_args = [], {s.open_p: {} for s in known}
     for f_pos, idx in child_closures:
-        if start <= f_pos < end and _enclosing_sub_idx(subtests, f_pos) == asub:
+        if (idx not in iife_calls and start <= f_pos < end
+                and _enclosing_sub_idx(subtests, f_pos) == asub):
             _place_rhs_target(known, site_args, found, f_pos, (idx,))
     for pos, targets in refs:
         _place_rhs_target(known, site_args, found, pos, targets)
@@ -853,8 +854,8 @@ def _recv_t_path(masked, dot_pos, bound, t_paths, base_t_paths):
 
 
 def _collect_call_sites(masked, start, end, subtests, free_funcs, methods, env,
-                        shadowed, pkg_callees, flow, self_idx, t_paths,
-                        base_t_paths):
+                        shadowed, pkg_callees, flow, child_closures,
+                        iife_calls, self_idx, t_paths, base_t_paths):
     sites, value_refs, seen_open = [], [], set()
     run_dots = {sub.dot_pos for sub in subtests}
     for sub in subtests:
@@ -866,9 +867,19 @@ def _collect_call_sites(masked, start, end, subtests, free_funcs, methods, env,
                     sub.dot_pos, open_p, sub.run_end,
                     _call_arg_spans(masked, open_p, sub.run_end),
                     "t_run", (), (sub.owner, sub.rel), (), None, False))
+    for f_pos, cidx in child_closures:
+        if call := iife_calls.get(cidx):
+            call_start, open_p, close_p = call
+            if open_p not in seen_open:
+                seen_open.add(open_p)
+                sites.append(_make_iife_site(
+                    masked, f_pos, call_start, open_p, close_p, cidx, end,
+                    subtests, self_idx, t_paths, base_t_paths))
     for match in _GO_REF.finditer(masked, start + 1, end):
         pos = match.start()
-        if pos in run_dots or any(ls <= pos < le for ls, le in flow.lhs_spans):
+        if (pos in run_dots
+                or (match.group("dot") is None and match.group("name") == "func")
+                or any(ls <= pos < le for ls, le in flow.lhs_spans)):
             continue
         targets, is_call = _go_ref_targets(
             masked, match, free_funcs, methods, env, shadowed, pkg_callees,
@@ -921,14 +932,15 @@ def _make_call_site(masked, match, open_p, close_p, targets, start, end,
 
 def _go_body_calls(masked, start, end, subtests, free_funcs, methods, env,
                    shadowed, pkg_callees, func_returners, flow, child_closures,
-                   self_idx, t_paths, base_t_paths, specialize):
+                   iife_calls, self_idx, t_paths, base_t_paths, specialize):
     sites, value_refs = _collect_call_sites(
         masked, start, end, subtests, free_funcs, methods, env, shadowed,
-        pkg_callees, flow, self_idx, t_paths, base_t_paths)
+        pkg_callees, flow, child_closures, iife_calls, self_idx, t_paths,
+        base_t_paths)
     edges, rets = [], []
     site_args = {s.open_p: {} for s in sites if s.kind == "known"}
     items = [(f_pos, (cidx,), flow.closure_cells.get(cidx, {}))
-             for f_pos, cidx in child_closures]
+             for f_pos, cidx in child_closures if cidx not in iife_calls]
     items.extend((pos, tgts, flow.ref_cells.get(pos, {}))
                  for pos, tgts in value_refs)
     for pos, tgts, pos_cells in items:
