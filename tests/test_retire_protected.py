@@ -1168,27 +1168,36 @@ class GoSubtestProtectionTests(RetireFixture):
             'func TestCompact(t *testing.T) {\n'
             '\thelper(t, nil, nil, leaf)\n'
             '\thelperCompactT(t, nil, leafTwo)\n'
+            '\thelperGrouped(t, nil, nil, leafThree)\n'
             '}\n\n'
-            'func helper(t *testing.T, n[]int, p*int, cb func(*testing.T)) {\n'
+            'func helper(t *testing.T, \u6570[]int, p*int, cb func(*testing.T)) {\n'
             '\tcb(t)\n'
             '}\n'
             'func helperCompactT(t*testing.T, n[]int, cb func(*testing.T)) {\n'
             '\tt.Run("Compact", cb)\n'
             '}\n'
+            'func helperGrouped(t *testing.T, \u6570, \u5024 []int,'
+            ' cb func(*testing.T)) {\n'
+            '\tcb(t)\n'
+            '}\n'
             'func leaf(t *testing.T) { t.Run("LeafCase", func(t *testing.T) {}) }\n'
             'func leafTwo(t *testing.T) { t.Run("TwoCase", func(t *testing.T) {}) }\n'
+            'func leafThree(t *testing.T) {\n'
+            '\tt.Run("ThreeCase", func(t *testing.T) {})\n'
+            '}\n'
             'func unused(t *testing.T) { t.Run("ExtraCase", func(t *testing.T) {}) }\n'
         )
         _, result, protected = self.run_go_retire(
-            "Given compact parameter declarations, then callback slots stay aligned"
-            " (TestCompact/LeafCase, TestCompact/Compact/TwoCase).",
+            "Given compact and Unicode parameter declarations, then callback"
+            " slots stay aligned (TestCompact/LeafCase,"
+            " TestCompact/Compact/TwoCase, TestCompact/ThreeCase).",
             "verified by running go test",
             (Files("work", {SENT: compact}),),
             Idle("every candidate passes the gate"),
         )
         self.assertEqual(set(protected), {
             f"{SENT}::TestCompact", f"{SENT}::LeafCase",
-            f"{SENT}::Compact", f"{SENT}::TwoCase",
+            f"{SENT}::Compact", f"{SENT}::TwoCase", f"{SENT}::ThreeCase",
         })
         self.assertEqual(result["candidates"], [f"{SENT}::ExtraCase"])
 
@@ -1306,11 +1315,11 @@ class GoSubtestProtectionTests(RetireFixture):
             '\t\thelperRev(child, t)\n'
             '\t})\n'
             '}\n\n'
-            'func helper(parent, child *testing.T) {\n'
+            'func helper(parent *testing . T, child *testing . T) {\n'
             '\tparent.Run("OnParent", func(t *testing.T) {})\n'
             '\tchild.Run("OnChild", func(t *testing.T) {})\n'
             '}\n'
-            'func helperRev(first, second *testing.T) {\n'
+            'func helperRev(first, second *testing . T) {\n'
             '\tfirst.Run("FirstSub", func(t *testing.T) {})\n'
             '\tsecond.Run("SecondSub", func(t *testing.T) {})\n'
             '}\n'
@@ -1330,6 +1339,139 @@ class GoSubtestProtectionTests(RetireFixture):
         self.assertEqual(result["candidates"], [
             f"{SENT}::FirstSub", f"{SENT}::OnParent", f"{SENT}::RevGroup",
         ])
+
+    def test_factory_returned_closure_retains_bound_callback_argument(self):
+        code = (
+            'package sent\n\nimport "testing"\n\n'
+            'func bind(fn func(*testing.T)) func(*testing.T) {\n'
+            '\treturn func(t *testing.T) { fn(t) }\n'
+            '}\n'
+            'func passthrough(fn func(*testing.T)) func(*testing.T) {\n'
+            '\treturn fn\n'
+            '}\n'
+            'func TestA(t *testing.T) {\n'
+            '\tt.Run("Group", bind(leaf))\n'
+            '\tt.Run("Direct", passthrough(directLeaf))\n'
+            '}\n'
+            'func leaf(t *testing.T) { t.Run("Leaf", func(t *testing.T) {}) }\n'
+            'func directLeaf(t *testing.T) {\n'
+            '\tt.Run("DirectLeaf", func(t *testing.T) {})\n'
+            '}\n'
+            'func unused(t *testing.T) { t.Run("Extra", func(t *testing.T) {}) }\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given a factory returning a closure over its callback arg, then"
+            " both wrapped and direct returns protect their subtests"
+            " (TestA/Group/Leaf, TestA/Direct/DirectLeaf).",
+            "verified by running go test",
+            (Files("work", {SENT: code}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestA", f"{SENT}::Group", f"{SENT}::Leaf",
+            f"{SENT}::Direct", f"{SENT}::DirectLeaf",
+        })
+        self.assertEqual(result["candidates"], [f"{SENT}::Extra"])
+
+    def test_deep_returned_callback_factory_chain_resolves_without_recursion_error(
+        self,
+    ):
+        depth = sys.getrecursionlimit() + 100
+        parts = [
+            'package sent\n\nimport "testing"\n\n',
+            'func TestChain(t *testing.T) {\n'
+            '\tt.Run("Group", f0(leaf))\n'
+            '}\n',
+        ]
+        for i in range(depth):
+            parts.append(
+                f'func f{i}(fn func(*testing.T)) func(*testing.T) {{\n'
+                f'\treturn f{i + 1}(fn)\n}}\n'
+            )
+        parts.append(
+            f'func f{depth}(fn func(*testing.T)) func(*testing.T) {{ return fn }}\n'
+            'func leaf(t *testing.T) { t.Run("Leaf", func(t *testing.T) {}) }\n'
+            'func extra(t *testing.T) { t.Run("Extra", func(t *testing.T) {}) }\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given a deep factory return chain, then resolution completes"
+            " without RecursionError (TestChain/Group/Leaf).",
+            "verified by running go test",
+            (Files("work", {SENT: "".join(parts)}), Idle("nothing to trim")),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestChain", f"{SENT}::Group", f"{SENT}::Leaf",
+        })
+        self.assertEqual(result["candidates"], [f"{SENT}::Extra"])
+
+    def test_recursive_helper_swapping_receivers_protects_nested_subtest(self):
+        code = (
+            'package sent\n\nimport "testing"\n\n'
+            'func TestA(t *testing.T) {\n'
+            '\tt.Run("Group", func(child *testing.T) {\n'
+            '\t\twalk(1, t, child)\n'
+            '\t})\n'
+            '\tdive(t)\n'
+            '}\n\n'
+            'func walk(n int, a, b *testing.T) {\n'
+            '\ta.Run("Leaf", func(t *testing.T) {})\n'
+            '\tif n > 0 {\n'
+            '\t\twalk(n-1, b, a)\n'
+            '\t}\n'
+            '}\n'
+            'func dive(t *testing.T) {\n'
+            '\tt.Run("Step", func(c *testing.T) { dive(c) })\n'
+            '}\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given a recursive helper swapping testing receivers, then the"
+            " swapped child path is protected while path-extending recursion"
+            " terminates (TestA/Group/Leaf).",
+            "verified by running go test",
+            (Files("work", {SENT: code}),),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestA", f"{SENT}::Group", f"{SENT}::Leaf",
+        })
+        self.assertEqual(result["candidates"], [f"{SENT}::Step"])
+
+    def test_closure_invocations_past_variant_limit_do_not_reuse_first_binding(
+        self,
+    ):
+        count = 65
+        body = [
+            'package sent\n\nimport "testing"\n\n',
+            'func TestA(t *testing.T) {\n',
+            '\tnext := f0\n',
+            '\tcb := func(inner *testing.T) { next(inner) }\n',
+            '\tt.Run("G0", cb)\n',
+            '\tt.Run("G0Again", cb)\n',
+        ]
+        for i in range(1, count):
+            body.append(f'\tnext = f{i}\n\tt.Run("G{i}", cb)\n')
+        body.append('}\n\n')
+        for i in range(count):
+            body.append(
+                f'func f{i}(t *testing.T) {{\n'
+                f'\tt.Run("Leaf{i}", func(t *testing.T) {{}})\n}}\n'
+            )
+        code = "".join(body)
+        _, result, protected = self.run_go_retire(
+            "Given more than 64 distinct closure bindings, then the 65th group"
+            " protects only its own leaf and does not inherit the first"
+            " (TestA/G64).",
+            "verified by running go test",
+            (Files("work", {SENT: code}), Idle("nothing to trim")),
+            Idle("every candidate passes the gate"),
+        )
+        self.assertEqual(set(protected), {
+            f"{SENT}::TestA", f"{SENT}::G64", f"{SENT}::Leaf64",
+        })
+        self.assertIn(f"{SENT}::Leaf0", result["candidates"])
+        self.assertIn(f"{SENT}::G0", result["candidates"])
+        self.assertIn(f"{SENT}::G0Again", result["candidates"])
 
 
 if __name__ == "__main__":

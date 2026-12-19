@@ -1,5 +1,6 @@
 """Go type, struct field, and receiver resolution for the retire pass."""
 import re
+import unicodedata
 from typing import NamedTuple
 
 _BRACKETS = {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}
@@ -12,7 +13,37 @@ _GO_ASSIGN = re.compile(
 _GO_NAMED_DECL = re.compile(
     r"^\s*(?P<names>[A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s+(?P<typ>.+?)\s*$",
     re.S)
-_GO_TEST_TYPE = re.compile(r"^\*?\s*[A-Za-z_]\w*\.(?:T|B|F|TB)\s*$")
+
+
+def _is_go_ident_start(ch):
+    return ch == "_" or unicodedata.category(ch)[0] == "L"
+
+
+def _is_go_ident_cont(ch):
+    cat = unicodedata.category(ch)
+    return ch == "_" or cat[0] == "L" or cat == "Nd"
+
+
+def _go_ident_end(text, start):
+    if start >= len(text) or not _is_go_ident_start(text[start]):
+        return start
+    i = start + 1
+    while i < len(text) and _is_go_ident_cont(text[i]):
+        i += 1
+    return i
+
+
+def _is_go_ident(text):
+    return bool(text) and _go_ident_end(text, 0) == len(text)
+
+
+def _is_go_test_type(typ):
+    text = typ.strip()
+    if text.startswith("*"):
+        text = text[1:].lstrip()
+    pkg, sep, name = text.partition(".")
+    return (bool(sep) and _is_go_ident(pkg.rstrip())
+            and name.lstrip() in ("T", "B", "F", "TB"))
 
 
 class _GoEnv(NamedTuple):
@@ -260,19 +291,21 @@ def _go_inline_func_params(masked, start, end, env, scoped, shadowed):
 
 
 def _split_go_named_param(raw):
-    m = re.match(r"\s*([A-Za-z_]\w*)(.+)$", raw, re.S)
-    if not m or m[1] in _GO_TYPE_KWS:
+    start = _skip_ws_fwd(raw, 0)
+    end = _go_ident_end(raw, start)
+    name = raw[start:end]
+    if not name or name in _GO_TYPE_KWS:
         return None
-    rest = m[2]
+    rest = raw[end:]
     typ = rest.strip()
-    if not typ:
+    if not rest or not typ:
         return None
     if rest[0].isspace() or rest.startswith(("*", "...", "<-", "(")):
-        return m[1], m.start(2), typ
+        return name, end, typ
     if rest[0] == "[":
         close = _closing_masked(rest, 0)
         if close >= 0 and rest[close + 1:].strip():
-            return m[1], m.start(2), typ
+            return name, end, typ
     return None
 
 
@@ -283,7 +316,7 @@ def _go_param_types(masked, start, end, env):
         part = raw.strip()
         if not part:
             continue
-        if re.fullmatch(r"[A-Za-z_]\w*", part):
+        if _is_go_ident(part):
             pending.append(part)
             continue
         parsed = _split_go_named_param(raw)
@@ -691,7 +724,7 @@ def _go_test_params(masked, start, end):
         part = raw.strip()
         if not part:
             continue
-        if re.fullmatch(r"[A-Za-z_]\w*", part):
+        if _is_go_ident(part):
             pending.append(part)
             continue
         parsed = _split_go_named_param(raw)
@@ -699,7 +732,7 @@ def _go_test_params(masked, start, end):
             pending.clear()
             continue
         pname, _, typ = parsed
-        if _GO_TEST_TYPE.match(typ):
+        if _is_go_test_type(typ):
             found.extend(n for n in (*pending, pname) if n != "_")
         pending.clear()
     return found

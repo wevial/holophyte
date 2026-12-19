@@ -637,6 +637,7 @@ class MergeModeFixture(LoopFixture):
             f' >/dev/null || "{real_git}" update-ref refs/remotes/origin/main'
             " refs/heads/main; exit 0" if fetch_from is None else
             f'exec "{real_git}" fetch -q "{fetch_from}" "$3"')
+        base_origin = self.ORIGIN.removesuffix(".git")
         branch_fetch = (
             'echo "fake origin: fetch refused" >&2; exit 1'
             if fetch_from is None else
@@ -654,7 +655,8 @@ class MergeModeFixture(LoopFixture):
             f" then {main_fetch}; fi\n"
             'if [ "$1" = fetch ] && [ "$#" = 3 ] && [ "$2" = origin ]; then\n'
             f'  case "$("{real_git}" remote get-url origin 2>/dev/null)" in\n'
-            f'    "https://github.com/example/repo"*) {branch_fetch};;\n'
+            f'    "{self.ORIGIN}"|"{base_origin}"|"{base_origin}/")'
+            f" {branch_fetch};;\n"
             '  esac\n'
             'fi\n'
             'if [ "$1" = ls-remote ] && [ "$2" = origin ]; then\n'

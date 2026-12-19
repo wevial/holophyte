@@ -221,6 +221,7 @@ PINNED = {
     "holophyte/loop/retire_go.py": 1,
     "holophyte/loop/retire_go_flow.py": 1,
     "holophyte/loop/retire_go_types.py": 1,
+    "holophyte/loop/retire_go_walk.py": 1,
     "holophyte/loop/trim.py": 3,
     "holophyte/loop/trim_brief.py": 0,
     "holophyte/loop/test_removal.py": 2,

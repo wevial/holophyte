@@ -25,7 +25,6 @@ from holophyte.loop.retire_go_flow import (
     _is_go_value_ref,
     _param_names,
     _place_rhs_target,
-    _walk_go_paths,
 )
 from holophyte.loop.retire_go_types import (
     _BRACKETS,
@@ -49,7 +48,14 @@ from holophyte.loop.retire_go_types import (
     _scope_lookup,
     _skip_ws_back,
     _skip_ws_fwd,
+    _split_go_named_param,
     _split_top_spans,
+)
+from holophyte.loop.retire_go_walk import (
+    _build_ancestors,
+    _closure_fallback,
+    _ResolveCtx,
+    _walk_go_paths,
 )
 from holophyte.review.criterion_ids import numbered
 from holophyte.review.reply_parsing import _GO_TOKEN
@@ -72,7 +78,7 @@ _GO_RUN = re.compile(r"\.Run\s*\(")
 _GO_DQ_LIT = re.compile(r'^"((?:[^"\\\n]|\\.)*)"$')
 _GO_RAW_LIT = re.compile(r"^`([^`]*)`$")
 _GO_LEAD_DQ = re.compile(r'^"((?:[^"\\\n]|\\.)*)"')
-_GO_REF = re.compile(r"(?P<dot>\.)?(?P<name>[A-Za-z_]\w*)")
+_GO_REF = re.compile(r"(?P<dot>\.)?(?P<name>[^\W\d]\w*)")
 
 
 class _GoNode(NamedTuple):
@@ -408,6 +414,7 @@ def _build_go_graph(text, masked, nodes, recvs, free_funcs, methods, pkg_env,
         [], [], [], [], [])
     closure_owners, all_cbindings = set(), {}
     templates, variants, variant_counts = set(), {}, {}
+    fallbacks, in_progress = {}, set()
 
     def specialize(cidx, self_idx, cells):
         if cidx not in all_cbindings:
@@ -419,7 +426,9 @@ def _build_go_graph(text, masked, nodes, recvs, free_funcs, methods, pkg_env,
         if key in variants:
             return variants[key]
         if variant_counts.get(cidx, 0) >= 64:
-            return next(v for (bc, _), v in variants.items() if bc == cidx)
+            return _closure_fallback(
+                cidx, self_idx, cells, snap, nodes, fallbacks, in_progress,
+                specialize)
         v_idx = len(nodes)
         nodes.append(nodes[cidx]._replace(parent_callees=snap))
         variants[key] = v_idx
@@ -469,13 +478,14 @@ def _build_go_graph(text, masked, nodes, recvs, free_funcs, methods, pkg_env,
 
 def _collect_go_paths(nodes, subtests, edges, ret_targets, param_specs,
                       test_param_idxs, closure_owners):
+    ctx = _ResolveCtx(ret_targets, param_specs, closure_owners,
+                      _build_ancestors(nodes), {})
     paths = {}
     for i, node in enumerate(nodes):
         if node.name is not None and node.recv is None and node.name.startswith("Test"):
             _add_go_path(paths, node.name, (go_key(node.name),))
             _walk_go_paths(i, (go_key(node.name),), subtests, edges,
-                           ret_targets, param_specs, test_param_idxs,
-                           closure_owners, paths, _add_go_path)
+                           test_param_idxs, ctx, paths, _add_go_path)
     return paths
 
 
@@ -665,8 +675,8 @@ def _go_cb_param_span(text, masked, a1_start, a1_end):
         return None, -1, -1
     params = _go_test_params(masked, open_p + 1, params_end)
     if not params:
-        m = re.match(r"\s*([A-Za-z_]\w*)\s+\S", masked[open_p + 1:params_end])
-        params = [m[1]] if m and m[1] != "_" else []
+        parsed = _split_go_named_param(masked[open_p + 1:params_end])
+        params = [parsed[0]] if parsed and parsed[0] != "_" else []
     return (params[0] if params else None), bopen, bend
 
 

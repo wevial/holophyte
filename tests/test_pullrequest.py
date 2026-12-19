@@ -995,6 +995,30 @@ class MergeModePullRequestTests(MergeModeFixture):
         self.assertIn("Linear: KO-131", body)
         self.assertNotIn("## One-time witnesses", body)
 
+    def test_fake_route_branch_fetch_only_intercepts_fixture_origin(self):
+        self.fake_route()
+        bare = self.worktrees.parent / "other.git"
+        self.git("init", "-q", "--bare", str(bare))
+        self.git("fetch", "-q", str(self.target), "main:other-branch", cwd=bare)
+        refspec = "+refs/heads/other-branch:refs/remotes/origin/other-branch"
+        for fixture_url in (self.ORIGIN, self.ORIGIN.removesuffix(".git")):
+            self.git("remote", "set-url", "origin", fixture_url)
+            res = subprocess.run(
+                ["git", "fetch", "origin", refspec],
+                cwd=self.target, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("fake origin: fetch refused", res.stderr)
+        other_url = "https://github.com/example/repo-other"
+        self.git("config", f"url.{bare}.insteadOf", other_url)
+        self.git("remote", "set-url", "origin", other_url)
+        res = subprocess.run(
+            ["git", "fetch", "origin", refspec],
+            cwd=self.target, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            self.git("rev-parse", "refs/remotes/origin/other-branch").strip(),
+            self.base)
+
 
 if __name__ == "__main__":
     unittest.main()
