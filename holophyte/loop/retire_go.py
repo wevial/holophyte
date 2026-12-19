@@ -4,15 +4,8 @@ from typing import NamedTuple
 
 from holophyte.loop.retire_go_flow import (
     _GO_BUILTINS,
-    _after_call_open,
-    _after_colon,
-    _after_type_args,
-    _after_value_end,
-    _call_arg_spans,
     _call_arg_t_paths,
-    _call_parens,
     _CallSite,
-    _chain_is_call,
     _closure_snap,
     _dispatch_value,
     _emit_known_calls,
@@ -21,18 +14,23 @@ from holophyte.loop.retire_go_flow import (
     _filter_closure_snap,
     _go_local_callees,
     _go_param_spec,
-    _iife_call_spans,
     _iife_rhs_sites,
     _in_binding_only,
-    _is_go_value_ref,
     _make_iife_site,
     _place_rhs_target,
     _record_iife_cells,
 )
 from holophyte.loop.retire_go_types import (
     _BRACKETS,
+    _after_call_open,
+    _after_colon,
+    _after_type_args,
+    _after_value_end,
     _assign_pairs,
     _binding_scope_end,
+    _call_arg_spans,
+    _call_parens,
+    _chain_is_call,
     _closing_brace,
     _closing_masked,
     _go_assignments,
@@ -44,6 +42,8 @@ from holophyte.loop.retire_go_types import (
     _go_struct_info,
     _go_test_params,
     _GoEnv,
+    _iife_call_spans,
+    _is_go_value_ref,
     _is_shadowed,
     _lookup_embedded,
     _matching_open,
@@ -57,14 +57,18 @@ from holophyte.loop.retire_go_types import (
 from holophyte.loop.retire_go_walk import (
     _build_ancestors,
     _closure_fallback,
+    _go_subtest_reason,
+    _matched_go_criteria,
+    _resolve_cited_go,
     _ResolveCtx,
+    _trimmed_go_targets,
     _walk_go_paths,
+    go_key,
 )
 from holophyte.review.criterion_ids import numbered
 from holophyte.review.reply_parsing import _GO_TOKEN
 
 _CRITERION_GO_START = re.compile(r"(?<![\w/.-])Test\w*/")
-_GO_TRAILING_PUNCT = ".,;:!?)]}'\"*`/"
 _GO_ESC = re.compile(
     r"\\(?:([abfnrtv\\\"])|x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})"
     r"|U([0-9a-fA-F]{8})|([0-7]{3}))")
@@ -105,10 +109,6 @@ class _GoSubtest(NamedTuple):
     run_end: int
     indirect: bool
     arg1_span: tuple | None
-
-
-def go_key(part):
-    return re.sub(r"\s", "_", part)
 
 
 def _decode_go_escape(match):
@@ -167,13 +167,16 @@ def protect_go_subtests(wt, sha, by_file, reasons, cited_go, held_go,
         _, text = read_tree(wt, sha, path)
         go_paths = _go_paths(text)
         matched = _matched_go_criteria(go_paths, criterion_targets)
-        parents = (
-            {(target, tuple(target.split("/")))
-             for target in cited_go.get(path, ())}
-            | _held_go_parents(wt, held_go.get(path), read_tree))
+        cited_rooted, cited_standalone, cited_keys, cited_parents = (
+            _resolve_cited_go(go_paths, cited_go.get(path, ()), go_unescape))
+        held_entry = held_go.get(path)
+        held_names = held_entry[2] if held_entry else set()
+        parents = cited_parents | _held_go_parents(wt, held_entry, read_tree)
         for test, name in items:
-            if why := _go_subtest_reason(go_paths.get(name, ()), matched,
-                                         parents):
+            if why := _go_subtest_reason(
+                    name, go_paths.get(name, ()), matched, parents,
+                    cited_rooted, cited_standalone, cited_keys, held_names,
+                    go_unescape):
                 reasons[test] = why
 
 
@@ -209,60 +212,6 @@ def _go_body_open(text, paren):
     return -1
 
 
-def _pat_exact(pat, tgt, *, multi=True):
-    if not pat:
-        return not tgt
-    if pat[0] is not None:
-        return (bool(tgt) and tgt[0] == pat[0]
-                and _pat_exact(pat[1:], tgt[1:], multi=multi))
-    if not multi:
-        return bool(tgt) and _pat_exact(pat[1:], tgt[1:], multi=False)
-    return any(_pat_exact(pat[1:], tgt[k:], multi=True)
-               for k in range(1, len(tgt) + 1))
-
-
-def _resolves_go_target(all_entries, target):
-    tgt = tuple(target.split("/"))
-    return any(pat[k - 1] is not None and _pat_exact(pat[:k], tgt)
-               for pat in all_entries
-               for k in range(1, len(pat) + 1))
-
-
-def _matched_go_criteria(go_paths, target_groups):
-    all_entries = {pat for pats in go_paths.values() for pat in pats}
-    matched = set()
-    for group in target_groups:
-        found = next((target for target in group
-                      if _resolves_go_target(all_entries, target)), None)
-        if found is not None:
-            matched.add(tuple(found.split("/")))
-    return matched
-
-
-def _matches_go_criterion(pat, tgt):
-    return (any(_pat_exact(pat[:k], tgt, multi=pat[k - 1] is not None)
-                for k in range(1, len(pat) + 1))
-            or any(_pat_exact(pat, tgt[:k], multi=pat[-1] is not None)
-                   for k in range(1, len(tgt))))
-
-
-def _parent_sort_key(item):
-    label, pat = item
-    return label, tuple((p is None, p or "") for p in pat)
-
-
-def _go_subtest_reason(entries, matched, parents):
-    if any(_matches_go_criterion(pat, tgt)
-           for pat in entries for tgt in matched):
-        return "named by a claimed criterion"
-    for label, parent in sorted(parents, key=_parent_sort_key):
-        if any(any(_pat_exact(pat[:k], parent, multi=pat[k - 1] is not None)
-                   for k in range(1, len(pat)))
-               for pat in entries):
-            return f"subtest of protected {label}"
-    return None
-
-
 def _criterion_go_mentions(text):
     starts = [match.start() for match in _CRITERION_GO_START.finditer(text)]
     groups = []
@@ -291,17 +240,6 @@ def _quoted_go_mention(text, start):
         return re.sub(r'\\(["\\])', r'\1', match[0][:-1]) if match else None
     close = text.find(quote, start)
     return None if close == -1 or "\n" in text[start:close] else text[start:close]
-
-
-def _trimmed_go_targets(raw):
-    targets, current = [], go_key(raw)
-    while "/" in current:
-        if current.partition("/")[2]:
-            targets.append(current)
-        if current[-1] not in _GO_TRAILING_PUNCT:
-            break
-        current = current[:-1]
-    return targets
 
 
 def _go_segments(raw):
@@ -433,13 +371,63 @@ def _prepare_go_node(text, masked, nodes, idx, recvs, methods, pkg_env,
             child_indexed, child_iifes, spec, test_params, tp_idxs)
 
 
+def _closure_spec(cidx, spec_cache, text, masked, nodes, free_funcs, methods,
+                  pkg_env, pkg_callees, func_returners, closure_owners,
+                  templates):
+    if cidx in spec_cache:
+        return spec_cache[cidx]
+    if not (0 <= cidx < len(nodes)) or nodes[cidx].name is not None:
+        spec_cache[cidx] = None
+        return None
+    cnode = nodes[cidx]
+    c_closures = _find_closures(
+        text, masked, cnode.body_open + 1, cnode.body_end)
+    c_masked = _mask_closures(masked, c_closures)
+    c_env, c_sh = _go_func_env(
+        c_masked, (None, None), cnode.paren, cnode.params_end,
+        cnode.body_open, cnode.body_end, cnode.parent_env or pkg_env)
+    c_extra = _find_method_run_closures(
+        text, c_masked, cnode.body_open + 1, cnode.body_end, c_env, methods)
+    if c_extra:
+        c_closures = sorted(c_closures + c_extra)
+        c_masked = _mask_closures(masked, c_closures)
+    c_pnames, c_variadic = _go_param_spec(
+        c_masked, cnode.paren + 1, cnode.params_end)
+    c_owner = cnode.parent_idx
+    c_indexed = _append_closures(
+        nodes, masked, c_closures, c_env, {}, cnode.parent_t_paths,
+        c_owner, func_returners=func_returners)
+    c_iifes = _iife_call_spans(
+        c_masked, c_closures, c_indexed, cnode.body_open + 1, cnode.body_end)
+    if c_indexed:
+        if c_owner is not None:
+            closure_owners.add(c_owner)
+        templates.update(idx for _, idx in c_indexed)
+
+    def c_rhs(s, e, asub, state, _bm=c_masked, _env=c_env, _sh=c_sh,
+              _ci=c_indexed, _ii=c_iifes):
+        return _rhs_callees(
+            _bm, s, e, asub, (), free_funcs, methods, _env, _sh,
+            pkg_callees, state, _ci, _ii, func_returners)
+
+    res = (c_masked, c_env, c_pnames, c_variadic, c_indexed, c_iifes,
+           c_rhs, cnode.body_open, cnode.body_end)
+    spec_cache[cidx] = res
+    return res
+
+
 def _build_go_graph(text, masked, nodes, recvs, free_funcs, methods, pkg_env,
                     pkg_callees, func_returners):
     subtests, edges, ret_targets, param_specs, test_param_idxs = (
         [], [], [], [], [])
     closure_owners, all_cbindings, all_iife_cells = set(), {}, {}
     templates, variants, variant_counts = set(), {}, {}
-    fallbacks, in_progress = {}, set()
+    fallbacks, in_progress, spec_cache = {}, set(), {}
+
+    def closure_spec(cidx):
+        return _closure_spec(
+            cidx, spec_cache, text, masked, nodes, free_funcs, methods,
+            pkg_env, pkg_callees, func_returners, closure_owners, templates)
 
     def specialize(cidx, self_idx, cells):
         if cidx not in all_cbindings:
@@ -498,7 +486,8 @@ def _build_go_graph(text, masked, nodes, recvs, free_funcs, methods, pkg_env,
         flow = _go_local_callees(
             body_masked, node.body_open, node.body_end, subs, env, shadowed,
             pkg_callees, node.parent_callees or {}, child_indexed, rhs_callees,
-            next_new, spec[0], test_params)
+            next_new, spec[0], test_params, iife_calls=child_iifes,
+            closure_spec=closure_spec, all_cbindings=all_cbindings)
         all_cbindings.update(flow.closure_bindings)
         _record_iife_cells(
             body_masked, next_new, child_iifes, flow, all_iife_cells)

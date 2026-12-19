@@ -1,4 +1,5 @@
 """Iterative Go callback resolution and path walking for the retire pass."""
+import re
 from typing import NamedTuple
 
 from holophyte.loop.retire_go_flow import _param_index, _specialize_target
@@ -6,6 +7,184 @@ from holophyte.loop.retire_go_flow import _param_index, _specialize_target
 _MAX_ACTIVE_CUR = 8
 _MAX_WALK_EXT = 1
 _MAX_WALK_REENTRY = 8
+_GO_TRAILING_PUNCT = ".,;:!?)]}'\"*`/"
+_GO_DISAMBIG = re.compile(r"^(?P<base>.*)#(?P<num>0[0-9]|[1-9][0-9]+)$")
+_GO_CITE_RE = re.compile(
+    r"(?P<path>/?[\w.][\w./()\[\]-]*_test\.go)::"
+    r"(?:\"(?P<title>(?:[^\"\\\n]|\\.)+)\""
+    r"|(?P<ident>\w+(?:/[^\s`\"'()\[\],;]+)*))")
+
+
+def go_key(part):
+    return re.sub(r"\s", "_", part)
+
+
+def _trimmed_go_targets(raw):
+    targets, current = [], go_key(raw)
+    while "/" in current:
+        if current.partition("/")[2]:
+            targets.append(current)
+        if current[-1] not in _GO_TRAILING_PUNCT:
+            break
+        current = current[:-1]
+    return targets
+
+
+def cited_go_groups(note):
+    found = []
+    for match in _GO_CITE_RE.finditer(note or ""):
+        path = match.group("path")
+        if match.group("title") is not None:
+            title = re.sub(r"\\(.)", r"\1", match.group("title"))
+            found.append((path, (go_key(title),)))
+            continue
+        ident = match.group("ident")
+        if "/" in ident:
+            targets = _trimmed_go_targets(ident)
+            group = tuple(dict.fromkeys(targets)) or (
+                go_key(ident.partition("/")[0]),)
+        else:
+            group = (go_key(ident),)
+        found.append((path, group))
+    return found
+
+
+def _go_seg_matches(pat_seg, tgt_seg, *, disambig=False):
+    if tgt_seg == pat_seg:
+        return True
+    if not disambig or not isinstance(tgt_seg, str):
+        return False
+    match = _GO_DISAMBIG.match(tgt_seg)
+    if not match or match["base"] != pat_seg:
+        return False
+    return match["num"] != "00" or pat_seg == ""
+
+
+def _pat_exact(pat, tgt, *, multi=True, root=True):
+    if not pat:
+        return not tgt
+    if pat[0] is not None:
+        return (bool(tgt)
+                and _go_seg_matches(pat[0], tgt[0], disambig=not root)
+                and _pat_exact(pat[1:], tgt[1:], multi=multi, root=False))
+    if not multi:
+        return (bool(tgt)
+                and _pat_exact(pat[1:], tgt[1:], multi=False, root=False))
+    return any(_pat_exact(pat[1:], tgt[k:], multi=True, root=False)
+               for k in range(1, len(tgt) + 1))
+
+
+def _resolves_go_target(all_entries, target):
+    tgt = tuple(target.split("/"))
+    return any(pat[k - 1] is not None and _pat_exact(pat[:k], tgt)
+               for pat in all_entries
+               for k in range(1, len(pat) + 1))
+
+
+def _standalone_go_paths(go_paths, all_entries, target, unescape):
+    found = set()
+    for cand_name, pats in go_paths.items():
+        if (_go_seg_matches(go_key(cand_name), target, disambig=True)
+                or _go_seg_matches(go_key(unescape(cand_name)), target,
+                                   disambig=True)):
+            found.update(pats)
+    tgt = tuple(target.split("/"))
+    for pat in all_entries:
+        for start in range(1, len(pat)):
+            for stop in range(start + 1, len(pat) + 1):
+                if pat[stop - 1] is not None and _pat_exact(
+                        pat[start:stop], tgt, root=False):
+                    found.add(pat[:stop])
+    return found
+
+
+def _resolve_cited_go(go_paths, cited_groups, unescape):
+    all_entries = {pat for pats in go_paths.values() for pat in pats}
+    cited_rooted, cited_standalone, cited_keys, parents = (
+        set(), set(), set(), set())
+    for group in cited_groups:
+        rooted = next((t for t in group
+                       if _resolves_go_target(all_entries, t)), None)
+        if rooted is not None:
+            tgt = tuple(rooted.split("/"))
+            cited_rooted.add((rooted, tgt))
+            parents.add((rooted, tgt))
+            continue
+        found = next(((t, pats) for t in group
+                      if (pats := _standalone_go_paths(
+                          go_paths, all_entries, t, unescape))), None)
+        if found is not None:
+            label, pats = found
+            cited_keys.add(label)
+            for pat in pats:
+                cited_standalone.add((label, pat))
+                parents.add((label, pat))
+            continue
+        fallback = group[-1]
+        cited_keys.add(fallback)
+        cited_keys.update(fallback.split("/"))
+        parents.add((fallback, tuple(fallback.split("/"))))
+    return cited_rooted, cited_standalone, cited_keys, parents
+
+
+def _matched_go_criteria(go_paths, target_groups):
+    all_entries = {pat for pats in go_paths.values() for pat in pats}
+    matched = set()
+    for group in target_groups:
+        found = next((target for target in group
+                      if _resolves_go_target(all_entries, target)), None)
+        if found is not None:
+            matched.add(tuple(found.split("/")))
+    return matched
+
+
+def _matches_go_criterion(pat, tgt):
+    return (any(_pat_exact(pat[:k], tgt, multi=pat[k - 1] is not None)
+                for k in range(1, len(pat) + 1))
+            or any(_pat_exact(pat, tgt[:k], multi=pat[-1] is not None)
+                   for k in range(1, len(tgt))))
+
+
+def _parent_sort_key(item):
+    label, pat = item
+    return label, tuple((p is None, p or "") for p in pat)
+
+
+def _is_go_directly_cited(name, entries, cited_rooted, cited_standalone,
+                          cited_keys, unescape):
+    if any(_pat_exact(pat, tgt[:k], multi=pat[-1] is not None)
+           for pat in entries for _, tgt in cited_rooted
+           for k in range(1, len(tgt) + 1)):
+        return True
+    if any(pat == sp for pat in entries for _, sp in cited_standalone):
+        return True
+    raw_key, unesc_key = go_key(name), go_key(unescape(name))
+    return any(_go_seg_matches(raw_key, key, disambig=True)
+               or _go_seg_matches(unesc_key, key, disambig=True)
+               for key in cited_keys)
+
+
+def _go_subtest_reason(name, entries, matched, parents, cited_rooted,
+                       cited_standalone, cited_keys, held_names, unescape):
+    if _is_go_directly_cited(name, entries, cited_rooted, cited_standalone,
+                             cited_keys, unescape):
+        return "cited by the approving review"
+    if name in held_names:
+        return "held at the reproduction commit"
+    if any(_matches_go_criterion(pat, tgt)
+           for pat in entries for tgt in matched):
+        return "named by a claimed criterion"
+    for label, parent in sorted(parents, key=_parent_sort_key):
+        if any(any(_pat_exact(pat[:k], parent, multi=pat[k - 1] is not None)
+                   for k in range(1, len(pat)))
+               for pat in entries):
+            return f"subtest of protected {label}"
+    for label, sp in sorted(cited_standalone, key=_parent_sort_key):
+        if any(any(_pat_exact(pat, sp[:k], multi=pat[-1] is not None)
+                   for k in range(1, len(sp)))
+               for pat in entries):
+            return f"parent of protected {label}"
+    return None
 
 
 class _ResolveCtx(NamedTuple):

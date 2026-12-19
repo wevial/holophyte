@@ -16,6 +16,11 @@ from loop_fixture import VALID_BODY, a_task  # noqa: E402
 from retire_fixture import TRIMMED, Files, RetireFixture  # noqa: E402
 
 SENT = "tests/thread_sent_test.go"
+GO_HDR = 'package sent\n\nimport "testing"\n\n'
+
+
+def _leaf(fn, sub):
+    return f'func {fn}(t *testing.T) {{ t.Run("{sub}", func(t *testing.T) {{}}) }}\n'
 THREAD_SENT = (
     'package sent\n\nimport "testing"\n\n'
     'func TestThreadSent(t *testing.T) {\n'
@@ -748,17 +753,10 @@ class GoSubtestProtectionTests(RetireFixture):
 
     def test_package_level_multi_var_callbacks_pair_each_initializer(self):
         pkg_vars = (
-            'package sent\n\nimport "testing"\n\n'
-            'var mainCB, spareCB = runMain, runSpare\n\n'
-            'func TestThreadSent(t *testing.T) {\n'
-            '\tt.Run("Group", mainCB)\n'
-            '}\n\n'
-            'func runMain(t *testing.T) {\n'
-            '\tt.Run("MainCase", func(t *testing.T) {})\n'
-            '}\n\n'
-            'func runSpare(t *testing.T) {\n'
-            '\tt.Run("SpareCase", func(t *testing.T) {})\n'
-            '}\n'
+            GO_HDR
+            + 'var mainCB, spareCB = runMain, runSpare\n'
+            'func TestThreadSent(t *testing.T) { t.Run("Group", mainCB) }\n'
+            + _leaf("runMain", "MainCase") + _leaf("runSpare", "SpareCase")
         )
         fake, result, protected = self.run_go_retire(
             "Given package callback vars, then only the used initializer is protected.",
@@ -773,26 +771,14 @@ class GoSubtestProtectionTests(RetireFixture):
 
     def test_local_callback_overwrite_uses_binding_active_at_each_call_site(self):
         overwrite = (
-            'package sent\n\nimport "testing"\n\n'
-            'func TestOverwrite(t *testing.T) {\n'
-            '\tcb := runOld\n'
-            '\tcb = runNew\n'
-            '\tt.Run("Group", cb)\n'
-            '}\n\n'
+            GO_HDR
+            + 'func TestOverwrite(t *testing.T) {\n'
+            '\tcb := runOld; cb = runNew; t.Run("Group", cb)\n}\n'
             'func TestSequenced(t *testing.T) {\n'
-            '\tcb := runBefore\n'
-            '\tt.Run("First", cb)\n'
-            '\tcb = runAfter\n'
-            '\tt.Run("Second", cb)\n'
-            '}\n\n'
-            'func runOld(t *testing.T) { t.Run("OldCase", func(t *testing.T) {}) }\n'
-            'func runNew(t *testing.T) { t.Run("NewCase", func(t *testing.T) {}) }\n'
-            'func runBefore(t *testing.T) {\n'
-            '\tt.Run("BeforeCase", func(t *testing.T) {})\n'
-            '}\n'
-            'func runAfter(t *testing.T) {\n'
-            '\tt.Run("AfterCase", func(t *testing.T) {})\n'
-            '}\n'
+            '\tcb := runBefore; t.Run("First", cb)\n'
+            '\tcb = runAfter; t.Run("Second", cb)\n}\n'
+            + _leaf("runOld", "OldCase") + _leaf("runNew", "NewCase")
+            + _leaf("runBefore", "BeforeCase") + _leaf("runAfter", "AfterCase")
         )
         _, result, protected = self.run_go_retire(
             "Given overwritten callbacks, then each call uses its active binding"
@@ -810,30 +796,18 @@ class GoSubtestProtectionTests(RetireFixture):
 
     def test_local_callback_branch_joins_merge_possible_targets(self):
         branched = (
-            'package sent\n\nimport "testing"\n\n'
-            'func TestBranch(t *testing.T) {\n'
+            GO_HDR
+            + 'func TestBranch(t *testing.T) {\n'
             '\tcb := runBase\n'
-            '\tif len(t.Name()) > 0 {\n'
-            '\t\tcb = runBranch\n'
-            '\t}\n'
-            '\tt.Run("Join", cb)\n'
-            '}\n\n'
+            '\tif len(t.Name()) > 0 { cb = runBranch }\n'
+            '\tt.Run("Join", cb)\n}\n'
             'func TestIfElse(t *testing.T) {\n'
             '\tcb := runDead\n'
-            '\tif len(t.Name()) > 0 {\n'
-            '\t\tcb = runThen\n'
-            '\t} else {\n'
-            '\t\tcb = runElse\n'
-            '\t}\n'
-            '\tt.Run("Both", cb)\n'
-            '}\n\n'
-            'func runBase(t *testing.T) { t.Run("BaseCase", func(t *testing.T) {}) }\n'
-            'func runBranch(t *testing.T) {\n'
-            '\tt.Run("BranchCase", func(t *testing.T) {})\n'
-            '}\n'
-            'func runDead(t *testing.T) { t.Run("DeadCase", func(t *testing.T) {}) }\n'
-            'func runThen(t *testing.T) { t.Run("ThenCase", func(t *testing.T) {}) }\n'
-            'func runElse(t *testing.T) { t.Run("ElseCase", func(t *testing.T) {}) }\n'
+            '\tif len(t.Name()) > 0 { cb = runThen } else { cb = runElse }\n'
+            '\tt.Run("Both", cb)\n}\n'
+            + _leaf("runBase", "BaseCase") + _leaf("runBranch", "BranchCase")
+            + _leaf("runDead", "DeadCase") + _leaf("runThen", "ThenCase")
+            + _leaf("runElse", "ElseCase")
         )
         _, result, protected = self.run_go_retire(
             "Given branched callbacks, then joins merge only reachable bindings.",
@@ -851,18 +825,11 @@ class GoSubtestProtectionTests(RetireFixture):
 
     def test_deep_acyclic_go_helper_chain_completes_without_recursion_error(self):
         depth = sys.getrecursionlimit() + 100
-        helpers = [
-            f'func h{i}(t *testing.T) {{ h{i + 1}(t) }}\n'
-            for i in range(depth)
-        ]
-        helpers.append(
-            f'func h{depth}(t *testing.T) {{\n'
-            '\tt.Run("DeepLeaf", func(t *testing.T) {})\n'
-            '}\n'
-        )
+        helpers = [f'func h{i}(t *testing.T) {{ h{i + 1}(t) }}\n' for i in range(depth)]
+        helpers.append(_leaf(f"h{depth}", "DeepLeaf"))
         deep = (
-            'package sent\n\nimport "testing"\n\n'
-            'func TestThreadSent(t *testing.T) { h0(t) }\n'
+            GO_HDR
+            + 'func TestThreadSent(t *testing.T) { h0(t) }\n'
             + "".join(helpers)
             + 'func TestUnrelated(t *testing.T) {}\n'
         )
@@ -878,13 +845,11 @@ class GoSubtestProtectionTests(RetireFixture):
 
     def test_unquoted_go_subtest_citation_protects_only_cited_subtest_not_sibling(self):
         siblings = (
-            'package sent\n\nimport "testing"\n\n'
-            'func TestThreadSent(t *testing.T) {\n'
+            GO_HDR
+            + 'func TestThreadSent(t *testing.T) {\n'
             '\tt.Run("Keep", func(t *testing.T) {\n'
-            '\t\tt.Run("KeepChild", func(t *testing.T) {})\n'
-            '\t})\n'
-            '\tt.Run("Drop", func(t *testing.T) {})\n'
-            '}\n'
+            '\t\tt.Run("KeepChild", func(t *testing.T) {})\n\t})\n'
+            '\tt.Run("Drop", func(t *testing.T) {})\n}\n'
         )
         fake, result, protected = self.run_go_retire(
             "Given an unquoted subtest citation, then siblings stay candidates.",
@@ -900,27 +865,16 @@ class GoSubtestProtectionTests(RetireFixture):
 
     def test_type_switch_guard_propagates_arm_callback_bindings(self):
         type_switch = (
-            'package sent\n\nimport "testing"\n\n'
-            'type box struct { ok bool }\n\n'
+            GO_HDR
+            + 'type box struct { ok bool }\n'
             'func TestTypeSwitch(t *testing.T) {\n'
-            '\tvar x any = 1\n'
-            '\tcb := runOld\n'
+            '\tvar x any = 1\n\tcb := runOld\n'
             '\tswitch v := x.(type) {\n'
-            '\tcase int:\n'
-            '\t\t_ = v\n'
-            '\t\tcb = runInt\n'
-            '\tdefault:\n'
-            '\t\tcb = runOther\n'
-            '\t}\n'
-            '\tif b := box{ok: true}; b.ok {\n'
-            '\t\tt.Run("Group", cb)\n'
-            '\t}\n'
-            '}\n\n'
-            'func runOld(t *testing.T) { t.Run("OldCase", func(t *testing.T) {}) }\n'
-            'func runInt(t *testing.T) { t.Run("IntCase", func(t *testing.T) {}) }\n'
-            'func runOther(t *testing.T) {\n'
-            '\tt.Run("OtherCase", func(t *testing.T) {})\n'
-            '}\n'
+            '\tcase int:\n\t\t_ = v\n\t\tcb = runInt\n'
+            '\tdefault:\n\t\tcb = runOther\n\t}\n'
+            '\tif b := box{ok: true}; b.ok { t.Run("Group", cb) }\n}\n'
+            + _leaf("runOld", "OldCase") + _leaf("runInt", "IntCase")
+            + _leaf("runOther", "OtherCase")
         )
         _, result, protected = self.run_go_retire(
             "Given a type switch, then arm assignments replace the prior callback.",
@@ -936,28 +890,15 @@ class GoSubtestProtectionTests(RetireFixture):
 
     def test_closure_callback_uses_bindings_active_at_each_invocation(self):
         closures = (
-            'package sent\n\nimport "testing"\n\n'
-            'func TestReassigned(t *testing.T) {\n'
-            '\tcb := runOld\n'
-            '\tinvoke := func() { t.Run("Group", cb) }\n'
-            '\tcb = runNew\n'
-            '\tinvoke()\n'
-            '}\n\n'
+            GO_HDR
+            + 'func TestReassigned(t *testing.T) {\n'
+            '\tcb := runOld\n\tinvoke := func() { t.Run("Group", cb) }\n'
+            '\tcb = runNew\n\tinvoke()\n}\n'
             'func TestMultiInvoke(t *testing.T) {\n'
-            '\tcb := runFirst\n'
-            '\tinvoke := func() { t.Run("Multi", cb) }\n'
-            '\tinvoke()\n'
-            '\tcb = runSecond\n'
-            '\tinvoke()\n'
-            '}\n\n'
-            'func runOld(t *testing.T) { t.Run("OldCase", func(t *testing.T) {}) }\n'
-            'func runNew(t *testing.T) { t.Run("NewCase", func(t *testing.T) {}) }\n'
-            'func runFirst(t *testing.T) {\n'
-            '\tt.Run("FirstCase", func(t *testing.T) {})\n'
-            '}\n'
-            'func runSecond(t *testing.T) {\n'
-            '\tt.Run("SecondCase", func(t *testing.T) {})\n'
-            '}\n'
+            '\tcb := runFirst\n\tinvoke := func() { t.Run("Multi", cb) }\n'
+            '\tinvoke()\n\tcb = runSecond\n\tinvoke()\n}\n'
+            + _leaf("runOld", "OldCase") + _leaf("runNew", "NewCase")
+            + _leaf("runFirst", "FirstCase") + _leaf("runSecond", "SecondCase")
         )
         _, result, protected = self.run_go_retire(
             "Given closures capturing callbacks, then invocation-time bindings apply"
@@ -1108,40 +1049,25 @@ class GoSubtestProtectionTests(RetireFixture):
         self,
     ):
         args_code = (
-            'package sent\n\nimport "testing"\n\n'
-            'func TestThreadSent(t *testing.T) {\n'
+            GO_HDR
+            + 'func TestThreadSent(t *testing.T) {\n'
             '\tignore(runUnused)\n'
             '\tignore(func(t *testing.T) {\n'
-            '\t\tt.Run("UnusedLit", func(t *testing.T) {})\n'
-            '\t})\n'
+            '\t\tt.Run("UnusedLit", func(t *testing.T) {})\n\t})\n'
             '\trunDirect(t, runDirectUsed)\n'
             '\trunGrouped(t, runGroupedUsed)\n'
-            '\tforward(t, runForwardedUsed, runForwardedUnused)\n'
-            '}\n\n'
+            '\tforward(t, runForwardedUsed, runForwardedUnused)\n}\n'
             'func ignore(fn func(*testing.T)) {}\n'
             'func runDirect(t *testing.T, fn func(*testing.T)) { fn(t) }\n'
             'func runGrouped(t *testing.T, fn func(*testing.T)) {\n'
-            '\tt.Run("Group", fn)\n'
-            '}\n'
+            '\tt.Run("Group", fn)\n}\n'
             'func forward(t *testing.T, good, bad func(*testing.T)) {\n'
-            '\trunDirect(t, good)\n'
-            '\t_ = bad\n'
-            '}\n'
-            'func runUnused(t *testing.T) {\n'
-            '\tt.Run("UnusedCase", func(t *testing.T) {})\n'
-            '}\n'
-            'func runDirectUsed(t *testing.T) {\n'
-            '\tt.Run("DirectCase", func(t *testing.T) {})\n'
-            '}\n'
-            'func runGroupedUsed(t *testing.T) {\n'
-            '\tt.Run("GroupedCase", func(t *testing.T) {})\n'
-            '}\n'
-            'func runForwardedUsed(t *testing.T) {\n'
-            '\tt.Run("ForwardedCase", func(t *testing.T) {})\n'
-            '}\n'
-            'func runForwardedUnused(t *testing.T) {\n'
-            '\tt.Run("ForwardedUnusedCase", func(t *testing.T) {})\n'
-            '}\n'
+            '\trunDirect(t, good); _ = bad\n}\n'
+            + _leaf("runUnused", "UnusedCase")
+            + _leaf("runDirectUsed", "DirectCase")
+            + _leaf("runGroupedUsed", "GroupedCase")
+            + _leaf("runForwardedUsed", "ForwardedCase")
+            + _leaf("runForwardedUnused", "ForwardedUnusedCase")
         )
         _, result, protected = self.run_go_retire(
             "Given helper function arguments, then only invoked callbacks are"
@@ -1153,39 +1079,28 @@ class GoSubtestProtectionTests(RetireFixture):
         )
         self.assertEqual(set(protected), {
             f"{SENT}::TestThreadSent", f"{SENT}::DirectCase",
-            f"{SENT}::Group", f"{SENT}::GroupedCase",
-            f"{SENT}::ForwardedCase",
+            f"{SENT}::Group", f"{SENT}::GroupedCase", f"{SENT}::ForwardedCase",
         })
         self.assertEqual(result["candidates"], [
             f"{SENT}::ForwardedUnusedCase",
-            f"{SENT}::UnusedCase",
-            f"{SENT}::UnusedLit",
+            f"{SENT}::UnusedCase", f"{SENT}::UnusedLit",
         ])
 
     def test_compact_slice_and_pointer_params_preserve_callback_position(self):
         compact = (
-            'package sent\n\nimport "testing"\n\n'
-            'func TestCompact(t *testing.T) {\n'
+            GO_HDR
+            + 'func TestCompact(t *testing.T) {\n'
             '\thelper(t, nil, nil, leaf)\n'
             '\thelperCompactT(t, nil, leafTwo)\n'
-            '\thelperGrouped(t, nil, nil, leafThree)\n'
-            '}\n\n'
-            'func helper(t *testing.T, \u6570[]int, p*int, cb func(*testing.T)) {\n'
-            '\tcb(t)\n'
-            '}\n'
+            '\thelperGrouped(t, nil, nil, leafThree)\n}\n'
+            'func helper(t *testing.T, \u6570[]int, p*int,'
+            ' cb func(*testing.T)) { cb(t) }\n'
             'func helperCompactT(t*testing.T, n[]int, cb func(*testing.T)) {\n'
-            '\tt.Run("Compact", cb)\n'
-            '}\n'
+            '\tt.Run("Compact", cb)\n}\n'
             'func helperGrouped(t *testing.T, \u6570, \u5024 []int,'
-            ' cb func(*testing.T)) {\n'
-            '\tcb(t)\n'
-            '}\n'
-            'func leaf(t *testing.T) { t.Run("LeafCase", func(t *testing.T) {}) }\n'
-            'func leafTwo(t *testing.T) { t.Run("TwoCase", func(t *testing.T) {}) }\n'
-            'func leafThree(t *testing.T) {\n'
-            '\tt.Run("ThreeCase", func(t *testing.T) {})\n'
-            '}\n'
-            'func unused(t *testing.T) { t.Run("ExtraCase", func(t *testing.T) {}) }\n'
+            ' cb func(*testing.T)) { cb(t) }\n'
+            + _leaf("leaf", "LeafCase") + _leaf("leafTwo", "TwoCase")
+            + _leaf("leafThree", "ThreeCase") + _leaf("unused", "ExtraCase")
         )
         _, result, protected = self.run_go_retire(
             "Given compact and Unicode parameter declarations, then callback"
@@ -1203,21 +1118,15 @@ class GoSubtestProtectionTests(RetireFixture):
 
     def test_closure_invocations_keep_distinct_captured_bindings(self):
         distinct = (
-            'package sent\n\nimport "testing"\n\n'
-            'func TestA(t *testing.T) {\n'
+            GO_HDR
+            + 'func TestA(t *testing.T) {\n'
             '\tnext := first\n'
             '\tcb := func(inner *testing.T) { next(inner) }\n'
             '\tt.Run("First", cb)\n'
             '\tt.Run("FirstAgain", cb)\n'
             '\tnext = second\n'
-            '\tt.Run("Second", cb)\n'
-            '}\n\n'
-            'func first(t *testing.T) {\n'
-            '\tt.Run("FirstCase", func(t *testing.T) {})\n'
-            '}\n'
-            'func second(t *testing.T) {\n'
-            '\tt.Run("SecondCase", func(t *testing.T) {})\n'
-            '}\n'
+            '\tt.Run("Second", cb)\n}\n'
+            + _leaf("first", "FirstCase") + _leaf("second", "SecondCase")
         )
         _, result, protected = self.run_go_retire(
             "Given one closure invoked across captured callback updates,"
@@ -1236,26 +1145,15 @@ class GoSubtestProtectionTests(RetireFixture):
 
     def test_recursive_callback_factory_resolves_without_recursion_error(self):
         recursive = (
-            'package sent\n\nimport "testing"\n\n'
-            'func wrap(n int, fn func(*testing.T)) func(*testing.T) {\n'
-            '\tif n <= 0 {\n'
-            '\t\treturn fn\n'
-            '\t}\n'
-            '\treturn wrap(n-1, wrap(n-1, fn))\n'
-            '}\n\n'
+            GO_HDR
+            + 'func wrap(n int, fn func(*testing.T)) func(*testing.T) {\n'
+            '\tif n <= 0 { return fn }\n'
+            '\treturn wrap(n-1, wrap(n-1, fn))\n}\n'
             'func TestWrap(t *testing.T) {\n'
             '\tt.Run("Zero", wrap(0, leafZero))\n'
-            '\tt.Run("One", wrap(1, leafOne))\n'
-            '}\n\n'
-            'func leafZero(t *testing.T) {\n'
-            '\tt.Run("ZeroCase", func(t *testing.T) {})\n'
-            '}\n'
-            'func leafOne(t *testing.T) {\n'
-            '\tt.Run("OneCase", func(t *testing.T) {})\n'
-            '}\n'
-            'func unused(t *testing.T) {\n'
-            '\tt.Run("UnusedCase", func(t *testing.T) {})\n'
-            '}\n'
+            '\tt.Run("One", wrap(1, leafOne))\n}\n'
+            + _leaf("leafZero", "ZeroCase") + _leaf("leafOne", "OneCase")
+            + _leaf("unused", "UnusedCase")
         )
         _, result, protected = self.run_go_retire(
             "Given a recursive callback factory, then resolution terminates and"
@@ -1273,20 +1171,15 @@ class GoSubtestProtectionTests(RetireFixture):
 
     def test_instantiated_generic_callback_value_protects_subtest(self):
         generic = (
-            'package sent\n\nimport "testing"\n\n'
-            'func TestGeneric(t *testing.T) {\n'
-            '\tt.Run("Group", leaf[int])\n'
-            '\tdirect[string](t)\n'
-            '}\n\n'
+            GO_HDR
+            + 'func TestGeneric(t *testing.T) {\n'
+            '\tt.Run("Group", leaf[int])\n\tdirect[string](t)\n}\n'
             'func leaf[T any](t *testing.T) {\n'
-            '\tt.Run("Leaf", func(t *testing.T) {})\n'
-            '}\n'
+            '\tt.Run("Leaf", func(t *testing.T) {})\n}\n'
             'func direct[T any](t *testing.T) {\n'
-            '\tt.Run("DirectLeaf", func(t *testing.T) {})\n'
-            '}\n'
+            '\tt.Run("DirectLeaf", func(t *testing.T) {})\n}\n'
             'func unused[T any](t *testing.T) {\n'
-            '\tt.Run("UnusedLeaf", func(t *testing.T) {})\n'
-            '}\n'
+            '\tt.Run("UnusedLeaf", func(t *testing.T) {})\n}\n'
         )
         _, result, protected = self.run_go_retire(
             "Given generic callback values and calls, then instantiated targets"
@@ -1304,25 +1197,17 @@ class GoSubtestProtectionTests(RetireFixture):
 
     def test_multi_t_helper_binds_each_formal_to_its_argument_path(self):
         multi_t = (
-            'package sent\n\nimport "testing"\n\n'
-            'func TestForward(t *testing.T) {\n'
-            '\tt.Run("Group", func(child *testing.T) {\n'
-            '\t\thelper(t, child)\n'
-            '\t})\n'
-            '}\n\n'
+            GO_HDR
+            + 'func TestForward(t *testing.T) {\n'
+            '\tt.Run("Group", func(child *testing.T) { helper(t, child) })\n}\n'
             'func TestReversed(t *testing.T) {\n'
-            '\tt.Run("RevGroup", func(child *testing.T) {\n'
-            '\t\thelperRev(child, t)\n'
-            '\t})\n'
-            '}\n\n'
+            '\tt.Run("RevGroup", func(child *testing.T) { helperRev(child, t) })\n}\n'
             'func helper(parent *testing . T, child *testing . T) {\n'
             '\tparent.Run("OnParent", func(t *testing.T) {})\n'
-            '\tchild.Run("OnChild", func(t *testing.T) {})\n'
-            '}\n'
+            '\tchild.Run("OnChild", func(t *testing.T) {})\n}\n'
             'func helperRev(first, second *testing . T) {\n'
             '\tfirst.Run("FirstSub", func(t *testing.T) {})\n'
-            '\tsecond.Run("SecondSub", func(t *testing.T) {})\n'
-            '}\n'
+            '\tsecond.Run("SecondSub", func(t *testing.T) {})\n}\n'
         )
         _, result, protected = self.run_go_retire(
             "Given helpers with multiple testing formals, then each subtest"
@@ -1342,22 +1227,15 @@ class GoSubtestProtectionTests(RetireFixture):
 
     def test_factory_returned_closure_retains_bound_callback_argument(self):
         code = (
-            'package sent\n\nimport "testing"\n\n'
-            'func bind(fn func(*testing.T)) func(*testing.T) {\n'
-            '\treturn func(t *testing.T) { fn(t) }\n'
-            '}\n'
-            'func passthrough(fn func(*testing.T)) func(*testing.T) {\n'
-            '\treturn fn\n'
-            '}\n'
+            GO_HDR
+            + 'func bind(fn func(*testing.T)) func(*testing.T) {\n'
+            '\treturn func(t *testing.T) { fn(t) }\n}\n'
+            'func passthrough(fn func(*testing.T)) func(*testing.T) { return fn }\n'
             'func TestA(t *testing.T) {\n'
             '\tt.Run("Group", bind(leaf))\n'
-            '\tt.Run("Direct", passthrough(directLeaf))\n'
-            '}\n'
-            'func leaf(t *testing.T) { t.Run("Leaf", func(t *testing.T) {}) }\n'
-            'func directLeaf(t *testing.T) {\n'
-            '\tt.Run("DirectLeaf", func(t *testing.T) {})\n'
-            '}\n'
-            'func unused(t *testing.T) { t.Run("Extra", func(t *testing.T) {}) }\n'
+            '\tt.Run("Direct", passthrough(directLeaf))\n}\n'
+            + _leaf("leaf", "Leaf") + _leaf("directLeaf", "DirectLeaf")
+            + _leaf("unused", "Extra")
         )
         _, result, protected = self.run_go_retire(
             "Given a factory returning a closure over its callback arg, then"
@@ -1378,10 +1256,8 @@ class GoSubtestProtectionTests(RetireFixture):
     ):
         depth = sys.getrecursionlimit() + 100
         parts = [
-            'package sent\n\nimport "testing"\n\n',
-            'func TestChain(t *testing.T) {\n'
-            '\tt.Run("Group", f0(leaf))\n'
-            '}\n',
+            GO_HDR,
+            'func TestChain(t *testing.T) { t.Run("Group", f0(leaf)) }\n',
         ]
         for i in range(depth):
             parts.append(
@@ -1390,8 +1266,7 @@ class GoSubtestProtectionTests(RetireFixture):
             )
         parts.append(
             f'func f{depth}(fn func(*testing.T)) func(*testing.T) {{ return fn }}\n'
-            'func leaf(t *testing.T) { t.Run("Leaf", func(t *testing.T) {}) }\n'
-            'func extra(t *testing.T) { t.Run("Extra", func(t *testing.T) {}) }\n'
+            + _leaf("leaf", "Leaf") + _leaf("extra", "Extra")
         )
         _, result, protected = self.run_go_retire(
             "Given a deep factory return chain, then resolution completes"
@@ -1407,22 +1282,15 @@ class GoSubtestProtectionTests(RetireFixture):
 
     def test_recursive_helper_swapping_receivers_protects_nested_subtest(self):
         code = (
-            'package sent\n\nimport "testing"\n\n'
-            'func TestA(t *testing.T) {\n'
-            '\tt.Run("Group", func(child *testing.T) {\n'
-            '\t\twalk(1, t, child)\n'
-            '\t})\n'
-            '\tdive(t)\n'
-            '}\n\n'
+            GO_HDR
+            + 'func TestA(t *testing.T) {\n'
+            '\tt.Run("Group", func(child *testing.T) { walk(1, t, child) })\n'
+            '\tdive(t)\n}\n'
             'func walk(n int, a, b *testing.T) {\n'
             '\ta.Run("Leaf", func(t *testing.T) {})\n'
-            '\tif n > 0 {\n'
-            '\t\twalk(n-1, b, a)\n'
-            '\t}\n'
-            '}\n'
+            '\tif n > 0 { walk(n-1, b, a) }\n}\n'
             'func dive(t *testing.T) {\n'
-            '\tt.Run("Step", func(c *testing.T) { dive(c) })\n'
-            '}\n'
+            '\tt.Run("Step", func(c *testing.T) { dive(c) })\n}\n'
         )
         _, result, protected = self.run_go_retire(
             "Given a recursive helper swapping testing receivers, then the"
@@ -1442,28 +1310,23 @@ class GoSubtestProtectionTests(RetireFixture):
     ):
         count = 65
         body = [
-            'package sent\n\nimport "testing"\n\n',
-            'func TestA(t *testing.T) {\n',
-            '\tnext := f0\n',
-            '\tcb := func(inner *testing.T) { next(inner) }\n',
-            '\tt.Run("G0", cb)\n',
-            '\tt.Run("G0Again", cb)\n',
+            GO_HDR,
+            'func TestA(t *testing.T) {\n'
+            '\tnext := f0\n'
+            '\tcb := func(inner *testing.T) { next(inner) }\n'
+            '\tt.Run("G0", cb)\n\tt.Run("G0Again", cb)\n',
         ]
         for i in range(1, count):
             body.append(f'\tnext = f{i}\n\tt.Run("G{i}", cb)\n')
         body.append('}\n\n')
         for i in range(count):
-            body.append(
-                f'func f{i}(t *testing.T) {{\n'
-                f'\tt.Run("Leaf{i}", func(t *testing.T) {{}})\n}}\n'
-            )
-        code = "".join(body)
+            body.append(_leaf(f"f{i}", f"Leaf{i}"))
         _, result, protected = self.run_go_retire(
             "Given more than 64 distinct closure bindings, then the 65th group"
             " protects only its own leaf and does not inherit the first"
             " (TestA/G64).",
             "verified by running go test",
-            (Files("work", {SENT: code}), Idle("nothing to trim")),
+            (Files("work", {SENT: "".join(body)}), Idle("nothing to trim")),
             Idle("every candidate passes the gate"),
         )
         self.assertEqual(set(protected), {
@@ -1475,25 +1338,133 @@ class GoSubtestProtectionTests(RetireFixture):
 
     def test_iife_keeps_callback_bindings_and_ignores_unused_args(self):
         code = (
-            'package sent\n\nimport "testing"\n\n'
-            'func TestThreadSent(t *testing.T) {\n'
+            GO_HDR
+            + 'func TestThreadSent(t *testing.T) {\n'
             '\tfunc(cb func(*testing.T)) { cb(t) }(leaf)\n'
             '\tfunc(cb func(*testing.T)) {\n'
             '\t\tt.Run("In", func(t *testing.T) {})\n\t}(unused)\n'
             '\tt.Run("G", func(f, _ func(*testing.T)) func(*testing.T) {\n'
             '\t\treturn f\n\t}(fac, unused))\n}\n'
-            'func leaf(t *testing.T) { t.Run("Default", func(t *testing.T) {}) }\n'
-            'func fac(t *testing.T) { t.Run("Fac", func(t *testing.T) {}) }\n'
-            'func unused(t *testing.T) { t.Run("Extra", func(t *testing.T) {}) }\n'
+            + _leaf("leaf", "Default") + _leaf("fac", "Fac")
+            + _leaf("unused", "Extra")
         )
         _, result, protected = self.run_go_retire(
             "Given an IIFE with callbacks, invoked ones stay protected.",
             f"verified by {SENT}::TestThreadSent",
             (Files("work", {SENT: code}),), Idle("keep all"),
         )
-        want = {f"{SENT}::{n}" for n in ("TestThreadSent", "Default", "In", "G", "Fac")}
+        want = {f"{SENT}::{n}" for n in (
+            "TestThreadSent", "Default", "In", "G", "Fac")}
         self.assertEqual(set(protected), want)
         self.assertEqual(result["candidates"], [f"{SENT}::Extra"])
+
+    def test_standalone_cited_go_subtest_protects_nested_descendants(self):
+        code = (
+            GO_HDR
+            + 'func TestThreadSent(t *testing.T) {\n'
+            '\tt.Run("Group", func(t *testing.T) {\n'
+            '\t\tt.Run("Default", func(t *testing.T) {\n'
+            '\t\t\tt.Run("Deep", func(t *testing.T) {})\n'
+            '\t\t})\n'
+            '\t})\n'
+            '\tt.Run("Other", func(t *testing.T) {})\n}\n'
+            + _leaf("TestOther", "Unrelated")
+        )
+        fake, result, protected = self.run_go_retire(
+            "Given a standalone cited Go subtest, nested descendants hold.",
+            f'{SENT}::"Group" covers Default and Deep.',
+            (Files("work", {SENT: code}),), Idle("keep all"),
+        )
+        want = {f"{SENT}::{n}" for n in (
+            "TestThreadSent", "Group", "Default", "Deep")}
+        self.assertEqual(set(protected), want)
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::Other", f"{SENT}::TestOther", f"{SENT}::Unrelated"])
+        self.assertNotIn(f"{SENT}::Default", fake.turns[-1].goal)
+
+    def test_disambiguated_go_subtest_names_protect_repeated_and_reject_invalid(self):
+        code = (
+            GO_HDR
+            + 'func TestThreadSent(t *testing.T) {\n'
+            '\tt.Run("Default", func(t *testing.T) {})\n'
+            '\tt.Run("Default", func(t *testing.T) {})\n'
+            '\tt.Run("Group", func(t *testing.T) {\n'
+            '\t\tt.Run("First", func(t *testing.T) {})\n\t})\n'
+            '\tt.Run("Group", func(t *testing.T) {\n'
+            '\t\tt.Run("Nested", func(t *testing.T) {})\n\t})\n'
+            '\tt.Run("Bad", func(t *testing.T) {})\n'
+            '\tt.Run("Other", func(t *testing.T) {})\n}\n'
+        )
+        _, result, protected = self.run_go_retire(
+            "Given disambiguated Go names, valid suffixes match and invalid"
+            " ones do not (TestThreadSent/Default#01,"
+            " TestThreadSent/Group#01/Nested, TestThreadSent/Bad#00,"
+            " TestThreadSent/Bad#1, TestThreadSent/Bad#001,"
+            " TestThreadSent#01/Bad).",
+            "verified by running go test",
+            (Files("work", {SENT: code}),), Idle("keep all"),
+        )
+        want = {f"{SENT}::{n}" for n in (
+            "TestThreadSent", "Default", "Group", "Nested")}
+        self.assertEqual(set(protected), want)
+        self.assertEqual(result["candidates"], [
+            f"{SENT}::Bad", f"{SENT}::First", f"{SENT}::Other"])
+
+    def test_invoked_closure_callback_assignments_protect_rebound_subtest(self):
+        code = (
+            GO_HDR
+            + 'func TestThreadSent(t *testing.T) {\n'
+            '\tcb := first\n'
+            '\tset := func() { cb = second }\n'
+            '\tset()\n'
+            '\tshadow := func() { cb := unused; _ = cb }\n'
+            '\tshadow()\n'
+            '\tt.Run("Group", cb)\n'
+            '\tcb2 := unused\n'
+            '\tassign := func(fn func(*testing.T)) { cb2 = fn }\n'
+            '\tassign(third)\n'
+            '\tt.Run("Param", cb2)\n'
+            '\tvar cb3 func(*testing.T)\n'
+            '\tmakeAnon := func() {\n'
+            '\t\tcb3 = func(t *testing.T) { t.Run("Anon", func(t *testing.T) {}) }\n'
+            '\t}\n'
+            '\tmakeAnon()\n'
+            '\tt.Run("Dyn", cb3)\n}\n'
+            + _leaf("first", "First") + _leaf("second", "Default")
+            + _leaf("third", "Third") + _leaf("unused", "Unused")
+        )
+        _, result, protected = self.run_go_retire(
+            "Given closure calls reassigning callbacks, rebound subtests hold.",
+            f"{SENT}::TestThreadSent covers Default, Third, and Anon.",
+            (Files("work", {SENT: code}),), Idle("keep all"),
+        )
+        want = {f"{SENT}::{n}" for n in (
+            "TestThreadSent", "Group", "Default",
+            "Param", "Third", "Dyn", "Anon")}
+        self.assertEqual(set(protected), want)
+        self.assertEqual(result["candidates"], [f"{SENT}::First", f"{SENT}::Unused"])
+
+    def test_unquoted_go_subtest_citation_with_trailing_bang_is_witnessed_and_protected(
+        self,
+    ):
+        code = (
+            GO_HDR
+            + 'func TestThreadSent(t *testing.T) {\n'
+            '\tt.Run("Default!", func(t *testing.T) {\n'
+            '\t\tt.Run("Child", func(t *testing.T) {})\n\t})\n'
+            '\tt.Run("Default", func(t *testing.T) {})\n'
+            '\tt.Run("Other", func(t *testing.T) {})\n}\n'
+        )
+        fake, result, protected = self.run_go_retire(
+            "Given a Go subtest ending in !, unquoted review citation stays witnessed.",
+            f"{SENT}::TestThreadSent/Default! covers the punctuated subtest.",
+            (Files("work", {SENT: code}),), Idle("keep all"),
+        )
+        self.assertEqual(fake.roles, ["implement", "review", "implement"])
+        want = {f"{SENT}::{n}" for n in ("TestThreadSent", "Default!", "Child")}
+        self.assertEqual(set(protected), want)
+        self.assertEqual(result["candidates"], [f"{SENT}::Default", f"{SENT}::Other"])
+        self.assertNotIn(f"{SENT}::Default!", fake.turns[-1].goal)
 
 
 if __name__ == "__main__":

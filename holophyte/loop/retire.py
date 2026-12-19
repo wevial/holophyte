@@ -21,9 +21,9 @@ from holophyte.loop.retire_go import (
     _go_body_open,
     criterion_go_tests,
     go_key,
-    go_unescape,
     protect_go_subtests,
 )
+from holophyte.loop.retire_go_walk import cited_go_groups
 from holophyte.loop.steering import adopted_verify
 from holophyte.loop.test_removal import _changed_pairs, removed_outside_scope
 from holophyte.loop.trim import (
@@ -170,11 +170,17 @@ def _protected(conn, run_id, wt, sha, criteria, added):
     reasons, go_by_file = {}, {}
     for test in added:
         path, _, name = test.partition("::")
+        if PurePosixPath(path).suffix == ".go":
+            if path in files:
+                reasons[test] = "in a criterion-named file"
+            elif path in witnessed:
+                reasons[test] = "in a story witness file"
+            else:
+                go_by_file.setdefault(path, []).append((test, name))
+            continue
         in_held = bool(held and held_ids[path][name])
         if why := _direct_protection(path, name, files, cited, witnessed, in_held):
             reasons[test] = why
-        elif PurePosixPath(path).suffix == ".go":
-            go_by_file.setdefault(path, []).append((test, name))
     if go_by_file:
         held_go = ({path: (held, renamed.get(path, path), set(held_ids[path]))
                     for path in go_by_file}
@@ -187,10 +193,7 @@ def _protected(conn, run_id, wt, sha, criteria, added):
 def _direct_protection(path, name, files, cited, witnessed, in_held):
     if path in files:
         return "in a criterion-named file"
-    keys = _cite_keys(path, name)
-    if PurePosixPath(path).suffix == ".go":
-        keys |= _cite_keys(path, go_unescape(name))
-    if keys & cited:
+    if _cite_keys(path, name) & cited:
         return "cited by the approving review"
     if path in witnessed:
         return "in a story witness file"
@@ -207,15 +210,18 @@ def _cited(conn, run_id):
     for entry in (events[0].payload.get("criteria", []) if events else ()):
         if entry.get("status") != "met":
             continue
-        refs = [(path, name) for path, _, name
-                in test_references(entry.get("note") or "")]
+        note = entry.get("note") or ""
+        for path, _, name in test_references(note):
+            if PurePosixPath(path).suffix != ".go":
+                cited |= _cite_keys(path, name)
+        for path, group in cited_go_groups(note):
+            go_targets.setdefault(path, []).append(group)
         for resolved in entry.get("resolved") or ():
             path, *_, name = resolved["as"].split("::")
-            refs.append((path, name))
-        for path, name in refs:
-            cited |= _cite_keys(path, name)
             if PurePosixPath(path).suffix == ".go":
-                go_targets.setdefault(path, set()).add(go_key(name))
+                go_targets.setdefault(path, []).append((go_key(name),))
+            else:
+                cited |= _cite_keys(path, name)
     return cited, go_targets
 
 

@@ -4,7 +4,10 @@ from typing import NamedTuple
 
 from holophyte.loop.retire_go_types import (
     _BRACKETS,
+    _after_call_open,
     _assign_pairs,
+    _call_arg_spans,
+    _call_parens,
     _closing_brace,
     _closing_masked,
     _go_inline_body_open,
@@ -12,7 +15,6 @@ from holophyte.loop.retire_go_types import (
     _go_rhs_end,
     _go_simple_ident,
     _go_var_block_items,
-    _ident_back,
     _is_go_ident,
     _is_lit_brace,
     _is_shadowed,
@@ -247,7 +249,9 @@ def _restore_scope(bindings, saved, declared):
 
 class _CalleeFlow:
     def __init__(self, masked, subtests, env, pkg_callees, child_closures,
-                 rhs_callees):
+                 rhs_callees, *, iife_calls=None, closure_spec=None,
+                 all_cbindings=None, active_closures=frozenset(),
+                 shared_cbindings=None, track_returns=False):
         self.masked = masked
         self.subtests = subtests
         self.env = env
@@ -255,14 +259,25 @@ class _CalleeFlow:
         self.child_closures = child_closures
         self.closure_pos = {f_pos for f_pos, _ in child_closures}
         self.rhs_callees = rhs_callees
+        self.iife_calls = iife_calls or {}
+        self.closure_spec = closure_spec
+        self.all_cbindings = all_cbindings if all_cbindings is not None else {}
+        self.active_closures = active_closures
         self.ref_callees = {}
         self.ref_cells = {}
-        self.closure_bindings = {}
+        self.closure_bindings = (
+            shared_cbindings if shared_cbindings is not None else {})
         self.closure_cells = {}
         self.binding_spans = set()
         self.lhs_spans = set()
         self.return_spans = set()
         self.inline_depth = 0
+        self.track_returns = track_returns
+        self.deferred_calls = []
+        self.return_states = []
+        self.return_vals = []
+        self.ret_closures = {}
+        self.chain_targets = {}
 
     def _snapshot(self, start, end, state):
         bindings, cells = state
@@ -277,11 +292,186 @@ class _CalleeFlow:
                 self.closure_bindings[cidx] = b_snap
                 self.closure_cells[cidx] = c_snap
 
+    def _segment_calls(self, start, end):
+        calls, seen_open = [], set()
+        for f_pos, cidx in self.child_closures:
+            call = self.iife_calls.get(cidx)
+            if (call and start <= f_pos and call[2] < end
+                    and call[1] not in seen_open):
+                seen_open.add(call[1])
+                calls.append((call[2], call[0], call[1], cidx, None, False))
+        for ref in _GO_REF.finditer(self.masked, start, end):
+            name = ref.group("name")
+            if ((ref.group("dot") is None and name == "func")
+                    or not _after_call_open(self.masked, ref.end())):
+                continue
+            open_p, close_p = _call_parens(self.masked, ref.end())
+            if 0 <= open_p < close_p < end and open_p not in seen_open:
+                seen_open.add(open_p)
+                calls.append((close_p, ref.start(), open_p, None,
+                              name, ref.group("dot") is not None))
+        extra = []
+        for close_p, call_start, open_p, *_ in calls:
+            cur_close, cur_open = close_p, open_p
+            while True:
+                nxt = _skip_ws_fwd(self.masked, cur_close + 1, end)
+                if nxt >= end or self.masked[nxt] != "(":
+                    break
+                close2 = _closing_masked(self.masked, nxt)
+                if close2 < 0 or close2 >= end or nxt in seen_open:
+                    break
+                seen_open.add(nxt)
+                extra.append((close2, call_start, nxt, "chain", cur_open, False))
+                cur_close, cur_open = close2, nxt
+        calls.extend(extra)
+        calls.sort(key=lambda item: item[0])
+        return calls
+
+    def _resolve_call_closures(self, targets):
+        closures, all_known = [], True
+        for tgt in targets:
+            if isinstance(tgt, int) and self.closure_spec(tgt) is not None:
+                closures.append(tgt)
+            elif isinstance(tgt, tuple) and tgt in self.ret_closures:
+                rets = self.ret_closures[tgt]
+                sub = [c for c in rets
+                       if isinstance(c, int) and self.closure_spec(c) is not None]
+                closures.extend(sub)
+                if not sub or len(sub) < len(rets):
+                    all_known = False
+            else:
+                all_known = False
+        return tuple(dict.fromkeys(closures)), all_known
+
+    def _closure_entry_bindings(self, cidx, caller_bindings):
+        if cidx in self.closure_bindings:
+            return dict(self.closure_bindings[cidx])
+        c_bind = dict(self.all_cbindings.get(cidx, {}))
+        for name in list(c_bind):
+            slot = caller_bindings.get(name)
+            if slot is not None and slot[0] == "parent":
+                c_bind[name] = slot
+        return c_bind
+
+    def _eval_closure_call(self, cidx, arg_vals, state):
+        if cidx in self.active_closures or len(self.active_closures) >= 8:
+            return state, ()
+        spec = self.closure_spec(cidx)
+        if spec is None:
+            return state, ()
+        (c_masked, c_env, c_pnames, c_variadic, c_indexed, c_iifes,
+         c_rhs, c_bopen, c_bend) = spec
+        c_bind = self._closure_entry_bindings(cidx, state[0])
+        c_cells, c_decl = dict(state[1]), set()
+        for pname in c_pnames:
+            if pname != "_":
+                slot = (c_bopen, pname)
+                c_bind[pname] = slot
+                c_decl.add(pname)
+                c_cells[slot] = ()
+        for arg_idx, vals in enumerate(arg_vals):
+            p_idx = _param_index((c_pnames, c_variadic), arg_idx)
+            if p_idx is not None and c_pnames[p_idx] != "_":
+                slot = (c_bopen, c_pnames[p_idx])
+                c_cells[slot] = tuple(dict.fromkeys((*c_cells[slot], *vals)))
+        sub = _CalleeFlow(
+            c_masked, (), c_env, self.pkg_callees, c_indexed, c_rhs,
+            iife_calls=c_iifes, closure_spec=self.closure_spec,
+            all_cbindings=self.all_cbindings,
+            active_closures=self.active_closures | {cidx},
+            shared_cbindings=self.closure_bindings, track_returns=True)
+        exit_state = sub._eval_stmts(
+            c_bopen + 1, c_bend, (c_bind, c_cells), c_decl)
+        states = [sub._apply_deferred(exit_state)]
+        states.extend(sub._apply_deferred(rs) for rs in sub.return_states)
+        _, out_cells = _merge_states(states, self.pkg_callees)
+        self.ret_closures.update(sub.ret_closures)
+        out_bind = dict(state[0])
+        for slot in out_cells:
+            if slot[0] == "pkg" and slot[1] not in out_bind:
+                out_bind[slot[1]] = slot
+        return (out_bind, out_cells), tuple(dict.fromkeys(sub.return_vals))
+
+    def _run_closures(self, closures, arg_vals, state, keep_pre):
+        results = [self._eval_closure_call(cidx, arg_vals, _copy_state(state))
+                   for cidx in closures]
+        indexed_args = tuple((j, vs) for j, vs in enumerate(arg_vals) if vs)
+        all_rets = []
+        for cidx, (_, rvs) in zip(closures, results):
+            if rvs:
+                self.ret_closures[("ret", cidx, indexed_args)] = rvs
+                all_rets.extend(rvs)
+        out_states = [st for st, _ in results]
+        if keep_pre:
+            out_states.append(state)
+        return (_merge_states(out_states, self.pkg_callees),
+                tuple(dict.fromkeys(all_rets)))
+
+    def _apply_call_effect(self, call_start, open_p, close_p, iife_cidx,
+                           name, is_dot, state):
+        asub = _enclosing_sub_idx(self.subtests, open_p)
+        view = _env_view(*state)
+        arg_vals = tuple(
+            tuple(dict.fromkeys(self.rhs_callees(a_s, a_e, asub, view)))
+            for a_s, a_e in _call_arg_spans(self.masked, open_p, close_p))
+        if iife_cidx == "chain":
+            targets = self.chain_targets.get(name, ())
+        elif iife_cidx is not None:
+            targets = (iife_cidx,)
+        elif not is_dot and name in state[0]:
+            targets = state[1].get(state[0][name], ())
+        elif not is_dot and name in self.pkg_callees:
+            targets = self.pkg_callees[name]
+        else:
+            targets = ()
+        closures, all_known = self._resolve_call_closures(targets)
+        is_defer = _preceded_by_kw(self.masked, call_start - 1, "defer")
+        is_go = _preceded_by_kw(self.masked, call_start - 1, "go")
+        if closures:
+            if is_defer:
+                self.deferred_calls.append(
+                    (closures, arg_vals, is_go or not all_known))
+                return state
+            state, rets = self._run_closures(
+                closures, arg_vals, state, is_go or not all_known)
+            if rets:
+                self.chain_targets[open_p] = rets
+            return state
+        arg_closures = tuple(dict.fromkeys(
+            c for vals in arg_vals
+            for c in self._resolve_call_closures(vals)[0]))
+        if not arg_closures:
+            return state
+        if is_defer or (is_dot and name == "Cleanup"):
+            self.deferred_calls.append((arg_closures, (), True))
+            return state
+        state, _ = self._run_closures(arg_closures, (), state, True)
+        return state
+
+    def _apply_deferred(self, state):
+        for closures, arg_vals, keep_pre in reversed(self.deferred_calls):
+            state, _ = self._run_closures(closures, arg_vals, state, keep_pre)
+        return state
+
+    def _eval_segment(self, start, end, state):
+        if not self.closure_spec:
+            self._snapshot(start, end, state)
+            return state
+        pos = start
+        for close_p, call_start, open_p, iife_cidx, name, is_dot in (
+                self._segment_calls(start, end)):
+            self._snapshot(pos, close_p + 1, state)
+            pos = max(pos, close_p + 1)
+            state = self._apply_call_effect(
+                call_start, open_p, close_p, iife_cidx, name, is_dot, state)
+        self._snapshot(pos, end, state)
+        return state
+
     def _eval_expr(self, start, end, state):
         pos = start
         for _, open_p, params_end, bopen, bend in _go_inline_func_spans(
                 self.masked, start, end, self.closure_pos):
-            self._snapshot(pos, bopen, state)
+            state = self._eval_segment(pos, bopen, state)
             bindings, cells = state
             saved = dict(bindings)
             pnames = [p for p in _param_names(
@@ -298,8 +488,7 @@ class _CalleeFlow:
             _restore_scope(inner_b, saved, pnames)
             state = (inner_b, inner_c)
             pos = bend + 1
-        self._snapshot(pos, end, state)
-        return state
+        return self._eval_segment(pos, end, state)
 
     def _write_var(self, bindings, cells, declared, lstart, name, op, val):
         if op in (":=", "var") and name not in declared:
@@ -325,13 +514,25 @@ class _CalleeFlow:
             return bindings, cells
         asub = _enclosing_sub_idx(self.subtests, rhs_start)
         self.binding_spans.add((rhs_start, rhs_end, asub))
-        pairs, _ = _assign_pairs(self.masked, names, rhs_start, rhs_end)
-        view = _env_view(bindings, cells)
-        new_vals = {
-            name: tuple(dict.fromkeys(
-                self.rhs_callees(pstart, pend, asub, view)))
-            for name, (pstart, pend) in pairs if name != "_"}
-        bindings, cells = self._eval_expr(rhs_start, rhs_end, (bindings, cells))
+        pairs, single_target = _assign_pairs(
+            self.masked, names, rhs_start, rhs_end)
+        if single_target is None:
+            new_vals = {}
+            for name, (pstart, pend) in pairs:
+                view = _env_view(bindings, cells)
+                if name != "_":
+                    new_vals[name] = tuple(dict.fromkeys(
+                        self.rhs_callees(pstart, pend, asub, view)))
+                bindings, cells = self._eval_expr(
+                    pstart, pend, (bindings, cells))
+        else:
+            view = _env_view(bindings, cells)
+            new_vals = {
+                name: tuple(dict.fromkeys(
+                    self.rhs_callees(pstart, pend, asub, view)))
+                for name, (pstart, pend) in pairs if name != "_"}
+            bindings, cells = self._eval_expr(
+                rhs_start, rhs_end, (bindings, cells))
         for name in names:
             if name != "_":
                 self._write_var(bindings, cells, declared, lstart, name,
@@ -388,6 +589,11 @@ class _CalleeFlow:
                 and re.match(r"return\b", self.masked[i:stmt_end])):
             self.return_spans.add((i + 6, stmt_end))
             state = self._eval_expr(i, stmt_end, state)
+            if self.track_returns:
+                self.return_vals.extend(self.rhs_callees(
+                    i + 6, stmt_end, None, _env_view(*state)))
+                self.return_states.append(_copy_state(state))
+                return state, end
         elif parsed := _go_parse_assign(self.masked, i, stmt_end):
             state = self._apply_assign(*parsed, state, declared)
         else:
@@ -480,7 +686,8 @@ class _CalleeFlow:
 
 def _go_local_callees(masked, start, end, subtests, env, shadowed,
                       pkg_callees, parent_callees, child_closures,
-                      rhs_callees, self_idx, pnames, test_params):
+                      rhs_callees, self_idx, pnames, test_params, *,
+                      iife_calls=None, closure_spec=None, all_cbindings=None):
     bindings, cells = {}, {}
     for k, v in parent_callees.items():
         if not _is_shadowed(shadowed, k, start):
@@ -493,9 +700,12 @@ def _go_local_callees(masked, start, end, subtests, env, shadowed,
             slot = ("param_slot", pname)
             bindings[pname] = slot
             cells[slot] = (("param", self_idx, p_idx),)
-    flow = _CalleeFlow(masked, subtests, env, pkg_callees, child_closures,
-                       rhs_callees)
-    _, exit_cells = flow._eval_stmts(start + 1, end, (bindings, cells), set())
+    flow = _CalleeFlow(
+        masked, subtests, env, pkg_callees, child_closures, rhs_callees,
+        iife_calls=iife_calls, closure_spec=closure_spec,
+        all_cbindings=all_cbindings)
+    state = flow._eval_stmts(start + 1, end, (bindings, cells), set())
+    _, exit_cells = flow._apply_deferred(state)
     return _FlowResult(
         flow.ref_callees, flow.ref_cells, flow.closure_bindings,
         flow.closure_cells, exit_cells, flow.binding_spans, flow.lhs_spans,
@@ -562,33 +772,6 @@ def _specialize_target(tgt, self_idx, cells, specialize):
             return ("ret", spec_fn, new_args)
         return (tgt[0], tgt[1], new_args)
     return tgt
-
-
-def _call_parens(masked, pos, *, chain=False):
-    i, n = pos, len(masked)
-    while i < n:
-        i = _skip_ws_fwd(masked, i, n)
-        if i < n and masked[i] == "(":
-            close = _closing_masked(masked, i)
-            return (i, close) if close >= 0 else (-1, -1)
-        if i < n and masked[i] == "[":
-            close = _closing_masked(masked, i)
-            if close < 0:
-                return -1, -1
-            i = close + 1
-        elif chain and i < n and masked[i] == ".":
-            i = _skip_ws_fwd(masked, i + 1, n)
-            m = re.match(r"[A-Za-z_]\w*", masked[i:])
-            if not m:
-                return -1, -1
-            i += m.end()
-        else:
-            return -1, -1
-    return -1, -1
-
-
-def _call_arg_spans(masked, open_p, close_p):
-    return tuple(_split_top_spans(masked, open_p + 1, close_p, ","))
 
 
 def _enclosing_call(call_sites, pos):
@@ -676,108 +859,6 @@ def _emit_known_calls(masked, sites, site_args, flow, func_returners, t_paths,
         _dispatch_value(
             site.start, ret_vals, outer, outer_idx, cells, flow.return_spans,
             site_args, edges, rets, self_idx, specialize)
-
-
-def _chain_is_call(masked, pos):
-    i, n = pos, len(masked)
-    while i < n:
-        i = _skip_ws_fwd(masked, i, n)
-        if i < n and masked[i] == "(":
-            return True
-        if i < n and masked[i] == "[":
-            close = _closing_masked(masked, i)
-            if close < 0:
-                return False
-            i = close + 1
-        elif i < n and masked[i] == ".":
-            i = _skip_ws_fwd(masked, i + 1, n)
-            m = re.match(r"[A-Za-z_]\w*", masked[i:])
-            if not m:
-                return False
-            i += m.end()
-        else:
-            return False
-    return False
-
-
-def _after_type_args(masked, pos):
-    j = pos
-    while j < len(masked) and masked[j] in " \t":
-        j += 1
-    if j < len(masked) and masked[j] == "[":
-        close = _closing_masked(masked, j)
-        return close + 1 if close >= 0 else len(masked)
-    return pos
-
-
-def _after_call_open(masked, pos):
-    j = _skip_ws_fwd(masked, _after_type_args(masked, pos))
-    return j < len(masked) and masked[j] == "("
-
-
-def _after_value_end(masked, pos):
-    j = pos
-    while j < len(masked) and masked[j] in " \t":
-        j += 1
-    return j >= len(masked) or masked[j] in ",)};\n\r"
-
-
-def _after_colon(masked, pos):
-    j = pos
-    while j < len(masked) and masked[j] in " \t":
-        j += 1
-    return j < len(masked) and masked[j] == ":"
-
-
-def _is_go_value_ref(masked, start, end):
-    if not _after_value_end(masked, end):
-        return False
-    i = _skip_ws_back(masked, start - 1)
-    if i < 0:
-        return False
-    if masked[i] in "(,{:=":
-        return True
-    name, _ = _ident_back(masked, i)
-    return name == "return"
-
-
-def _preceded_by_call_target(masked, paren_pos, bound):
-    prev = _skip_ws_back(masked, paren_pos - 1)
-    if prev < bound:
-        return False
-    if masked[prev] in ")]}":
-        return True
-    name, _ = _ident_back(masked, prev)
-    return bool(name) and name not in ("return", "go", "defer", "case")
-
-
-def _iife_call_span(masked, f_pos, bend, bound, limit):
-    lo, hi = f_pos, bend
-    while True:
-        prev = _skip_ws_back(masked, lo - 1)
-        nxt = _skip_ws_fwd(masked, hi + 1, limit)
-        if (prev >= bound and masked[prev] == "("
-                and nxt < limit and masked[nxt] == ")"
-                and not _preceded_by_call_target(masked, prev, bound)):
-            lo, hi = prev, nxt
-        else:
-            break
-    nxt = hi + 1
-    while nxt < limit and masked[nxt] in " \t\r":
-        nxt += 1
-    if nxt < limit and masked[nxt] == "(":
-        close = _closing_masked(masked, nxt)
-        if 0 <= close <= limit:
-            return lo, nxt, close
-    return None
-
-
-def _iife_call_spans(masked, closures, indexed, bound, limit):
-    calls = {}
-    for (_, _, _, _, bend), (f_pos, cidx) in zip(closures, indexed):
-        if span := _iife_call_span(masked, f_pos, bend, bound, limit):
-            calls[cidx] = span
-    return calls
 
 
 def _record_iife_cells(body_masked, owner_idx, child_iifes, flow,

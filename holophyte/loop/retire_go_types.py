@@ -772,3 +772,132 @@ def _go_ident_recv(masked, end, env):
         return _lookup_embedded(env.fields, env.embeds,
                                 _go_recv_type(masked, prev, env), name)
     return _scope_lookup(env.scoped, env.vars, name, k + 1)
+
+
+def _call_parens(masked, pos, *, chain=False):
+    i, n = pos, len(masked)
+    while i < n:
+        i = _skip_ws_fwd(masked, i, n)
+        if i < n and masked[i] == "(":
+            close = _closing_masked(masked, i)
+            return (i, close) if close >= 0 else (-1, -1)
+        if i < n and masked[i] == "[":
+            close = _closing_masked(masked, i)
+            if close < 0:
+                return -1, -1
+            i = close + 1
+        elif chain and i < n and masked[i] == ".":
+            i = _skip_ws_fwd(masked, i + 1, n)
+            m = re.match(r"[A-Za-z_]\w*", masked[i:])
+            if not m:
+                return -1, -1
+            i += m.end()
+        else:
+            return -1, -1
+    return -1, -1
+
+
+def _call_arg_spans(masked, open_p, close_p):
+    return tuple(_split_top_spans(masked, open_p + 1, close_p, ","))
+
+
+def _chain_is_call(masked, pos):
+    i, n = pos, len(masked)
+    while i < n:
+        i = _skip_ws_fwd(masked, i, n)
+        if i < n and masked[i] == "(":
+            return True
+        if i < n and masked[i] == "[":
+            close = _closing_masked(masked, i)
+            if close < 0:
+                return False
+            i = close + 1
+        elif i < n and masked[i] == ".":
+            i = _skip_ws_fwd(masked, i + 1, n)
+            m = re.match(r"[A-Za-z_]\w*", masked[i:])
+            if not m:
+                return False
+            i += m.end()
+        else:
+            return False
+    return False
+
+
+def _after_type_args(masked, pos):
+    j = pos
+    while j < len(masked) and masked[j] in " \t":
+        j += 1
+    if j < len(masked) and masked[j] == "[":
+        close = _closing_masked(masked, j)
+        return close + 1 if close >= 0 else len(masked)
+    return pos
+
+
+def _after_call_open(masked, pos):
+    j = _skip_ws_fwd(masked, _after_type_args(masked, pos))
+    return j < len(masked) and masked[j] == "("
+
+
+def _after_value_end(masked, pos):
+    j = pos
+    while j < len(masked) and masked[j] in " \t":
+        j += 1
+    return j >= len(masked) or masked[j] in ",)};\n\r"
+
+
+def _after_colon(masked, pos):
+    j = pos
+    while j < len(masked) and masked[j] in " \t":
+        j += 1
+    return j < len(masked) and masked[j] == ":"
+
+
+def _is_go_value_ref(masked, start, end):
+    if not _after_value_end(masked, end):
+        return False
+    i = _skip_ws_back(masked, start - 1)
+    if i < 0:
+        return False
+    if masked[i] in "(,{:=":
+        return True
+    name, _ = _ident_back(masked, i)
+    return name == "return"
+
+
+def _preceded_by_call_target(masked, paren_pos, bound):
+    prev = _skip_ws_back(masked, paren_pos - 1)
+    if prev < bound:
+        return False
+    if masked[prev] in ")]}":
+        return True
+    name, _ = _ident_back(masked, prev)
+    return bool(name) and name not in ("return", "go", "defer", "case")
+
+
+def _iife_call_span(masked, f_pos, bend, bound, limit):
+    lo, hi = f_pos, bend
+    while True:
+        prev = _skip_ws_back(masked, lo - 1)
+        nxt = _skip_ws_fwd(masked, hi + 1, limit)
+        if (prev >= bound and masked[prev] == "("
+                and nxt < limit and masked[nxt] == ")"
+                and not _preceded_by_call_target(masked, prev, bound)):
+            lo, hi = prev, nxt
+        else:
+            break
+    nxt = hi + 1
+    while nxt < limit and masked[nxt] in " \t\r":
+        nxt += 1
+    if nxt < limit and masked[nxt] == "(":
+        close = _closing_masked(masked, nxt)
+        if 0 <= close <= limit:
+            return lo, nxt, close
+    return None
+
+
+def _iife_call_spans(masked, closures, indexed, bound, limit):
+    calls = {}
+    for (_, _, _, _, bend), (f_pos, cidx) in zip(closures, indexed):
+        if span := _iife_call_span(masked, f_pos, bend, bound, limit):
+            calls[cidx] = span
+    return calls
