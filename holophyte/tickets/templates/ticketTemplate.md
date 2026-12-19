@@ -95,13 +95,17 @@ depends_on = []
 >    presence alone lets the claim silently regress (KO-138).
 > 2. A criterion is a closed list of named cases, never "every" or "any" over
 >    an unstated set — the reviewer cannot witness an open set (run 138).
-> 3. "The suite and ruff pass" is never a criterion: the verify block already
+> 3. A ticket that adds a parser, matcher, classifier or protection rule lists
+>    its supported forms, states the fail-safe behaviour for any unlisted form
+>    (for example "when unsure, keep the test"), and puts "other forms are
+>    follow-ups" in Out of scope.
+> 4. "The suite and ruff pass" is never a criterion: the verify block already
 >    enforces it and the reviewer cannot reproduce it in the container
 >    (runs 92 and 93).
-> 4. A grep pattern in the verify block never starts with a slash; write `[/]`
+> 5. A grep pattern in the verify block never starts with a slash; write `[/]`
 >    for a literal one (`grep -q 'GET [/]peers'`) — the validator reads a
 >    quoted pattern beginning with a slash as an absolute path and refuses it.
-> 5. After filing, the body changes only through `--file-ticket --update`, so
+> 6. After filing, the body changes only through `--file-ticket --update`, so
 >    the stored contract and the validated file never drift apart.
 
 ## Verify command(s)
