@@ -207,10 +207,11 @@ def agent(project, role, goal, cwd, *, base_sha=None, candidate_sha=None,
                 return second_attempt(attempt, failure)
             if timed_out(failure):
                 output = second_attempt(attempt, failure)
-            elif reason or unreadable_output(role, failure) is None:
+            elif reason:
                 raise
             else:
-                output = attempt()
+                output = boundary_recover(
+                    project, role, goal, cwd, kwargs, attempt, failure)
         if argv is not None:
             return output
         return outage_checked(project, role, output, attempt, conn, run_id)
@@ -277,11 +278,8 @@ def refused_review(role, failure):
                 if REFUSAL in line)
 
 
-def refused_once(project, role, goal, cwd, kwargs, failure, refusal):
+def run_fallback_once(project, role, goal, cwd, kwargs, command, on_error):
     conn, run_id = kwargs["conn"], kwargs["run_id"]
-    command = refusal_fallback(project, role, refusal, conn, run_id)
-    if command is None:
-        raise refusal_failure(failure, refusal) from failure.__cause__
     argv = shlex.split(command)
     turn = dict(kwargs, fallback_command=command)
     try:
@@ -289,12 +287,72 @@ def refused_once(project, role, goal, cwd, kwargs, failure, refusal):
             project, role, argv, conn, run_id,
             lambda: _agent(project, role, goal, cwd, **turn))
     except (InfraFailure, OSError, RuntimeError, UnicodeError) as again:
-        raise refusal_failure(failure, refusal,
-                              fallback_prose(project, argv, again)) from again
+        raise on_error(fallback_prose(project, argv, again)) from again
     if failed_turn(output):
-        raise refusal_failure(failure, refusal,
-                              fallback_prose(project, argv, failure_line(output)))
+        raise on_error(fallback_prose(project, argv, failure_line(output)))
     return output
+
+
+def refused_once(project, role, goal, cwd, kwargs, failure, refusal):
+    conn, run_id = kwargs["conn"], kwargs["run_id"]
+    command = refusal_fallback(project, role, refusal, conn, run_id)
+    if command is None:
+        raise refusal_failure(failure, refusal) from failure.__cause__
+    return run_fallback_once(
+        project, role, goal, cwd, kwargs, command,
+        lambda detail: refusal_failure(failure, refusal, detail))
+
+
+def boundary_recover(project, role, goal, cwd, kwargs, attempt, failure):
+    if unreadable_output(role, failure) is not None:
+        try:
+            return attempt()
+        except RefusedReview:
+            raise
+        except InfraFailure as again:
+            failure = again
+    if kwargs["argv"] is None and review_boundary_fallback(project, role, failure):
+        return boundary_once(project, role, goal, cwd, kwargs, failure)
+    raise failure
+
+
+def review_boundary_fallback(project, role, failure):
+    command = getattr(failure, "command", None) or agent_route(project, role)
+    return (role == "review"
+            and isinstance(failure.__cause__, review_runner.ReviewBoundaryError)
+            and not command.startswith("claude "))
+
+
+def boundary_reason(failure):
+    cause = failure.__cause__
+    if cause is None:
+        return str(failure).partition("\n")[0]
+    if getattr(cause, "returncode", None) is not None:
+        return f"command failed ({cause.returncode})"
+    return str(cause).partition("\n")[0]
+
+
+def boundary_failure(project, role, failure, command, detail):
+    primary = safe_command(project, getattr(failure, "command", None)
+                           or agent_route(project, role))
+    fallback = safe_command(project, command)
+    message = (f"{failure}\n"
+               f"fallback reviewer {fallback} failed after {primary}: {detail}")
+    raised = InfraFailure(message, "review_route")
+    raised.output = getattr(failure, "output", "")
+    raised.command = getattr(failure, "command", None)
+    return raised
+
+
+def boundary_once(project, role, goal, cwd, kwargs, failure):
+    conn, run_id = kwargs["conn"], kwargs["run_id"]
+    command = refusal_fallback(project, role, boundary_reason(failure),
+                               conn, run_id, cause="hit the review boundary")
+    if command is None:
+        raise failure
+    return run_fallback_once(
+        project, role, goal, cwd, kwargs, command,
+        lambda detail: boundary_failure(project, role, failure, command, detail))
 
 
 def fallback_turn(project, role, argv, conn, run_id, launch):
@@ -372,7 +430,7 @@ def second_attempt(launch, failure):
 
 def unreadable_output(role, failure):
     cause = boundary_evidence(role, failure)
-    if (role == "review" and cause is not None and cause.line is not None
+    if (role == "review" and cause is not None and cause.exit_status == 0
             and getattr(cause, "returncode", None) is None):
         return cause
     return None
