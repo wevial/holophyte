@@ -291,11 +291,11 @@ def run_fallback_once(project, role, goal, cwd, kwargs, reason, on_error, *,
     if command is None:
         return None
     argv = shlex.split(command)
-    turn = dict(kwargs, fallback_command=command)
     try:
         output = fallback_turn(
             project, role, argv, conn, run_id,
-            lambda: _agent(project, role, goal, cwd, **turn))
+            lambda: _agent(project, role, goal, cwd, **kwargs,
+                           fallback_command=command))
     except (InfraFailure, OSError, RuntimeError, UnicodeError) as again:
         raise on_error(command, fallback_prose(project, argv, again)) from again
     if failed_turn(output):
@@ -311,23 +311,21 @@ def boundary_recover(project, role, goal, cwd, kwargs, attempt, failure):
             raise
         except InfraFailure as again:
             failure = again
-    if kwargs["argv"] is None and review_boundary_fallback(project, role, failure):
-        output = run_fallback_once(
-            project, role, goal, cwd, kwargs,
-            boundary_headline(failure.__cause__),
-            lambda cmd, detail: boundary_failure(
-                project, role, failure, cmd, detail),
-            cause="hit the review boundary")
-        if output is not None:
-            return output
-    raise failure
-
-
-def review_boundary_fallback(project, role, failure):
-    command = getattr(failure, "command", None) or agent_route(project, role)
-    return (role == "review"
-            and isinstance(failure.__cause__, review_runner.ReviewBoundaryError)
-            and not command.startswith("claude "))
+    if (kwargs["argv"] is not None or role != "review"
+            or not isinstance(failure.__cause__, review_runner.ReviewBoundaryError)):
+        raise failure
+    primary = getattr(failure, "command", None) or agent_route(project, role)
+    if primary.startswith("claude "):
+        raise failure
+    output = run_fallback_once(
+        project, role, goal, cwd, kwargs,
+        boundary_headline(failure.__cause__),
+        lambda cmd, detail: boundary_failure(
+            project, primary, failure, cmd, detail),
+        cause="hit the review boundary")
+    if output is None:
+        raise failure
+    return output
 
 
 def boundary_headline(error):
@@ -336,13 +334,11 @@ def boundary_headline(error):
             else str(error).partition("\n")[0])
 
 
-def boundary_failure(project, role, failure, command, detail):
-    primary = safe_command(project, getattr(failure, "command", None)
-                           or agent_route(project, role))
-    fallback = safe_command(project, command)
-    message = (f"{failure}\n"
-               f"fallback reviewer {fallback} failed after {primary}: {detail}")
-    raised = InfraFailure(message, "review_route")
+def boundary_failure(project, primary, failure, command, detail):
+    raised = InfraFailure(
+        f"{failure}\nfallback reviewer {safe_command(project, command)} "
+        f"failed after {safe_command(project, primary)}: {detail}",
+        "review_route")
     raised.output = getattr(failure, "output", "")
     raised.command = getattr(failure, "command", None)
     return raised

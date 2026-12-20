@@ -17,9 +17,7 @@ case "$1" in
   run)
     n=$(( $(cat "$REVIEW_TURNS/count" 2>/dev/null || echo 0) + 1 ))
     echo "$n" > "$REVIEW_TURNS/count"
-    if [ -e "$REVIEW_TURNS/$n.exit1" ]; then
-      exit 1
-    fi
+    [ -e "$REVIEW_TURNS/$n.exit1" ] && exit 1
     cat "$REVIEW_TURNS/$n"
     echo "PREFLIGHT_OK candidate=stand-in" >&2 ;;
   inspect) exit 1 ;;
@@ -71,11 +69,11 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
             f"#!{sys.executable}\nimport subprocess, sys\n"
             f"with open({str(self.calls)!r}, 'a') as f:\n"
             f" f.write({name!r} + ' ' + sys.argv[-1] + '\\n')\n"
-            f"if {down!r}:\n sys.exit('unavailable')\n"
-            f"if sys.argv[-1] == {probes.REVIEW_PROBE_GOAL!r}:\n"
-            " print('ready', subprocess.check_output(\n"
-            "     ['git', 'rev-parse', 'HEAD'], text=True).strip())\n"
-            f"else:\n print({reply!r})\n")
+            + ("sys.exit('unavailable')\n" if down else
+               f"if sys.argv[-1] == {probes.REVIEW_PROBE_GOAL!r}:\n"
+               " print('ready', subprocess.check_output("
+               "['git', 'rev-parse', 'HEAD'], text=True).strip())\n"
+               f"else: print({reply!r})\n"))
         path.chmod(0o755)
         return str(path)
 
@@ -122,9 +120,7 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
         self.script_primary(NO_COMMAND, NO_COMMAND)
         run = self.a_run()
 
-        output = self.review(run)
-
-        self.assertEqual(output, FALLBACK_REPLY)
+        self.assertEqual(self.review(run), FALLBACK_REPLY)
         self.assertEqual(self.primary_count(), 2)
         self.assertEqual(self.fallback_calls(), [
             f"broken-review {probes.REVIEW_PROBE_GOAL}",
@@ -145,9 +141,7 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
         self.script_primary(NO_COMMAND, codex_jsonl("VERDICT: APPROVE (retry)"))
         run = self.a_run()
 
-        output = self.review(run)
-
-        self.assertEqual(output, "VERDICT: APPROVE (retry)")
+        self.assertEqual(self.review(run), "VERDICT: APPROVE (retry)")
         self.assertEqual(self.primary_count(), 2)
         self.assertEqual(self.fallback_calls(), [])
         self.assertEqual(self.review_routes(run),
@@ -160,9 +154,7 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
         self.script_primary("EXIT1")
         run = self.a_run()
 
-        output = self.review(run)
-
-        self.assertEqual(output, FALLBACK_REPLY)
+        self.assertEqual(self.review(run), FALLBACK_REPLY)
         self.assertEqual(self.primary_count(), 1)
         self.assertEqual(self.fallback_calls(), [
             f"passing-review {probes.REVIEW_PROBE_GOAL}",
@@ -226,15 +218,14 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
                             codex_jsonl("VERDICT: APPROVE (primary)"))
         run = self.a_run()
 
-        first = self.review(run, "judge first")
-        self.assertEqual(first, FALLBACK_REPLY)
+        self.assertEqual(self.review(run, "judge first"), FALLBACK_REPLY)
         self.assertEqual(routes(self.project).commands, {})
         self.assertEqual(self.conn.execute(
             "SELECT count(*) FROM interventions WHERE action='route_fallback'"
         ).fetchone()[0], 0)
 
-        second = self.review(run, "judge second")
-        self.assertEqual(second, "VERDICT: APPROVE (primary)")
+        self.assertEqual(self.review(run, "judge second"),
+                         "VERDICT: APPROVE (primary)")
         self.assertEqual(self.primary_count(), 3)
         self.assertEqual(self.fallback_calls(), [
             f"passing-review {probes.REVIEW_PROBE_GOAL}",
