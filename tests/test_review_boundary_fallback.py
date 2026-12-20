@@ -47,8 +47,8 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
             "commit", "--allow-empty", "-qm", "base"], cwd=self.target)
         self.sha = sh(["git", "rev-parse", "HEAD"], cwd=self.target)
         bin_dir, self.turns = self.root / "bin", self.root / "turns"
-        bin_dir.mkdir()
-        self.turns.mkdir()
+        for directory in (bin_dir, self.turns):
+            directory.mkdir()
         self.calls = self.root / "fallback-calls"
         for name in ("docker", "codex", "codex-code-mode-host"):
             (bin_dir / name).write_text(
@@ -63,7 +63,7 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
             CODEX_AUTH=self.root / "auth.json"))
         self.addCleanup(reset, self.project)
 
-    def fallback_reviewer(self, name, *, down=False, reply=FALLBACK_REPLY):
+    def fallback_reviewer(self, name, *, down=False):
         path = self.root / name
         path.write_text(
             f"#!{sys.executable}\nimport subprocess, sys\n"
@@ -73,21 +73,24 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
                f"if sys.argv[-1] == {probes.REVIEW_PROBE_GOAL!r}:\n"
                " print('ready', subprocess.check_output("
                "['git', 'rev-parse', 'HEAD'], text=True).strip())\n"
-               f"else: print({reply!r})\n"))
+               f"else: print({FALLBACK_REPLY!r})\n"))
         path.chmod(0o755)
         return str(path)
 
     def set_fallbacks(self, *commands):
-        self.configure(
-            f"[agents]\nreviewer_fallback = {json.dumps(list(commands))}\n")
+        body = (f"reviewer_fallback = {json.dumps(list(commands))}\n"
+                if commands else "")
+        self.configure(f"[agents]\n{body}")
 
-    def script_primary(self, *turns):
+    def scripted_run(self, *turns):
+        self.calls.unlink(missing_ok=True)
         (self.turns / "count").unlink(missing_ok=True)
         for n, turn in enumerate(turns, 1):
             if turn == "EXIT1":
                 (self.turns / f"{n}.exit1").touch()
             else:
                 (self.turns / str(n)).write_text(turn)
+        return self.a_run()
 
     def primary_count(self):
         count = self.turns / "count"
@@ -114,11 +117,10 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
                 if turn["role"] == "review"]
 
     def test_two_no_command_boundary_errors_run_once_on_first_passing_fallback(self):
-        broken = self.fallback_reviewer("broken-review", down=True)
         passing = self.fallback_reviewer("passing-review")
-        self.set_fallbacks(broken, passing)
-        self.script_primary(NO_COMMAND, NO_COMMAND)
-        run = self.a_run()
+        self.set_fallbacks(
+            self.fallback_reviewer("broken-review", down=True), passing)
+        run = self.scripted_run(NO_COMMAND, NO_COMMAND)
 
         self.assertEqual(self.review(run), FALLBACK_REPLY)
         self.assertEqual(self.primary_count(), 2)
@@ -138,8 +140,7 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
 
     def test_no_command_error_recovers_on_same_route_retry_without_fallback(self):
         self.set_fallbacks(self.fallback_reviewer("passing-review"))
-        self.script_primary(NO_COMMAND, codex_jsonl("VERDICT: APPROVE (retry)"))
-        run = self.a_run()
+        run = self.scripted_run(NO_COMMAND, codex_jsonl("VERDICT: APPROVE (retry)"))
 
         self.assertEqual(self.review(run), "VERDICT: APPROVE (retry)")
         self.assertEqual(self.primary_count(), 2)
@@ -151,8 +152,7 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
     def test_primary_exit_one_before_any_event_runs_single_fallback_turn(self):
         passing = self.fallback_reviewer("passing-review")
         self.set_fallbacks(passing)
-        self.script_primary("EXIT1")
-        run = self.a_run()
+        run = self.scripted_run("EXIT1")
 
         self.assertEqual(self.review(run), FALLBACK_REPLY)
         self.assertEqual(self.primary_count(), 1)
@@ -168,16 +168,13 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
 
     def test_missing_or_failing_fallback_fails_as_reviewer_route_failed(self):
         failing = self.fallback_reviewer("failing-probe", down=True)
-        for label, config, expected_calls in (
-                ("no fallback", "[agents]\n", []),
-                ("failing probe",
-                 f'[agents]\nreviewer_fallback = ["{failing}"]\n',
+        for label, fallbacks, expected_calls in (
+                ("no fallback", (), []),
+                ("failing probe", (failing,),
                  [f"failing-probe {probes.REVIEW_PROBE_GOAL}"])):
             with self.subTest(label):
-                self.calls.unlink(missing_ok=True)
-                self.configure(config)
-                self.script_primary(NO_COMMAND, NO_COMMAND)
-                run = self.a_run()
+                self.set_fallbacks(*fallbacks)
+                run = self.scripted_run(NO_COMMAND, NO_COMMAND)
                 with self.assertRaises(InfraFailure) as raised:
                     self.review(run)
                 self.assertEqual(raised.exception.failure_kind, "review_route")
@@ -192,8 +189,7 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
     def test_fallback_boundary_error_fails_naming_primary_and_fallback(self):
         passing = self.fallback_reviewer("fallback-review")
         self.set_fallbacks(passing)
-        self.script_primary(NO_COMMAND, NO_COMMAND)
-        run = self.a_run()
+        run = self.scripted_run(NO_COMMAND, NO_COMMAND)
 
         with patch.object(
                 roles, "configured_review",
@@ -214,9 +210,8 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
 
     def test_next_review_turn_after_fallback_starts_on_primary_route(self):
         self.set_fallbacks(self.fallback_reviewer("passing-review"))
-        self.script_primary(NO_COMMAND, NO_COMMAND,
-                            codex_jsonl("VERDICT: APPROVE (primary)"))
-        run = self.a_run()
+        run = self.scripted_run(NO_COMMAND, NO_COMMAND,
+                                codex_jsonl("VERDICT: APPROVE (primary)"))
 
         self.assertEqual(self.review(run, "judge first"), FALLBACK_REPLY)
         self.assertEqual(routes(self.project).commands, {})
