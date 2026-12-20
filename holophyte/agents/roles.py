@@ -325,8 +325,6 @@ def review_boundary_fallback(project, role, failure):
 
 def boundary_reason(failure):
     cause = failure.__cause__
-    if cause is None:
-        return str(failure).partition("\n")[0]
     if getattr(cause, "returncode", None) is not None:
         return f"command failed ({cause.returncode})"
     return str(cause).partition("\n")[0]

@@ -4,16 +4,13 @@ import io
 import json
 import os
 import sys
-from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sweep_fixture import SweepTestCase  # noqa: E402
-
-from holophyte.agents import probes, roles  # noqa: E402
-from holophyte.agents.agent_routes import reset, routes  # noqa: E402
-from holophyte.loop.gates import InfraFailure, sh  # noqa: E402
-from holophyte.review import review_runner  # noqa: E402
+from holophyte.agents import probes, roles
+from holophyte.agents.agent_routes import reset, routes
+from holophyte.loop.gates import InfraFailure, sh
+from holophyte.review import review_runner
+from tests.sweep_fixture import SweepTestCase
 
 DOCKER = """#!/bin/sh
 case "$1" in
@@ -27,7 +24,6 @@ case "$1" in
     echo "PREFLIGHT_OK candidate=stand-in" >&2 ;;
   inspect) exit 1 ;;
 esac
-exit 0
 """
 
 
