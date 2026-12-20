@@ -17,7 +17,11 @@ case "$1" in
   run)
     n=$(( $(cat "$REVIEW_TURNS/count" 2>/dev/null || echo 0) + 1 ))
     echo "$n" > "$REVIEW_TURNS/count"
-    [ -e "$REVIEW_TURNS/$n.exit1" ] && exit 1
+    if [ -e "$REVIEW_TURNS/$n.exit1" ]; then
+      [ -s "$REVIEW_TURNS/$n.exit1" ] && cat "$REVIEW_TURNS/$n.exit1" >&2
+      [ -e "$REVIEW_TURNS/$n" ] && cat "$REVIEW_TURNS/$n"
+      exit 1
+    fi
     cat "$REVIEW_TURNS/$n"
     echo "PREFLIGHT_OK candidate=stand-in" >&2 ;;
   inspect) exit 1 ;;
@@ -84,10 +88,16 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
 
     def scripted_run(self, *turns):
         self.calls.unlink(missing_ok=True)
-        (self.turns / "count").unlink(missing_ok=True)
+        for path in self.turns.iterdir():
+            path.unlink()
         for n, turn in enumerate(turns, 1):
             if turn == "EXIT1":
                 (self.turns / f"{n}.exit1").touch()
+            elif isinstance(turn, tuple):
+                stdout, stderr = turn
+                (self.turns / f"{n}.exit1").write_text(stderr)
+                if stdout:
+                    (self.turns / str(n)).write_text(stdout)
             else:
                 (self.turns / str(n)).write_text(turn)
         return self.a_run()
@@ -229,6 +239,64 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
         self.assertEqual(self.review_routes(run), [
             ("primary", None), ("primary", None), ("fallback", 0),
             ("primary", 0),
+        ])
+
+    def test_usage_limit_startup_exit_falls_back_once_and_keeps_primary_route(self):
+        passing = self.fallback_reviewer("passing-review")
+        self.set_fallbacks(passing)
+        diagnostic = "ERROR: You've hit your usage limit\n"
+        for stream, turn in (
+                ("stderr", ("", diagnostic)),
+                ("stdout", (diagnostic, ""))):
+            with self.subTest(stream=stream):
+                reset(self.project)
+                run = self.scripted_run(
+                    turn, codex_jsonl("VERDICT: APPROVE (primary)"))
+
+                self.assertEqual(self.review(run, "judge first"), FALLBACK_REPLY)
+                self.assertEqual(routes(self.project).commands, {})
+                self.assertEqual(self.conn.execute(
+                    "SELECT count(*) FROM interventions "
+                    "WHERE action='route_fallback'"
+                ).fetchone()[0], 0)
+
+                self.assertEqual(self.review(run, "judge second"),
+                                 "VERDICT: APPROVE (primary)")
+                self.assertEqual(self.primary_count(), 2)
+                self.assertEqual(self.fallback_calls(), [
+                    f"passing-review {probes.REVIEW_PROBE_GOAL}",
+                    "passing-review judge first",
+                ])
+                self.assertEqual(self.review_routes(run), [
+                    ("primary", 1), ("fallback", 0), ("primary", 0),
+                ])
+                (recorded,) = self.events(run, "route_fallback")
+                self.assertEqual((recorded["seat"], recorded["command"]),
+                                 ("reviewer", passing))
+                self.assertIn("You've hit your usage limit", recorded["reason"])
+
+    def test_eventful_capacity_outage_still_switches_project_review_route(self):
+        passing = self.fallback_reviewer("passing-review")
+        self.set_fallbacks(passing)
+        eventful = "\n".join(json.dumps(event) for event in (
+            {"type": "thread.started", "thread_id": "t-1"},
+            {"type": "turn.started"},
+            {"type": "error", "message": "Selected model is at capacity."},
+            {"type": "turn.failed", "error": {"message": "at capacity"}},
+        )) + "\n"
+        run = self.scripted_run(
+            (eventful, "PREFLIGHT_OK candidate=stand-in\n"),
+            codex_jsonl("VERDICT: APPROVE (primary)"))
+
+        self.assertEqual(self.review(run, "judge first"), FALLBACK_REPLY)
+        self.assertEqual(routes(self.project).commands, {"review": passing})
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM interventions WHERE action='route_fallback'"
+        ).fetchone()[0], 1)
+        self.assertEqual(self.review(run, "judge second"), FALLBACK_REPLY)
+        self.assertEqual(self.primary_count(), 1)
+        self.assertEqual(self.review_routes(run), [
+            ("primary", 1), ("fallback", 0), ("fallback", 0),
         ])
 
 

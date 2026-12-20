@@ -317,9 +317,11 @@ def boundary_recover(project, role, goal, cwd, kwargs, attempt, failure):
     primary = getattr(failure, "command", None) or agent_route(project, role)
     if primary.startswith("claude "):
         raise failure
+    reason = (outage_reason(primary, getattr(failure, "output", ""))
+              or boundary_headline(failure.__cause__))
     output = run_fallback_once(
         project, role, goal, cwd, kwargs,
-        boundary_headline(failure.__cause__),
+        reason,
         lambda cmd, detail: boundary_failure(
             project, primary, failure, cmd, detail),
         cause="hit the review boundary")
@@ -385,6 +387,8 @@ def refusal_failure(failure, refusal, fallback=None):
 
 def route_down(project, role, failure):
     command = getattr(failure, "command", None) or agent_route(project, role)
+    if event_free_review_startup(project, role, command, failure):
+        return None
     reason = outage_reason(command, getattr(failure, "output", ""))
     if reason:
         return reason
@@ -394,6 +398,30 @@ def route_down(project, role, failure):
                  or unreadable_adversary(project, role, failure))):
         return str(failure)
     return None
+
+
+def event_free_review_startup(project, role, command, failure):
+    cause = failure.__cause__
+    if (role != "review" or command.startswith("claude ")
+            or container_fallback_profile(project, role)
+            or not isinstance(cause, review_runner.ReviewBoundaryError)
+            or getattr(cause, "returncode", None) is None):
+        return False
+    stream = getattr(cause, "stdout", None)
+    if stream is None:
+        stream = getattr(cause, "output", "")
+    return not has_codex_event(stream)
+
+
+def has_codex_event(stream):
+    for line in (stream or "").splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and isinstance(event.get("type"), str):
+            return True
+    return False
 
 
 def unreadable_adversary(project, role, failure):
