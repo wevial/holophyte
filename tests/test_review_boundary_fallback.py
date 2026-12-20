@@ -37,6 +37,10 @@ def codex_jsonl(text="VERDICT: APPROVE", *, with_command=True):
     return "\n".join(json.dumps(event) for event in events) + "\n"
 
 
+NO_COMMAND = codex_jsonl(with_command=False)
+FALLBACK_REPLY = "VERDICT: APPROVE (fallback)"
+
+
 class ReviewBoundaryFallbackTests(SweepTestCase):
     def setUp(self):
         super().setUp()
@@ -53,19 +57,15 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
                 DOCKER if name == "docker" else "#!/bin/sh\nexit 0\n")
             (bin_dir / name).chmod(0o755)
         (self.root / "auth.json").write_text("{}")
-        for patcher in (
-                patch.dict(os.environ, {
-                    "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-                    "REVIEW_TURNS": str(self.turns)}),
-                patch.object(review_runner, "SCRATCH_ROOT",
-                             self.root / "reviews"),
-                patch.object(review_runner, "CODEX_AUTH",
-                             self.root / "auth.json")):
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        self.enterContext(patch.dict(os.environ, {
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "REVIEW_TURNS": str(self.turns)}))
+        self.enterContext(patch.multiple(
+            review_runner, SCRATCH_ROOT=self.root / "reviews",
+            CODEX_AUTH=self.root / "auth.json"))
         self.addCleanup(reset, self.project)
 
-    def fallback_reviewer(self, name, *, down=False, reply="VERDICT: PASS"):
+    def fallback_reviewer(self, name, *, down=False, reply=FALLBACK_REPLY):
         path = self.root / name
         path.write_text(
             f"#!{sys.executable}\nimport subprocess, sys\n"
@@ -79,7 +79,12 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
         path.chmod(0o755)
         return str(path)
 
+    def set_fallbacks(self, *commands):
+        self.configure(
+            f"[agents]\nreviewer_fallback = {json.dumps(list(commands))}\n")
+
     def script_primary(self, *turns):
+        (self.turns / "count").unlink(missing_ok=True)
         for n, turn in enumerate(turns, 1):
             if turn == "EXIT1":
                 (self.turns / f"{n}.exit1").touch()
@@ -89,6 +94,9 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
     def primary_count(self):
         count = self.turns / "count"
         return int(count.read_text().strip()) if count.exists() else 0
+
+    def fallback_calls(self):
+        return self.calls.read_text().splitlines() if self.calls.exists() else []
 
     def review(self, run, goal="judge"):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -109,18 +117,16 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
 
     def test_two_no_command_boundary_errors_run_once_on_first_passing_fallback(self):
         broken = self.fallback_reviewer("broken-review", down=True)
-        passing = self.fallback_reviewer("passing-review",
-                                         reply="VERDICT: APPROVE (fallback)")
-        self.configure(f'[agents]\nreviewer_fallback = ["{broken}", "{passing}"]\n')
-        no_command = codex_jsonl(with_command=False)
-        self.script_primary(no_command, no_command)
+        passing = self.fallback_reviewer("passing-review")
+        self.set_fallbacks(broken, passing)
+        self.script_primary(NO_COMMAND, NO_COMMAND)
         run = self.a_run()
 
         output = self.review(run)
 
-        self.assertEqual(output, "VERDICT: APPROVE (fallback)")
+        self.assertEqual(output, FALLBACK_REPLY)
         self.assertEqual(self.primary_count(), 2)
-        self.assertEqual(self.calls.read_text().splitlines(), [
+        self.assertEqual(self.fallback_calls(), [
             f"broken-review {probes.REVIEW_PROBE_GOAL}",
             f"passing-review {probes.REVIEW_PROBE_GOAL}",
             "passing-review judge",
@@ -128,40 +134,37 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
         self.assertEqual(self.review_routes(run),
                          [("primary", None), ("primary", None), ("fallback", 0)])
         (recorded,) = self.events(run, "route_fallback")
-        self.assertEqual(recorded["seat"], "reviewer")
-        self.assertEqual(recorded["command"], passing)
+        self.assertEqual((recorded["seat"], recorded["command"]),
+                         ("reviewer", passing))
         self.assertIn("reviewer produced no successful command event",
                       recorded["reason"])
         self.assertEqual(routes(self.project).commands, {})
 
     def test_no_command_error_recovers_on_same_route_retry_without_fallback(self):
-        passing = self.fallback_reviewer("passing-review")
-        self.configure(f'[agents]\nreviewer_fallback = "{passing}"\n')
-        self.script_primary(codex_jsonl(with_command=False),
-                            codex_jsonl("VERDICT: APPROVE (retry)"))
+        self.set_fallbacks(self.fallback_reviewer("passing-review"))
+        self.script_primary(NO_COMMAND, codex_jsonl("VERDICT: APPROVE (retry)"))
         run = self.a_run()
 
         output = self.review(run)
 
         self.assertEqual(output, "VERDICT: APPROVE (retry)")
         self.assertEqual(self.primary_count(), 2)
-        self.assertFalse(self.calls.exists())
+        self.assertEqual(self.fallback_calls(), [])
         self.assertEqual(self.review_routes(run),
                          [("primary", None), ("primary", 0)])
         self.assertEqual(self.events(run, "route_fallback"), [])
 
     def test_primary_exit_one_before_any_event_runs_single_fallback_turn(self):
-        passing = self.fallback_reviewer("passing-review",
-                                         reply="VERDICT: APPROVE (fallback)")
-        self.configure(f'[agents]\nreviewer_fallback = ["{passing}"]\n')
+        passing = self.fallback_reviewer("passing-review")
+        self.set_fallbacks(passing)
         self.script_primary("EXIT1")
         run = self.a_run()
 
         output = self.review(run)
 
-        self.assertEqual(output, "VERDICT: APPROVE (fallback)")
+        self.assertEqual(output, FALLBACK_REPLY)
         self.assertEqual(self.primary_count(), 1)
-        self.assertEqual(self.calls.read_text().splitlines(), [
+        self.assertEqual(self.fallback_calls(), [
             f"passing-review {probes.REVIEW_PROBE_GOAL}",
             "passing-review judge",
         ])
@@ -173,7 +176,6 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
 
     def test_missing_or_failing_fallback_fails_as_reviewer_route_failed(self):
         failing = self.fallback_reviewer("failing-probe", down=True)
-        no_command = codex_jsonl(with_command=False)
         for label, config, expected_calls in (
                 ("no fallback", "[agents]\n", []),
                 ("failing probe",
@@ -181,9 +183,8 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
                  [f"failing-probe {probes.REVIEW_PROBE_GOAL}"])):
             with self.subTest(label):
                 self.calls.unlink(missing_ok=True)
-                (self.turns / "count").unlink(missing_ok=True)
                 self.configure(config)
-                self.script_primary(no_command, no_command)
+                self.script_primary(NO_COMMAND, NO_COMMAND)
                 run = self.a_run()
                 with self.assertRaises(InfraFailure) as raised:
                     self.review(run)
@@ -191,17 +192,15 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
                 self.assertIn("reviewer route failed for review",
                               str(raised.exception))
                 self.assertEqual(self.primary_count(), 2)
-                self.assertEqual(self.calls.read_text().splitlines()
-                                 if self.calls.exists() else [], expected_calls)
+                self.assertEqual(self.fallback_calls(), expected_calls)
                 self.assertEqual(self.events(run, "route_fallback"), [])
                 self.assertEqual(self.review_routes(run),
                                  [("primary", None), ("primary", None)])
 
     def test_fallback_boundary_error_fails_naming_primary_and_fallback(self):
         passing = self.fallback_reviewer("fallback-review")
-        self.configure(f'[agents]\nreviewer_fallback = ["{passing}"]\n')
-        no_command = codex_jsonl(with_command=False)
-        self.script_primary(no_command, no_command)
+        self.set_fallbacks(passing)
+        self.script_primary(NO_COMMAND, NO_COMMAND)
         run = self.a_run()
 
         with patch.object(
@@ -222,16 +221,13 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
         self.assertEqual(routes(self.project).commands, {})
 
     def test_next_review_turn_after_fallback_starts_on_primary_route(self):
-        passing = self.fallback_reviewer("passing-review",
-                                         reply="VERDICT: APPROVE (fallback)")
-        self.configure(f'[agents]\nreviewer_fallback = ["{passing}"]\n')
-        no_command = codex_jsonl(with_command=False)
-        self.script_primary(no_command, no_command,
+        self.set_fallbacks(self.fallback_reviewer("passing-review"))
+        self.script_primary(NO_COMMAND, NO_COMMAND,
                             codex_jsonl("VERDICT: APPROVE (primary)"))
         run = self.a_run()
 
         first = self.review(run, "judge first")
-        self.assertEqual(first, "VERDICT: APPROVE (fallback)")
+        self.assertEqual(first, FALLBACK_REPLY)
         self.assertEqual(routes(self.project).commands, {})
         self.assertEqual(self.conn.execute(
             "SELECT count(*) FROM interventions WHERE action='route_fallback'"
@@ -240,7 +236,7 @@ class ReviewBoundaryFallbackTests(SweepTestCase):
         second = self.review(run, "judge second")
         self.assertEqual(second, "VERDICT: APPROVE (primary)")
         self.assertEqual(self.primary_count(), 3)
-        self.assertEqual(self.calls.read_text().splitlines(), [
+        self.assertEqual(self.fallback_calls(), [
             f"passing-review {probes.REVIEW_PROBE_GOAL}",
             "passing-review judge first",
         ])
