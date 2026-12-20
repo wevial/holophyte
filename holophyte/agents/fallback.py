@@ -65,7 +65,8 @@ def record_pending_switch(project, role, conn, run_id):
         del state.pending[role]
 
 
-def refusal_fallback(project, role, refusal, conn, run_id):
+def refusal_fallback(project, role, refusal, conn, run_id, *,
+                     cause="refused the turn"):
     import store
 
     commands = fallback_entries(project, role)
@@ -82,7 +83,7 @@ def refusal_fallback(project, role, refusal, conn, run_id):
                 "command": safe_command(project, command)}
     if conn is not None and run_id is not None:
         store.record_event(conn, run_id, "route_fallback", json.dumps(evidence))
-    print(f"[holo2] {evidence['seat']} refused the turn ({evidence['reason']}); "
+    print(f"[holo2] {evidence['seat']} {cause} ({evidence['reason']}); "
           f"running it once on fallback: {evidence['command']}")
     return command
 
