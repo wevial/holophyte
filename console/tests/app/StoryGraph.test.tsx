@@ -121,6 +121,27 @@ test("an arrow skipping multiple rows clears every intermediate row it passes", 
   expect(hitsAny(sampled.points, [row1, row2Left, row2Right])).toBe(false);
 });
 
+test("a diagonal multi-step arrow crossing only the first card of a two-card row still passes through that row's gap", () => {
+  const rows = [4, 4, 3, 2, 1].map((count, step) => Array.from({ length: count }, (_, col) => box(128 + col * 396, step * 164)));
+  const from = rows[0]![3]!;
+  const to = rows[4]![0]!;
+  const [step4Left, step4Right] = rows[3]!;
+  const others = rows.flat().filter((card) => card !== from && card !== to);
+  const direct = sampleArrow(arrowPath(from, to));
+  expect(hitsAny(direct.points, [step4Left!])).toBe(true);
+  expect(hitsAny(direct.points, [step4Right!])).toBe(false);
+  const sampled = sampleArrow(arrowPath(from, to, others));
+  expect(sampled.points[0]).toEqual([1486, 112]);
+  expect(sampled.tip).toEqual([298, 656]);
+  expect(hitsAny(sampled.points, others)).toBe(false);
+  const acrossStep4 = sampled.points.filter(([, y]) => y >= step4Left!.top && y <= step4Left!.top + step4Left!.height);
+  expect(acrossStep4.length).toBeGreaterThan(0);
+  for (const [x] of acrossStep4) {
+    expect(x).toBeGreaterThan(step4Left!.left + step4Left!.width);
+    expect(x).toBeLessThan(step4Right!.left);
+  }
+});
+
 const MERGED = { state: "merged" as State, word: "merged 08:47", kind: "done" as const };
 const demo12 = (overrides: Record<string, Partial<StoryNode>> = {}): StoryNode[] => [
   node("DEMO-5", [], MERGED),

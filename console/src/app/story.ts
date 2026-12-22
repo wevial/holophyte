@@ -239,14 +239,15 @@ export function arrowPath(from: Box, to: Box, others: readonly Box[] = []): stri
   const routed = new Map<number, number>();
   let segments = buildSegments(x1, y1, x2, y2, rows, routed);
   for (let pass = 0; pass < rows.length; pass += 1) {
-    let hit: [number, Segment] | undefined;
-    for (let i = 0; i < rows.length && hit == null; i += 1) {
+    let added = false;
+    for (let i = 0; i < rows.length; i += 1) {
       if (routed.has(i)) continue;
       const seg = segments.find((s) => rows[i]!.boxes.some((box) => segmentHitsBox(s, box)));
-      if (seg != null) hit = [i, seg];
+      if (seg == null) continue;
+      routed.set(i, nearestLane(rows[i]!, seg));
+      added = true;
     }
-    if (hit == null) break;
-    routed.set(hit[0], nearestLane(rows[hit[0]]!, hit[1]));
+    if (!added) break;
     segments = buildSegments(x1, y1, x2, y2, rows, routed);
   }
   const body = segments
