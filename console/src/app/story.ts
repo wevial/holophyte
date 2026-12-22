@@ -142,9 +142,127 @@ export interface Box {
   height: number;
 }
 
-/** A curve from `from`'s bottom centre down to `to`'s top centre, headed. */
-export function arrowPath(from: Box, to: Box): string {
+const LANE_OFFSET = 28;
+
+interface Segment {
+  ax: number;
+  ay: number;
+  bx: number;
+  by: number;
+  straight: boolean;
+}
+
+interface ObstacleRow {
+  top: number;
+  bottom: number;
+  boxes: Box[];
+  lanes: number[];
+}
+
+function segmentXAt(seg: Segment, y: number): number {
+  if (y <= seg.ay) return seg.ax;
+  if (y >= seg.by) return seg.bx;
+  const target = (y - seg.ay) / (seg.by - seg.ay);
+  let [lo, hi] = [0, 1];
+  for (let i = 0; i < 48; i += 1) {
+    const mid = (lo + hi) / 2;
+    if (1.5 * mid - 1.5 * mid * mid + mid * mid * mid < target) lo = mid;
+    else hi = mid;
+  }
+  const t = (lo + hi) / 2;
+  return seg.ax + (seg.bx - seg.ax) * (3 * t * t - 2 * t * t * t);
+}
+
+function boxOverlap(seg: Segment, box: Box): [number, number] | null {
+  const [left, right, top, bottom] = [box.left, box.left + box.width, box.top, box.top + box.height];
+  if (seg.by < top || seg.ay > bottom) return null;
+  const [xa, xb] = [segmentXAt(seg, top), segmentXAt(seg, bottom)];
+  const [lo, hi] = [Math.max(Math.min(xa, xb), left), Math.min(Math.max(xa, xb), right)];
+  return lo <= hi ? [lo, hi] : null;
+}
+
+function mergeSpans(boxes: readonly Box[], pos: "left" | "top", size: "width" | "height") {
+  const spans: { start: number; end: number; boxes: Box[] }[] = [];
+  for (const box of [...boxes].sort((a, b) => a[pos] - b[pos])) {
+    const [start, end] = [box[pos], box[pos] + box[size]];
+    const last = spans[spans.length - 1];
+    if (last != null && start <= last.end) {
+      last.end = Math.max(last.end, end);
+      last.boxes.push(box);
+    } else {
+      spans.push({ start, end, boxes: [box] });
+    }
+  }
+  return spans;
+}
+
+function obstacleRows(others: readonly Box[], y1: number, y2: number): ObstacleRow[] {
+  const inBand = others.filter((box) => box.width > 0 && box.height > 0 && box.top < y2 && box.top + box.height > y1);
+  return mergeSpans(inBand, "top", "height").map((row) => {
+    const spans = mergeSpans(row.boxes, "left", "width");
+    const lanes = [...spans.slice(0, -1).map((span, i) => (span.end + spans[i + 1]!.start) / 2), spans[spans.length - 1]!.end + LANE_OFFSET];
+    return { top: row.start, bottom: row.end, boxes: row.boxes, lanes };
+  });
+}
+
+function buildSegments(x1: number, y1: number, x2: number, y2: number, rows: ObstacleRow[], routed: Map<number, number>): Segment[] {
+  const segments: Segment[] = [];
+  const push = (next: Segment) => {
+    const prev = segments[segments.length - 1];
+    if (prev != null && prev.straight && next.straight && prev.ax === next.ax) prev.by = next.by;
+    else segments.push(next);
+  };
+  let [cx, cy] = [x1, y1];
+  for (const [index, lane] of [...routed.entries()].sort(([a], [b]) => a - b)) {
+    const row = rows[index]!;
+    const entryY = Math.max(cy, row.top);
+    const exitY = Math.min(y2, row.bottom);
+    if (entryY > cy || lane !== cx) push({ ax: cx, ay: cy, bx: lane, by: entryY, straight: cx === lane });
+    push({ ax: lane, ay: entryY, bx: lane, by: exitY, straight: true });
+    [cx, cy] = [lane, exitY];
+  }
+  push({ ax: cx, ay: cy, bx: x2, by: y2, straight: false });
+  return segments;
+}
+
+function nearestLane(row: ObstacleRow, seg: Segment): number {
+  let [lo, hi] = [Infinity, -Infinity];
+  for (const box of row.boxes) {
+    const overlap = boxOverlap(seg, box);
+    if (overlap == null) continue;
+    lo = Math.min(lo, overlap[0]);
+    hi = Math.max(hi, overlap[1]);
+  }
+  const hitX = (lo + hi) / 2;
+  return row.lanes.reduce((best, lane) => (Math.abs(lane - hitX) < Math.abs(best - hitX) ? lane : best));
+}
+
+/** A curve from `from`'s bottom centre down to `to`'s top centre, headed,
+ *  routed through clear lanes past any intermediate cards it would cross. */
+export function arrowPath(from: Box, to: Box, others: readonly Box[] = []): string {
   const [x1, y1, x2, y2] = [from.left + from.width / 2, from.top + from.height, to.left + to.width / 2, to.top];
-  const bend = (y2 - y1) / 2;
-  return `M${x1} ${y1}C${x1} ${y1 + bend} ${x2} ${y2 - bend} ${x2} ${y2}M${x2 - 4} ${y2 - 6}L${x2} ${y2}L${x2 + 4} ${y2 - 6}`;
+  const head = `M${x2 - 4} ${y2 - 6}L${x2} ${y2}L${x2 + 4} ${y2 - 6}`;
+  const rows = y2 > y1 ? obstacleRows(others, y1, y2) : [];
+  const routed = new Map<number, number>();
+  let segments = buildSegments(x1, y1, x2, y2, rows, routed);
+  for (let pass = 0; pass < rows.length; pass += 1) {
+    let added = false;
+    for (let i = 0; i < rows.length; i += 1) {
+      if (routed.has(i)) continue;
+      const seg = segments.find((s) => rows[i]!.boxes.some((box) => boxOverlap(s, box) != null));
+      if (seg == null) continue;
+      routed.set(i, nearestLane(rows[i]!, seg));
+      added = true;
+    }
+    if (!added) break;
+    segments = buildSegments(x1, y1, x2, y2, rows, routed);
+  }
+  const body = segments
+    .map((seg) => {
+      if (seg.straight) return `L${seg.bx} ${seg.by}`;
+      const bend = (seg.by - seg.ay) / 2;
+      return `C${seg.ax} ${seg.ay + bend} ${seg.bx} ${seg.by - bend} ${seg.bx} ${seg.by}`;
+    })
+    .join("");
+  return `M${x1} ${y1}${body}${head}`;
 }

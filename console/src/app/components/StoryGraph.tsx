@@ -158,7 +158,12 @@ export function StoryGraph({ nodes, project }: { nodes: StoryNode[]; project: st
     observer.observe(wide.current!);
     return () => observer.disconnect();
   }, []);
-  const path = (edge: { from: string; to: string }) => arrowPath(boxes[edge.from] ?? NO_BOX, boxes[edge.to] ?? NO_BOX);
+  const path = (edge: { from: string; to: string }) => {
+    const others = Object.entries(boxes)
+      .filter(([ticket]) => ticket !== edge.from && ticket !== edge.to)
+      .map(([, box]) => box);
+    return arrowPath(boxes[edge.from] ?? NO_BOX, boxes[edge.to] ?? NO_BOX, others);
+  };
   return (
     <section aria-label="Dependency graph" className="story-graph mt-5">
       <div className="story-wide">

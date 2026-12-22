@@ -8,7 +8,7 @@ import { StoryGraph } from "../../src/app/components/StoryGraph";
 import { consoleQueryClient } from "../../src/app/fleet";
 import { ConsoleApp } from "../../src/app/router";
 import type { State } from "../../src/app/state";
-import { arrowPath, layoutGraph, type StoryNode } from "../../src/app/story";
+import { arrowPath, layoutGraph, type Box, type StoryNode } from "../../src/app/story";
 import { fakeDeps, peersFetch, settle } from "../harness";
 import { DEMO, NOW, SERVE } from "./needsFleet";
 
@@ -37,6 +37,130 @@ test("an arrow runs from its dependency's bottom centre to the waiting card's to
   for (const arm of [armA!, armB!]) expect(arm[1]).toBeLessThan(164);
   expect(armA![0]).toBeLessThan(694);
   expect(armB![0]).toBeGreaterThan(694);
+});
+
+const box = (left: number, top: number): Box => ({ left, top, width: 340, height: 112 });
+
+function sampleArrow(d: string) {
+  const [body, head] = d.split("M").filter(Boolean);
+  const tokens = Array.from(body!.matchAll(/[LC]|-?\d+(?:\.\d+)?/g), (match) => match[0]);
+  let [x, y] = [Number(tokens[0]), Number(tokens[1])];
+  const points: [number, number][] = [[x, y]];
+  for (let i = 2; i < tokens.length; ) {
+    const cmd = tokens[i++]!;
+    if (cmd !== "L" && cmd !== "C") throw new Error(`unexpected SVG command ${cmd}`);
+    const args = tokens.slice(i, i + (cmd === "L" ? 2 : 6)).map(Number);
+    i += args.length;
+    const [nx, ny] = args.slice(-2) as [number, number];
+    for (let s = 1; s <= 100; s += 1) {
+      const t = s / 100;
+      const u = 1 - t;
+      points.push(
+        cmd === "L"
+          ? [x + (nx - x) * t, y + (ny - y) * t]
+          : [
+              u ** 3 * x + 3 * u * u * t * args[0]! + 3 * u * t * t * args[2]! + t ** 3 * nx,
+              u ** 3 * y + 3 * u * u * t * args[1]! + 3 * u * t * t * args[3]! + t ** 3 * ny,
+            ],
+      );
+    }
+    [x, y] = [nx, ny];
+  }
+  const [armA, tip, armB] = head!.split("L").map((part) => part.trim().split(/[\s,]+/).map(Number) as [number, number]);
+  return { points, armA: armA!, tip: tip!, armB: armB! };
+}
+
+const hitsAny = (points: [number, number][], boxes: Box[]) =>
+  points.some(([x, y]) => boxes.some((b) => x >= b.left && x <= b.left + b.width && y >= b.top && y <= b.top + b.height));
+
+test("an arrow skipping a stacked middle card runs beside it from bottom centre to top centre", () => {
+  const [first, middle, third] = [box(128, 0), box(128, 164), box(128, 328)];
+  const sampled = sampleArrow(arrowPath(first, third, [middle]));
+  expect(sampled.points[0]).toEqual([298, 112]);
+  expect(sampled.points[sampled.points.length - 1]).toEqual([298, 328]);
+  expect(sampled.tip).toEqual([298, 328]);
+  expect(sampled.armA[0]).toBeLessThan(298);
+  expect(sampled.armB[0]).toBeGreaterThan(298);
+  expect(sampled.armA[1]).toBeLessThan(328);
+  expect(sampled.armB[1]).toBeLessThan(328);
+  expect(hitsAny(sampled.points, [middle])).toBe(false);
+});
+
+test("an arrow blocked by the first of two cards in a middle row passes through the gap between them", () => {
+  const [first, midLeft, midRight, third] = [box(128, 0), box(128, 164), box(524, 164), box(128, 328)];
+  const sampled = sampleArrow(arrowPath(first, third, [midLeft, midRight]));
+  expect(hitsAny(sampled.points, [midLeft, midRight])).toBe(false);
+  const acrossMiddle = sampled.points.filter(([, y]) => y >= midLeft.top && y <= midLeft.top + midLeft.height);
+  expect(acrossMiddle.length).toBeGreaterThan(0);
+  for (const [x] of acrossMiddle) {
+    expect(x).toBeGreaterThan(midLeft.left + midLeft.width);
+    expect(x).toBeLessThan(midRight.left);
+  }
+});
+
+test("an arrow leaving an upper wrapped card clears a card directly below it in the same step", () => {
+  const [upperLeft, upperRight, lowerLeft, nextStep] = [box(128, 0), box(524, 0), box(128, 128), box(128, 292)];
+  const sampled = sampleArrow(arrowPath(upperLeft, nextStep, [upperRight, lowerLeft]));
+  expect(sampled.points[0]).toEqual([298, 112]);
+  expect(sampled.tip).toEqual([298, 292]);
+  expect(hitsAny(sampled.points, [upperRight, lowerLeft])).toBe(false);
+});
+
+test("an arrow whose direct curve crosses no other card keeps the exact direct path", () => {
+  const [topRight, midLeft, botRight] = [box(524, 0), box(128, 164), box(524, 328)];
+  expect(arrowPath(topRight, botRight, [midLeft])).toBe(arrowPath(topRight, botRight));
+  const [from, besideTo, to] = [box(128, 0), box(128, 164), box(524, 164)];
+  expect(arrowPath(from, to, [besideTo])).toBe(arrowPath(from, to));
+});
+
+test("an arrow skipping multiple rows clears every intermediate row it passes", () => {
+  const [first, row1, row2Left, row2Right, fourth] = [box(128, 0), box(128, 164), box(128, 328), box(524, 328), box(128, 492)];
+  const sampled = sampleArrow(arrowPath(first, fourth, [row1, row2Left, row2Right]));
+  expect(sampled.points[0]).toEqual([298, 112]);
+  expect(sampled.tip).toEqual([298, 492]);
+  expect(hitsAny(sampled.points, [row1, row2Left, row2Right])).toBe(false);
+});
+
+test("a diagonal arrow crossing both cards of a two-card middle row still passes through the gap between them", () => {
+  const rows = [4, 2, 1].map((count, step) => Array.from({ length: count }, (_, col) => box(128 + col * 396, step * 164)));
+  const from = rows[0]![3]!;
+  const to = rows[2]![0]!;
+  const [midLeft, midRight] = rows[1]!;
+  const others = rows.flat().filter((card) => card !== from && card !== to);
+  const direct = sampleArrow(arrowPath(from, to));
+  expect(hitsAny(direct.points, [midLeft!])).toBe(true);
+  expect(hitsAny(direct.points, [midRight!])).toBe(true);
+  const sampled = sampleArrow(arrowPath(from, to, others));
+  expect(sampled.points[0]).toEqual([1486, 112]);
+  expect(sampled.tip).toEqual([298, 328]);
+  expect(hitsAny(sampled.points, others)).toBe(false);
+  const acrossMiddle = sampled.points.filter(([, y]) => y >= midLeft!.top && y <= midLeft!.top + midLeft!.height);
+  expect(acrossMiddle.length).toBeGreaterThan(0);
+  for (const [x] of acrossMiddle) {
+    expect(x).toBeGreaterThan(midLeft!.left + midLeft!.width);
+    expect(x).toBeLessThan(midRight!.left);
+  }
+});
+
+test("a diagonal multi-step arrow crossing only the first card of a two-card row still passes through that row's gap", () => {
+  const rows = [4, 4, 3, 2, 1].map((count, step) => Array.from({ length: count }, (_, col) => box(128 + col * 396, step * 164)));
+  const from = rows[0]![3]!;
+  const to = rows[4]![0]!;
+  const [step4Left, step4Right] = rows[3]!;
+  const others = rows.flat().filter((card) => card !== from && card !== to);
+  const direct = sampleArrow(arrowPath(from, to));
+  expect(hitsAny(direct.points, [step4Left!])).toBe(true);
+  expect(hitsAny(direct.points, [step4Right!])).toBe(false);
+  const sampled = sampleArrow(arrowPath(from, to, others));
+  expect(sampled.points[0]).toEqual([1486, 112]);
+  expect(sampled.tip).toEqual([298, 656]);
+  expect(hitsAny(sampled.points, others)).toBe(false);
+  const acrossStep4 = sampled.points.filter(([, y]) => y >= step4Left!.top && y <= step4Left!.top + step4Left!.height);
+  expect(acrossStep4.length).toBeGreaterThan(0);
+  for (const [x] of acrossStep4) {
+    expect(x).toBeGreaterThan(step4Left!.left + step4Left!.width);
+    expect(x).toBeLessThan(step4Right!.left);
+  }
 });
 
 const MERGED = { state: "merged" as State, word: "merged 08:47", kind: "done" as const };
