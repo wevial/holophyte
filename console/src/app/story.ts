@@ -142,9 +142,158 @@ export interface Box {
   height: number;
 }
 
-/** A curve from `from`'s bottom centre down to `to`'s top centre, headed. */
-export function arrowPath(from: Box, to: Box): string {
+const LANE_OFFSET = 28;
+
+interface Segment {
+  ax: number;
+  ay: number;
+  bx: number;
+  by: number;
+  straight: boolean;
+}
+
+interface ObstacleRow {
+  top: number;
+  bottom: number;
+  boxes: Box[];
+  lanes: number[];
+}
+
+function bezierX(x0: number, x1: number, t: number): number {
+  return x0 + (x1 - x0) * (3 * t * t - 2 * t * t * t);
+}
+
+function tForY(y0: number, y1: number, y: number): number {
+  if (y <= y0) return 0;
+  if (y >= y1) return 1;
+  const target = (y - y0) / (y1 - y0);
+  let [lo, hi] = [0, 1];
+  for (let i = 0; i < 48; i += 1) {
+    const mid = (lo + hi) / 2;
+    if (1.5 * mid - 1.5 * mid * mid + mid * mid * mid < target) lo = mid;
+    else hi = mid;
+  }
+  return (lo + hi) / 2;
+}
+
+function segmentHitsBox(seg: Segment, box: Box): boolean {
+  const [left, right, top, bottom] = [box.left, box.left + box.width, box.top, box.top + box.height];
+  if (seg.by < top || seg.ay > bottom) return false;
+  if (seg.straight) return seg.ax >= left && seg.ax <= right;
+  if (seg.by === top) return seg.bx >= left && seg.bx <= right;
+  if (seg.ay === bottom) return seg.ax >= left && seg.ax <= right;
+  if (seg.ay === seg.by) return Math.min(seg.ax, seg.bx) <= right && Math.max(seg.ax, seg.bx) >= left;
+  const xa = bezierX(seg.ax, seg.bx, tForY(seg.ay, seg.by, top));
+  const xb = bezierX(seg.ax, seg.bx, tForY(seg.ay, seg.by, bottom));
+  return Math.min(xa, xb) <= right && Math.max(xa, xb) >= left;
+}
+
+function rowLanes(boxes: Box[]): number[] {
+  const sorted = [...boxes].sort((a, b) => a.left - b.left);
+  const spans: [number, number][] = [];
+  for (const box of sorted) {
+    const [left, right] = [box.left, box.left + box.width];
+    const last = spans[spans.length - 1];
+    if (last != null && left <= last[1]) last[1] = Math.max(last[1], right);
+    else spans.push([left, right]);
+  }
+  const lanes: number[] = [];
+  for (let i = 0; i < spans.length - 1; i += 1) lanes.push((spans[i]![1] + spans[i + 1]![0]) / 2);
+  lanes.push(spans[spans.length - 1]![1] + LANE_OFFSET);
+  return lanes;
+}
+
+function obstacleRows(others: readonly Box[], y1: number, y2: number): ObstacleRow[] {
+  const inBand = others
+    .filter((box) => box.width > 0 && box.height > 0 && box.top < y2 && box.top + box.height > y1)
+    .sort((a, b) => a.top - b.top);
+  const groups: { top: number; bottom: number; boxes: Box[] }[] = [];
+  for (const box of inBand) {
+    const bottom = box.top + box.height;
+    const last = groups[groups.length - 1];
+    if (last != null && box.top <= last.bottom) {
+      last.bottom = Math.max(last.bottom, bottom);
+      last.boxes.push(box);
+    } else {
+      groups.push({ top: box.top, bottom, boxes: [box] });
+    }
+  }
+  return groups.map((group) => ({ ...group, lanes: rowLanes(group.boxes) }));
+}
+
+function buildSegments(x1: number, y1: number, x2: number, y2: number, rows: ObstacleRow[], routed: Map<number, number>): Segment[] {
+  const segments: Segment[] = [];
+  const push = (next: Segment) => {
+    const prev = segments[segments.length - 1];
+    if (prev != null && prev.straight && next.straight && prev.ax === next.ax) prev.by = next.by;
+    else segments.push(next);
+  };
+  let [cx, cy] = [x1, y1];
+  for (const [index, lane] of [...routed.entries()].sort(([a], [b]) => a - b)) {
+    const row = rows[index]!;
+    const entryY = Math.max(cy, row.top);
+    const exitY = Math.min(y2, row.bottom);
+    if (entryY > cy || lane !== cx) push({ ax: cx, ay: cy, bx: lane, by: entryY, straight: cx === lane });
+    if (exitY > entryY) push({ ax: lane, ay: entryY, bx: lane, by: exitY, straight: true });
+    [cx, cy] = [lane, exitY];
+  }
+  push({ ax: cx, ay: cy, bx: x2, by: y2, straight: false });
+  return segments;
+}
+
+function nearestLane(row: ObstacleRow, seg: Segment): number {
+  const midY = (Math.max(seg.ay, row.top) + Math.min(seg.by, row.bottom)) / 2;
+  const hitX = seg.straight || seg.ay === seg.by ? (seg.ax + seg.bx) / 2 : bezierX(seg.ax, seg.bx, tForY(seg.ay, seg.by, midY));
+  let best = row.lanes[0]!;
+  let bestDist = Math.abs(best - hitX);
+  for (const lane of row.lanes.slice(1)) {
+    const dist = Math.abs(lane - hitX);
+    if (dist < bestDist) {
+      best = lane;
+      bestDist = dist;
+    }
+  }
+  return best;
+}
+
+/** A curve from `from`'s bottom centre down to `to`'s top centre, headed,
+ *  routed through clear lanes past any intermediate cards it would cross. */
+export function arrowPath(from: Box, to: Box, others: readonly Box[] = []): string {
   const [x1, y1, x2, y2] = [from.left + from.width / 2, from.top + from.height, to.left + to.width / 2, to.top];
-  const bend = (y2 - y1) / 2;
-  return `M${x1} ${y1}C${x1} ${y1 + bend} ${x2} ${y2 - bend} ${x2} ${y2}M${x2 - 4} ${y2 - 6}L${x2} ${y2}L${x2 + 4} ${y2 - 6}`;
+  const head = `M${x2 - 4} ${y2 - 6}L${x2} ${y2}L${x2 + 4} ${y2 - 6}`;
+  const direct = () => {
+    const bend = (y2 - y1) / 2;
+    return `M${x1} ${y1}C${x1} ${y1 + bend} ${x2} ${y2 - bend} ${x2} ${y2}${head}`;
+  };
+  if (y2 <= y1 || others.length === 0) return direct();
+  const rows = obstacleRows(others, y1, y2);
+  if (rows.length === 0) return direct();
+  const routed = new Map<number, number>();
+  let segments = buildSegments(x1, y1, x2, y2, rows, routed);
+  for (let pass = 0; pass < rows.length; pass += 1) {
+    let hit: { row: number; seg: Segment } | null = null;
+    for (let i = 0; i < rows.length && hit == null; i += 1) {
+      if (routed.has(i)) continue;
+      for (const seg of segments) {
+        if (rows[i]!.boxes.some((box) => segmentHitsBox(seg, box))) {
+          hit = { row: i, seg };
+          break;
+        }
+      }
+    }
+    if (hit == null) break;
+    routed.set(hit.row, nearestLane(rows[hit.row]!, hit.seg));
+    segments = buildSegments(x1, y1, x2, y2, rows, routed);
+  }
+  if (routed.size === 0) return direct();
+  const parts = [`M${x1} ${y1}`];
+  for (const seg of segments) {
+    if (seg.straight) {
+      parts.push(`L${seg.bx} ${seg.by}`);
+    } else {
+      const bend = (seg.by - seg.ay) / 2;
+      parts.push(`C${seg.ax} ${seg.ay + bend} ${seg.bx} ${seg.by - bend} ${seg.bx} ${seg.by}`);
+    }
+  }
+  return `${parts.join("")}${head}`;
 }
