@@ -179,10 +179,6 @@ function tForY(y0: number, y1: number, y: number): number {
 function segmentHitsBox(seg: Segment, box: Box): boolean {
   const [left, right, top, bottom] = [box.left, box.left + box.width, box.top, box.top + box.height];
   if (seg.by < top || seg.ay > bottom) return false;
-  if (seg.straight) return seg.ax >= left && seg.ax <= right;
-  if (seg.by === top) return seg.bx >= left && seg.bx <= right;
-  if (seg.ay === bottom) return seg.ax >= left && seg.ax <= right;
-  if (seg.ay === seg.by) return Math.min(seg.ax, seg.bx) <= right && Math.max(seg.ax, seg.bx) >= left;
   const xa = bezierX(seg.ax, seg.bx, tForY(seg.ay, seg.by, top));
   const xb = bezierX(seg.ax, seg.bx, tForY(seg.ay, seg.by, bottom));
   return Math.min(xa, xb) <= right && Math.max(xa, xb) >= left;
@@ -234,7 +230,7 @@ function buildSegments(x1: number, y1: number, x2: number, y2: number, rows: Obs
     const entryY = Math.max(cy, row.top);
     const exitY = Math.min(y2, row.bottom);
     if (entryY > cy || lane !== cx) push({ ax: cx, ay: cy, bx: lane, by: entryY, straight: cx === lane });
-    if (exitY > entryY) push({ ax: lane, ay: entryY, bx: lane, by: exitY, straight: true });
+    push({ ax: lane, ay: entryY, bx: lane, by: exitY, straight: true });
     [cx, cy] = [lane, exitY];
   }
   push({ ax: cx, ay: cy, bx: x2, by: y2, straight: false });
@@ -243,7 +239,7 @@ function buildSegments(x1: number, y1: number, x2: number, y2: number, rows: Obs
 
 function nearestLane(row: ObstacleRow, seg: Segment): number {
   const midY = (Math.max(seg.ay, row.top) + Math.min(seg.by, row.bottom)) / 2;
-  const hitX = seg.straight || seg.ay === seg.by ? (seg.ax + seg.bx) / 2 : bezierX(seg.ax, seg.bx, tForY(seg.ay, seg.by, midY));
+  const hitX = bezierX(seg.ax, seg.bx, tForY(seg.ay, seg.by, midY));
   let best = row.lanes[0]!;
   let bestDist = Math.abs(best - hitX);
   for (const lane of row.lanes.slice(1)) {
@@ -261,13 +257,7 @@ function nearestLane(row: ObstacleRow, seg: Segment): number {
 export function arrowPath(from: Box, to: Box, others: readonly Box[] = []): string {
   const [x1, y1, x2, y2] = [from.left + from.width / 2, from.top + from.height, to.left + to.width / 2, to.top];
   const head = `M${x2 - 4} ${y2 - 6}L${x2} ${y2}L${x2 + 4} ${y2 - 6}`;
-  const direct = () => {
-    const bend = (y2 - y1) / 2;
-    return `M${x1} ${y1}C${x1} ${y1 + bend} ${x2} ${y2 - bend} ${x2} ${y2}${head}`;
-  };
-  if (y2 <= y1 || others.length === 0) return direct();
-  const rows = obstacleRows(others, y1, y2);
-  if (rows.length === 0) return direct();
+  const rows = y2 > y1 ? obstacleRows(others, y1, y2) : [];
   const routed = new Map<number, number>();
   let segments = buildSegments(x1, y1, x2, y2, rows, routed);
   for (let pass = 0; pass < rows.length; pass += 1) {
@@ -285,7 +275,6 @@ export function arrowPath(from: Box, to: Box, others: readonly Box[] = []): stri
     routed.set(hit.row, nearestLane(rows[hit.row]!, hit.seg));
     segments = buildSegments(x1, y1, x2, y2, rows, routed);
   }
-  if (routed.size === 0) return direct();
   const parts = [`M${x1} ${y1}`];
   for (const seg of segments) {
     if (seg.straight) {

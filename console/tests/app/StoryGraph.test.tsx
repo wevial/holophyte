@@ -39,9 +39,9 @@ test("an arrow runs from its dependency's bottom centre to the waiting card's to
   expect(armB![0]).toBeGreaterThan(694);
 });
 
-const box = (left: number, top: number, width = 340, height = 112): Box => ({ left, top, width, height });
+const box = (left: number, top: number): Box => ({ left, top, width: 340, height: 112 });
 
-function sampleArrow(d: string, steps = 100) {
+function sampleArrow(d: string) {
   const [body, head] = d.split("M").filter(Boolean);
   const tokens = Array.from(body!.matchAll(/[LC]|-?\d+(?:\.\d+)?/g), (match) => match[0]);
   const points: [number, number][] = [];
@@ -51,16 +51,16 @@ function sampleArrow(d: string, steps = 100) {
     const cmd = tokens[i++]!;
     if (cmd === "L") {
       const [nx, ny] = [Number(tokens[i++]), Number(tokens[i++])];
-      for (let s = 1; s <= steps; s += 1) {
-        const t = s / steps;
+      for (let s = 1; s <= 100; s += 1) {
+        const t = s / 100;
         points.push([x + (nx - x) * t, y + (ny - y) * t]);
       }
       [x, y] = [nx, ny];
     } else if (cmd === "C") {
       const [c1x, c1y, c2x, c2y, nx, ny] = tokens.slice(i, i + 6).map(Number) as [number, number, number, number, number, number];
       i += 6;
-      for (let s = 1; s <= steps; s += 1) {
-        const t = s / steps;
+      for (let s = 1; s <= 100; s += 1) {
+        const t = s / 100;
         const u = 1 - t;
         points.push([
           u * u * u * x + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * nx,
