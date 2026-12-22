@@ -195,14 +195,13 @@ function mergeSpans(boxes: readonly Box[], pos: "left" | "top", size: "width" | 
   return spans;
 }
 
-function rowLanes(boxes: Box[]): number[] {
-  const spans = mergeSpans(boxes, "left", "width");
-  return [...spans.slice(0, -1).map((span, i) => (span.end + spans[i + 1]!.start) / 2), spans[spans.length - 1]!.end + LANE_OFFSET];
-}
-
 function obstacleRows(others: readonly Box[], y1: number, y2: number): ObstacleRow[] {
   const inBand = others.filter((box) => box.width > 0 && box.height > 0 && box.top < y2 && box.top + box.height > y1);
-  return mergeSpans(inBand, "top", "height").map((row) => ({ top: row.start, bottom: row.end, boxes: row.boxes, lanes: rowLanes(row.boxes) }));
+  return mergeSpans(inBand, "top", "height").map((row) => {
+    const spans = mergeSpans(row.boxes, "left", "width");
+    const lanes = [...spans.slice(0, -1).map((span, i) => (span.end + spans[i + 1]!.start) / 2), spans[spans.length - 1]!.end + LANE_OFFSET];
+    return { top: row.start, bottom: row.end, boxes: row.boxes, lanes };
+  });
 }
 
 function buildSegments(x1: number, y1: number, x2: number, y2: number, rows: ObstacleRow[], routed: Map<number, number>): Segment[] {
@@ -228,16 +227,7 @@ function buildSegments(x1: number, y1: number, x2: number, y2: number, rows: Obs
 function nearestLane(row: ObstacleRow, seg: Segment): number {
   const midY = (Math.max(seg.ay, row.top) + Math.min(seg.by, row.bottom)) / 2;
   const hitX = segmentXAt(seg, midY);
-  let best = row.lanes[0]!;
-  let bestDist = Math.abs(best - hitX);
-  for (const lane of row.lanes.slice(1)) {
-    const dist = Math.abs(lane - hitX);
-    if (dist < bestDist) {
-      best = lane;
-      bestDist = dist;
-    }
-  }
-  return best;
+  return row.lanes.reduce((best, lane) => (Math.abs(lane - hitX) < Math.abs(best - hitX) ? lane : best));
 }
 
 /** A curve from `from`'s bottom centre down to `to`'s top centre, headed,
@@ -249,28 +239,22 @@ export function arrowPath(from: Box, to: Box, others: readonly Box[] = []): stri
   const routed = new Map<number, number>();
   let segments = buildSegments(x1, y1, x2, y2, rows, routed);
   for (let pass = 0; pass < rows.length; pass += 1) {
-    let hit: { row: number; seg: Segment } | null = null;
+    let hit: [number, Segment] | undefined;
     for (let i = 0; i < rows.length && hit == null; i += 1) {
       if (routed.has(i)) continue;
-      for (const seg of segments) {
-        if (rows[i]!.boxes.some((box) => segmentHitsBox(seg, box))) {
-          hit = { row: i, seg };
-          break;
-        }
-      }
+      const seg = segments.find((s) => rows[i]!.boxes.some((box) => segmentHitsBox(s, box)));
+      if (seg != null) hit = [i, seg];
     }
     if (hit == null) break;
-    routed.set(hit.row, nearestLane(rows[hit.row]!, hit.seg));
+    routed.set(hit[0], nearestLane(rows[hit[0]]!, hit[1]));
     segments = buildSegments(x1, y1, x2, y2, rows, routed);
   }
-  const parts = [`M${x1} ${y1}`];
-  for (const seg of segments) {
-    if (seg.straight) {
-      parts.push(`L${seg.bx} ${seg.by}`);
-    } else {
+  const body = segments
+    .map((seg) => {
+      if (seg.straight) return `L${seg.bx} ${seg.by}`;
       const bend = (seg.by - seg.ay) / 2;
-      parts.push(`C${seg.ax} ${seg.ay + bend} ${seg.bx} ${seg.by - bend} ${seg.bx} ${seg.by}`);
-    }
-  }
-  return `${parts.join("")}${head}`;
+      return `C${seg.ax} ${seg.ay + bend} ${seg.bx} ${seg.by - bend} ${seg.bx} ${seg.by}`;
+    })
+    .join("");
+  return `M${x1} ${y1}${body}${head}`;
 }
