@@ -173,11 +173,12 @@ function segmentXAt(seg: Segment, y: number): number {
   return seg.ax + (seg.bx - seg.ax) * (3 * t * t - 2 * t * t * t);
 }
 
-function segmentHitsBox(seg: Segment, box: Box): boolean {
+function boxOverlap(seg: Segment, box: Box): [number, number] | null {
   const [left, right, top, bottom] = [box.left, box.left + box.width, box.top, box.top + box.height];
-  if (seg.by < top || seg.ay > bottom) return false;
+  if (seg.by < top || seg.ay > bottom) return null;
   const [xa, xb] = [segmentXAt(seg, top), segmentXAt(seg, bottom)];
-  return Math.min(xa, xb) <= right && Math.max(xa, xb) >= left;
+  const [lo, hi] = [Math.max(Math.min(xa, xb), left), Math.min(Math.max(xa, xb), right)];
+  return lo <= hi ? [lo, hi] : null;
 }
 
 function mergeSpans(boxes: readonly Box[], pos: "left" | "top", size: "width" | "height") {
@@ -225,8 +226,14 @@ function buildSegments(x1: number, y1: number, x2: number, y2: number, rows: Obs
 }
 
 function nearestLane(row: ObstacleRow, seg: Segment): number {
-  const midY = (Math.max(seg.ay, row.top) + Math.min(seg.by, row.bottom)) / 2;
-  const hitX = segmentXAt(seg, midY);
+  let [lo, hi] = [Infinity, -Infinity];
+  for (const box of row.boxes) {
+    const overlap = boxOverlap(seg, box);
+    if (overlap == null) continue;
+    lo = Math.min(lo, overlap[0]);
+    hi = Math.max(hi, overlap[1]);
+  }
+  const hitX = (lo + hi) / 2;
   return row.lanes.reduce((best, lane) => (Math.abs(lane - hitX) < Math.abs(best - hitX) ? lane : best));
 }
 
@@ -242,7 +249,7 @@ export function arrowPath(from: Box, to: Box, others: readonly Box[] = []): stri
     let added = false;
     for (let i = 0; i < rows.length; i += 1) {
       if (routed.has(i)) continue;
-      const seg = segments.find((s) => rows[i]!.boxes.some((box) => segmentHitsBox(s, box)));
+      const seg = segments.find((s) => rows[i]!.boxes.some((box) => boxOverlap(s, box) != null));
       if (seg == null) continue;
       routed.set(i, nearestLane(rows[i]!, seg));
       added = true;
