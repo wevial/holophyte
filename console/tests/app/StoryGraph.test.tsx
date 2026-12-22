@@ -44,40 +44,34 @@ const box = (left: number, top: number): Box => ({ left, top, width: 340, height
 function sampleArrow(d: string) {
   const [body, head] = d.split("M").filter(Boolean);
   const tokens = Array.from(body!.matchAll(/[LC]|-?\d+(?:\.\d+)?/g), (match) => match[0]);
-  const points: [number, number][] = [];
   let [x, y] = [Number(tokens[0]), Number(tokens[1])];
-  points.push([x, y]);
+  const points: [number, number][] = [[x, y]];
   for (let i = 2; i < tokens.length; ) {
     const cmd = tokens[i++]!;
-    if (cmd === "L") {
-      const [nx, ny] = [Number(tokens[i++]), Number(tokens[i++])];
-      for (let s = 1; s <= 100; s += 1) {
-        const t = s / 100;
-        points.push([x + (nx - x) * t, y + (ny - y) * t]);
-      }
-      [x, y] = [nx, ny];
-    } else if (cmd === "C") {
-      const [c1x, c1y, c2x, c2y, nx, ny] = tokens.slice(i, i + 6).map(Number) as [number, number, number, number, number, number];
-      i += 6;
-      for (let s = 1; s <= 100; s += 1) {
-        const t = s / 100;
-        const u = 1 - t;
-        points.push([
-          u * u * u * x + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * nx,
-          u * u * u * y + 3 * u * u * t * c1y + 3 * u * t * t * c2y + t * t * t * ny,
-        ]);
-      }
-      [x, y] = [nx, ny];
-    } else {
-      throw new Error(`unexpected SVG command ${cmd}`);
+    if (cmd !== "L" && cmd !== "C") throw new Error(`unexpected SVG command ${cmd}`);
+    const args = tokens.slice(i, i + (cmd === "L" ? 2 : 6)).map(Number);
+    i += args.length;
+    const [nx, ny] = args.slice(-2) as [number, number];
+    for (let s = 1; s <= 100; s += 1) {
+      const t = s / 100;
+      const u = 1 - t;
+      points.push(
+        cmd === "L"
+          ? [x + (nx - x) * t, y + (ny - y) * t]
+          : [
+              u ** 3 * x + 3 * u * u * t * args[0]! + 3 * u * t * t * args[2]! + t ** 3 * nx,
+              u ** 3 * y + 3 * u * u * t * args[1]! + 3 * u * t * t * args[3]! + t ** 3 * ny,
+            ],
+      );
     }
+    [x, y] = [nx, ny];
   }
   const [armA, tip, armB] = head!.split("L").map((part) => part.trim().split(/[\s,]+/).map(Number) as [number, number]);
   return { points, armA: armA!, tip: tip!, armB: armB! };
 }
 
-const inside = ([x, y]: [number, number], b: Box) =>
-  x >= b.left && x <= b.left + b.width && y >= b.top && y <= b.top + b.height;
+const hitsAny = (points: [number, number][], boxes: Box[]) =>
+  points.some(([x, y]) => boxes.some((b) => x >= b.left && x <= b.left + b.width && y >= b.top && y <= b.top + b.height));
 
 test("an arrow skipping a stacked middle card runs beside it from bottom centre to top centre", () => {
   const [first, middle, third] = [box(128, 0), box(128, 164), box(128, 328)];
@@ -89,13 +83,13 @@ test("an arrow skipping a stacked middle card runs beside it from bottom centre 
   expect(sampled.armB[0]).toBeGreaterThan(298);
   expect(sampled.armA[1]).toBeLessThan(328);
   expect(sampled.armB[1]).toBeLessThan(328);
-  expect(sampled.points.some((point) => inside(point, middle))).toBe(false);
+  expect(hitsAny(sampled.points, [middle])).toBe(false);
 });
 
 test("an arrow blocked by the first of two cards in a middle row passes through the gap between them", () => {
   const [first, midLeft, midRight, third] = [box(128, 0), box(128, 164), box(524, 164), box(128, 328)];
   const sampled = sampleArrow(arrowPath(first, third, [midLeft, midRight]));
-  expect(sampled.points.some((point) => inside(point, midLeft) || inside(point, midRight))).toBe(false);
+  expect(hitsAny(sampled.points, [midLeft, midRight])).toBe(false);
   const acrossMiddle = sampled.points.filter(([, y]) => y >= midLeft.top && y <= midLeft.top + midLeft.height);
   expect(acrossMiddle.length).toBeGreaterThan(0);
   for (const [x] of acrossMiddle) {
@@ -109,7 +103,7 @@ test("an arrow leaving an upper wrapped card clears a card directly below it in 
   const sampled = sampleArrow(arrowPath(upperLeft, nextStep, [upperRight, lowerLeft]));
   expect(sampled.points[0]).toEqual([298, 112]);
   expect(sampled.tip).toEqual([298, 292]);
-  expect(sampled.points.some((point) => inside(point, lowerLeft) || inside(point, upperRight))).toBe(false);
+  expect(hitsAny(sampled.points, [upperRight, lowerLeft])).toBe(false);
 });
 
 test("an arrow whose direct curve crosses no other card keeps the exact direct path", () => {
@@ -124,9 +118,7 @@ test("an arrow skipping multiple rows clears every intermediate row it passes", 
   const sampled = sampleArrow(arrowPath(first, fourth, [row1, row2Left, row2Right]));
   expect(sampled.points[0]).toEqual([298, 112]);
   expect(sampled.tip).toEqual([298, 492]);
-  for (const obstacle of [row1, row2Left, row2Right]) {
-    expect(sampled.points.some((point) => inside(point, obstacle))).toBe(false);
-  }
+  expect(hitsAny(sampled.points, [row1, row2Left, row2Right])).toBe(false);
 });
 
 const MERGED = { state: "merged" as State, word: "merged 08:47", kind: "done" as const };

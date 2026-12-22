@@ -159,62 +159,50 @@ interface ObstacleRow {
   lanes: number[];
 }
 
-function bezierX(x0: number, x1: number, t: number): number {
-  return x0 + (x1 - x0) * (3 * t * t - 2 * t * t * t);
-}
-
-function tForY(y0: number, y1: number, y: number): number {
-  if (y <= y0) return 0;
-  if (y >= y1) return 1;
-  const target = (y - y0) / (y1 - y0);
+function segmentXAt(seg: Segment, y: number): number {
+  if (y <= seg.ay) return seg.ax;
+  if (y >= seg.by) return seg.bx;
+  const target = (y - seg.ay) / (seg.by - seg.ay);
   let [lo, hi] = [0, 1];
   for (let i = 0; i < 48; i += 1) {
     const mid = (lo + hi) / 2;
     if (1.5 * mid - 1.5 * mid * mid + mid * mid * mid < target) lo = mid;
     else hi = mid;
   }
-  return (lo + hi) / 2;
+  const t = (lo + hi) / 2;
+  return seg.ax + (seg.bx - seg.ax) * (3 * t * t - 2 * t * t * t);
 }
 
 function segmentHitsBox(seg: Segment, box: Box): boolean {
   const [left, right, top, bottom] = [box.left, box.left + box.width, box.top, box.top + box.height];
   if (seg.by < top || seg.ay > bottom) return false;
-  const xa = bezierX(seg.ax, seg.bx, tForY(seg.ay, seg.by, top));
-  const xb = bezierX(seg.ax, seg.bx, tForY(seg.ay, seg.by, bottom));
+  const [xa, xb] = [segmentXAt(seg, top), segmentXAt(seg, bottom)];
   return Math.min(xa, xb) <= right && Math.max(xa, xb) >= left;
 }
 
-function rowLanes(boxes: Box[]): number[] {
-  const sorted = [...boxes].sort((a, b) => a.left - b.left);
-  const spans: [number, number][] = [];
-  for (const box of sorted) {
-    const [left, right] = [box.left, box.left + box.width];
+function mergeSpans(boxes: readonly Box[], pos: "left" | "top", size: "width" | "height") {
+  const spans: { start: number; end: number; boxes: Box[] }[] = [];
+  for (const box of [...boxes].sort((a, b) => a[pos] - b[pos])) {
+    const [start, end] = [box[pos], box[pos] + box[size]];
     const last = spans[spans.length - 1];
-    if (last != null && left <= last[1]) last[1] = Math.max(last[1], right);
-    else spans.push([left, right]);
+    if (last != null && start <= last.end) {
+      last.end = Math.max(last.end, end);
+      last.boxes.push(box);
+    } else {
+      spans.push({ start, end, boxes: [box] });
+    }
   }
-  const lanes: number[] = [];
-  for (let i = 0; i < spans.length - 1; i += 1) lanes.push((spans[i]![1] + spans[i + 1]![0]) / 2);
-  lanes.push(spans[spans.length - 1]![1] + LANE_OFFSET);
-  return lanes;
+  return spans;
+}
+
+function rowLanes(boxes: Box[]): number[] {
+  const spans = mergeSpans(boxes, "left", "width");
+  return [...spans.slice(0, -1).map((span, i) => (span.end + spans[i + 1]!.start) / 2), spans[spans.length - 1]!.end + LANE_OFFSET];
 }
 
 function obstacleRows(others: readonly Box[], y1: number, y2: number): ObstacleRow[] {
-  const inBand = others
-    .filter((box) => box.width > 0 && box.height > 0 && box.top < y2 && box.top + box.height > y1)
-    .sort((a, b) => a.top - b.top);
-  const groups: { top: number; bottom: number; boxes: Box[] }[] = [];
-  for (const box of inBand) {
-    const bottom = box.top + box.height;
-    const last = groups[groups.length - 1];
-    if (last != null && box.top <= last.bottom) {
-      last.bottom = Math.max(last.bottom, bottom);
-      last.boxes.push(box);
-    } else {
-      groups.push({ top: box.top, bottom, boxes: [box] });
-    }
-  }
-  return groups.map((group) => ({ ...group, lanes: rowLanes(group.boxes) }));
+  const inBand = others.filter((box) => box.width > 0 && box.height > 0 && box.top < y2 && box.top + box.height > y1);
+  return mergeSpans(inBand, "top", "height").map((row) => ({ top: row.start, bottom: row.end, boxes: row.boxes, lanes: rowLanes(row.boxes) }));
 }
 
 function buildSegments(x1: number, y1: number, x2: number, y2: number, rows: ObstacleRow[], routed: Map<number, number>): Segment[] {
@@ -239,7 +227,7 @@ function buildSegments(x1: number, y1: number, x2: number, y2: number, rows: Obs
 
 function nearestLane(row: ObstacleRow, seg: Segment): number {
   const midY = (Math.max(seg.ay, row.top) + Math.min(seg.by, row.bottom)) / 2;
-  const hitX = bezierX(seg.ax, seg.bx, tForY(seg.ay, seg.by, midY));
+  const hitX = segmentXAt(seg, midY);
   let best = row.lanes[0]!;
   let bestDist = Math.abs(best - hitX);
   for (const lane of row.lanes.slice(1)) {
