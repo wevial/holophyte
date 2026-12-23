@@ -23,7 +23,7 @@ import holophyte.pr.pr_status  # noqa: E402 - after the sys.path insert above
 import store  # noqa: E402 - after the sys.path insert above
 
 RUN_READ = "repos/example/repo/actions/runs/77"
-RERUN = "repos/example/repo/actions/runs/77/rerun-failed-jobs"
+RERUN = f"{RUN_READ}/rerun-failed-jobs"
 JOB = "https://github.com/example/repo/actions/runs/77/job/"
 
 
@@ -119,12 +119,12 @@ class BabysitRerunTests(cases.BabysitHelpers, MergeModeFixture):
         self.assertIn("the rerun of unit did not report within 60s",
                       self.question())
 
-    def loop_on_a_nap_clock(self):
+    def loop_on_a_nap_clock(self, *extra):
         clock = {"side_effect": lambda: sum(self.naps)}
         with patch("holophyte.babysit.babysitter.monotonic", **clock), \
                 patch("holophyte.babysit.check_fix.monotonic", **clock):
             fake, _ = self.loop(Commit("the scripted work"), APPROVE, Idle(""),
-                                provider=self.provider())
+                                *extra, provider=self.provider())
         return fake
 
     def test_a_rerun_never_listed_reads_pending_and_parks_unmerged(self):
@@ -359,13 +359,7 @@ class BabysitRerunTests(cases.BabysitHelpers, MergeModeFixture):
                          conclusion="failure")
         macos_green = dict(macos_red, html_url=JOB + "45", id=45,
                            conclusion="success")
-        self.configure('[merge]\nmode = "pr"\n' + UNTRIMMED)
-        self.fake_route(states=[self.pr_state(checks="SUCCESS")],
-                        workflow_runs=["in_progress", "completed"])
-        self.job_log.write_text("FAIL: test_x (tests.test_y.Case.test_x)")
-        self.naps = []
-        self.enterContext(patch.object(holophyte.pr.github, "SLEEP",
-                                       self.naps.append))
+        self.red_check(workflow_runs=["in_progress", "completed"])
         after_rerun = [[self.GREEN, macos_red], [self.GREEN, macos_green]]
 
         def check_runs(target, pull, sha):
@@ -389,12 +383,8 @@ class BabysitRerunTests(cases.BabysitHelpers, MergeModeFixture):
     def test_workflow_run_still_in_progress_after_check_wait_warns_and_fixes(self):
         self.red_check(green_after_fix=True, config="check_wait_sec = 60\n",
                        workflow_runs=["in_progress"])
-        clock = {"side_effect": lambda: sum(self.naps)}
-        with patch("holophyte.babysit.babysitter.monotonic", **clock), \
-                patch("holophyte.babysit.check_fix.monotonic", **clock):
-            fake, _ = self.loop(Commit("the scripted work"), APPROVE, Idle(""),
-                                Commit("fix: the unit failure"), APPROVE,
-                                Idle(""), provider=self.provider())
+        fake = self.loop_on_a_nap_clock(
+            Commit("fix: the unit failure"), APPROVE, Idle(""))
         self.assertEqual(self.reruns(), [])
         self.assertEqual(sum(self.naps), 60)
         (warning,) = [w for w in self.events("warning") if "rerun" in w]

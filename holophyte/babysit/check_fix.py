@@ -287,23 +287,18 @@ def _workflow_run_completed(run, beat_s, pull, workflow_run_id):
         with heartbeat_while(run.conn, run.run_id, beat_s):
             answer = github.rest(
                 run.project, pull, "GET",
-                f"repos/{pull.owner}/{pull.name}/actions/runs"
-                f"/{workflow_run_id}")
+                f"repos/{pull.repo}/actions/runs/{workflow_run_id}")
     except InfraFailure:
         return True
     status = answer.get("status") if isinstance(answer, dict) else None
     return not isinstance(status, str) or not status or status == "completed"
 
 
-def _running_workflow_runs(run, beat_s, pull, runs):
-    return [workflow_run_id for workflow_run_id in runs
-            if not _workflow_run_completed(run, beat_s, pull, workflow_run_id)]
-
-
-def _unseen_running_workflow_runs(run, beat_s, pull, failed, completed):
-    newer = [r for r in _workflow_runs(failed) if r not in completed]
-    pending = _running_workflow_runs(run, beat_s, pull, newer)
-    completed.update(set(newer) - set(pending))
+def _pending_runs(run, beat_s, pull, runs, completed):
+    unseen = [r for r in runs if r not in completed]
+    pending = [r for r in unseen
+               if not _workflow_run_completed(run, beat_s, pull, r)]
+    completed.update(set(unseen) - set(pending))
     return pending
 
 
@@ -316,8 +311,9 @@ def _foreign_head(run, pull, state, reviewed):
 
 def _wait_for_workflow_runs(run, beat_s, pull, state, reviewed):
     initial_failed = state.failed_checks
-    runs = _workflow_runs(initial_failed)
-    pending = _running_workflow_runs(run, beat_s, pull, runs)
+    completed = set()
+    pending = _pending_runs(
+        run, beat_s, pull, _workflow_runs(initial_failed), completed)
     if not pending:
         return state, True
     wait = merge_config(run.project).check_wait_sec
@@ -325,7 +321,6 @@ def _wait_for_workflow_runs(run, beat_s, pull, state, reviewed):
     listed = ", ".join(str(n) for n in pending)
     print(f"[holo2] workflow run(s) {listed} still in progress on {pull.url};"
           " waiting before check rerun")
-    completed = set(runs) - set(pending)
     while True:
         remaining = deadline - monotonic()
         if remaining <= 0:
@@ -341,9 +336,7 @@ def _wait_for_workflow_runs(run, beat_s, pull, state, reviewed):
         with heartbeat_while(run.conn, run.run_id, beat_s):
             github.SLEEP(min(github.CHECK_POLL_S, remaining))
         stop_if_requested(run.conn, run.run_id, "merge_gate")
-        still = _running_workflow_runs(run, beat_s, pull, pending)
-        completed.update(set(pending) - set(still))
-        pending = still
+        pending = _pending_runs(run, beat_s, pull, pending, completed)
         with heartbeat_while(run.conn, run.run_id, beat_s):
             state = pr_status.pr_state(run.project, pull)
         if not _open(state, run.sha):
@@ -354,8 +347,9 @@ def _wait_for_workflow_runs(run, beat_s, pull, state, reviewed):
                     or any(check.workflow_run_id is None
                            for check in state.failed_checks)):
                 return state, False
-            pending = _unseen_running_workflow_runs(
-                run, beat_s, pull, state.failed_checks, completed)
+            pending = _pending_runs(
+                run, beat_s, pull, _workflow_runs(state.failed_checks),
+                completed)
             if not pending:
                 return state, True
 
