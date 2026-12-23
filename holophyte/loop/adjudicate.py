@@ -189,6 +189,8 @@ def _recited(project, conn, run_id, wt, beat_s, base_sha, sha, reply, refused,
 
 
 def _evidence_brief(project, wt, task_id, ticket):
+    if project is None:
+        return ""
     parsed = ticket_template.parse(ticket)
     return evidence_brief(project, wt, task_id, parsed.evidence_states,
                           parsed.evidence_files, ui_change=parsed.ui_change,

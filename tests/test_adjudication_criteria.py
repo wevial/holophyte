@@ -34,6 +34,7 @@ import holophyte.pr.pr_media  # noqa: E402
 import store  # noqa: E402
 from holophyte.loop.review_round import round_prompt  # noqa: E402
 from holophyte.loop.stop import command, resume_paused  # noqa: E402
+from tests.test_mockup_review import fetched_mockup  # noqa: E402
 from tests.test_steer import SteerFixture  # noqa: E402
 from tests.test_steer_live import Steering  # noqa: E402
 
@@ -450,6 +451,26 @@ class AdjudicationEvidenceTests(MergeModeFixture):
         prompt = fake.turns[-1].goal
         self.assertFalse(self.captures.exists())
         self.assertNotIn("capture", prompt.lower())
+
+    def test_terminal_adjudication_omits_capture_and_findings_with_mockup(self):
+        self.setup_capture(VALID_BODY)
+        self.loop(Commit("first cut", path="work.txt"), REQUEST_CHANGES,
+                  PausingCommit(self.db, "fix round 1", path="work.txt"),
+                  provider=self.provider())
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("paused",)])
+
+        wt = self.worktrees / "ko-131-add-a-thing"
+        fetched_mockup(wt)
+        command(self.project, "KO-131", None, resume=True)
+        resumed, _ = self.loop(Reply("Not mergeable.\nVERDICT: FAIL"),
+                               provider=self.provider())
+
+        self.assertEqual(resumed.roles, ["adjudicate"])
+        prompt = resumed.turns[0].goal
+        self.assertFalse(self.captures.exists())
+        self.assertNotIn("capture", prompt.lower())
+        self.assertNotIn("is a finding", prompt)
+        self.assertNotIn("Design-match check", prompt)
 
 
 if __name__ == "__main__":

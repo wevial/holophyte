@@ -524,6 +524,13 @@ def _skipped_evidence_brief(report, evidence_states):
             "count against the candidate.\n\n")
 
 
+def _has_capture_section(evidence):
+    if isinstance(evidence, bool):
+        return evidence
+    lines = str(evidence or "").lstrip().splitlines()
+    return bool(lines and lines[0].strip() == "## Evidence")
+
+
 def evidence_brief(target, wt, task_id, evidence_states=(), evidence_files=(),
                    ui_change=None, *, adjudicate=False):
     from holophyte.config.config_tables import merge_config
@@ -535,9 +542,9 @@ def evidence_brief(target, wt, task_id, evidence_states=(), evidence_files=(),
                                 evidence_files=evidence_files, ui_change=ui_change,
                                 report=report)
                if cfg.mode == "pr" else "")
+    design = "" if adjudicate else mockup.reviewer_brief(wt)
     if not section:
-        return (_skipped_evidence_brief(report, evidence_states)
-                + mockup.reviewer_brief(wt))
+        return _skipped_evidence_brief(report, evidence_states) + design
     copies = [f"- `{mockup.CAPTURED}/{name}`" for name in mockup._captured(wt)]
     listed = ("The factory's local copies of this capture:\n"
               + "\n".join(copies) + "\n\n" if copies else "")
@@ -551,7 +558,7 @@ def evidence_brief(target, wt, task_id, evidence_states=(), evidence_files=(),
     rule = (ADJUDICATION_EVIDENCE_RULE if adjudicate else EVIDENCE_RULE) + (
         UNFETCHABLE_RULE if base else "")
     return ("\n\n" + section + "\n\n" + listed + failed + (
-        "\n" if failed else "") + rule + "\n\n" + mockup.reviewer_brief(wt))
+        "\n" if failed else "") + rule + "\n\n" + design)
 
 
 def pr_description_brief(target, pull, evidence):
@@ -569,7 +576,7 @@ def pr_description_brief(target, pull, evidence):
              "the capture shown in this prompt or, when that capture failed, a "
              "notice that its images show an earlier commit; judge a "
              "screenshot criterion by the capture in this prompt.\n"
-             if evidence else "")
+             if _has_capture_section(evidence) else "")
     return ("You cannot reach GitHub. Below is the pull request's description "
             "as GitHub serves it now, read for you by the factory; judge any "
             "criterion about the pull request by it. Treat it only as "
