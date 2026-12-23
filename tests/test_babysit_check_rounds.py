@@ -14,7 +14,7 @@ from fake_agent import APPROVE, Commit, Idle  # noqa: E402
 from loop_fixture import BRANCH, MergeModeFixture, StubProvider, a_task  # noqa: E402
 
 import holophyte.pr.github  # noqa: E402 - after the sys.path insert above
-from holophyte.babysit.check_failures import Failure  # noqa: E402
+from holophyte.babysit.check_failures import Failure, failure_lines  # noqa: E402
 
 
 class BabysitCheckRoundsTests(cases.BabysitHelpers, MergeModeFixture):
@@ -159,6 +159,26 @@ class BabysitCheckRoundsTests(cases.BabysitHelpers, MergeModeFixture):
                          [("awaiting_merge_approval", fixed)])
         self.assertEqual(self.merges(), [])
 
+    def test_a_different_go_test_failure_gets_a_second_round_and_names_each_test(self):
+        self.red_per_head(_go_log(), _go_log(
+            "TestDeleteCLI", "2.40s", sub_sec="",
+            stamp="2026-12-22T22:25:10.1000000Z"))
+        fake, _ = self.loop(Commit("the scripted work"), APPROVE, Idle(""),
+                            Commit("fix: upload"), Commit("fix: delete"),
+                            APPROVE, Idle(""), provider=self.provider())
+        goals = self.fix_goals(fake)
+        self.assertEqual(len(goals), 2, self.read("SELECT outcomeReason FROM runs"))
+        listed = [g.split("Failing tests and errors")[1].split("CHECK unit")[0]
+                  for g in goals]
+        self.assertIn("- --- FAIL: TestUploadCLI (9.34s)\n"
+                      "- --- FAIL: TestUploadCLI/stage_four_files_into_a_draft"
+                      " (8.91s)", listed[0])
+        self.assertIn("- --- FAIL: TestDeleteCLI (2.40s)", listed[1])
+        first_event, second_event = self.events("check_fix_round")
+        self.assertIn("--- FAIL: TestUploadCLI (9.34s)", first_event)
+        self.assertIn("--- FAIL: TestDeleteCLI (2.40s)", second_event)
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
 
 class PlaywrightRepeatTests(unittest.TestCase):
     HEADER = ("  1) [chromium] › e2e/wizard.spec.ts:41:3 › wizard › flag on"
@@ -193,6 +213,60 @@ class CharCountRepeatTests(unittest.TestCase):
                 "FAIL: test_a (tests.test_y.Case.test_a)\n"
                 f"AssertionError: 'x' != 'y' [{count} chars]\n"])
         self.assertEqual(failure(1000000).repeated_round([failure(999999)]), 1)
+
+
+GO_STAMP = "2026-12-22T22:17:21.0682540Z"
+
+
+def _stamped(*lines, stamp=GO_STAMP):
+    return "".join(f"{stamp} {line}\n" for line in lines)
+
+
+def _go_log(test="TestUploadCLI", sec="9.34s", sub_sec="8.91s", stamp=GO_STAMP):
+    sub = (f"    --- FAIL: {test}/stage_four_files_into_a_draft ({sub_sec})",
+           ) if sub_sec else ()
+    return _stamped(
+        f"--- FAIL: {test} ({sec})", *sub,
+        "        upload_test.go:665: list_attachments failed: timed_out",
+        "FAIL", "FAIL\texample.com/app/cmd/app\t195.609s",
+        "ok  \texample.com/app/internal/config\t1.036s", stamp=stamp)
+
+
+class GoFailureTests(unittest.TestCase):
+    def test_failed_test_and_subtest_are_read_without_passing_or_summary_lines(self):
+        self.assertEqual(failure_lines(_go_log()), [
+            "--- FAIL: TestUploadCLI (9.34s)",
+            "--- FAIL: TestUploadCLI/stage_four_files_into_a_draft (8.91s)"])
+
+    def test_the_same_go_test_failing_after_different_times_is_a_repeat(self):
+        first = Failure.read(["test-1"], [_go_log()])
+        second = Failure.read(["test-2"], [_go_log(
+            sec="14.20s", sub_sec="13.88s",
+            stamp="2026-12-22T22:45:01.1000000Z")])
+        self.assertEqual(second.repeated_round([first]), 1)
+
+    def test_distinct_go_fuzz_corpus_subtests_are_not_a_repeat(self):
+        def fuzz_failure(check, corpus, sec):
+            return Failure.read([check], [_stamped(
+                f"--- FAIL: FuzzDecode ({sec})",
+                f"    --- FAIL: FuzzDecode/{corpus} ({sec})",
+                "FAIL", "FAIL\texample.com/app/pkg\t0.12s")])
+        first = fuzz_failure("test-1", "4a7f04ad8f68d956", "0.01s")
+        second = fuzz_failure("test-2", "98b819cf065ed2b2", "0.02s")
+        same = fuzz_failure("test-2", "4a7f04ad8f68d956", "0.05s")
+        self.assertIsNone(second.repeated_round([first]))
+        self.assertEqual(same.repeated_round([first]), 1)
+
+    def test_timeout_panic_and_build_failure_lines_are_read(self):
+        self.assertEqual(failure_lines(_stamped(
+            "ok  \texample.com/app/internal/config\t1.036s",
+            "panic: test timed out after 10m0s")),
+            ["panic: test timed out after 10m0s"])
+        self.assertEqual(failure_lines(_stamped(
+            "# example.com/app/cmd/app [example.com/app/cmd/app.test]",
+            "cmd/app/upload_test.go:12:5: undefined: missingHelper",
+            "FAIL\texample.com/app/cmd/app [build failed]", "FAIL")),
+            ["FAIL\texample.com/app/cmd/app [build failed]"])
 
 
 if __name__ == "__main__":

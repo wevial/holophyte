@@ -7,8 +7,13 @@ _FAILURE = re.compile(
     r"(?:FAIL|ERROR): \S+ \(\S+\)"
     r"|(?:FAILED|ERROR) \S*::"
     r"|\d+\) \[[^\]]+\] › "
+    r"|--- FAIL: \S+"
+    r"|FAIL\s+\S+ \[build failed\]"
+    r"|panic: "
     r"|[\w.]*(?:Error|Exception):")
 _UNITTEST = re.compile(r"(?:FAIL|ERROR): (\w+) \((\S+)\.(\w+\.\1)\)")
+_GO_HEADER = re.compile(
+    r"^\s*(?:--- FAIL:\s+\S+|FAIL\s+\S+\s+\[build failed\])")
 _DURATION = re.compile(
     r"\(\s*(?:\d+(?:\.\d+)?\s*(?:ms|s|m|h|sec|seconds?|min)\s*)+\)", re.I)
 _RETRY = re.compile(r"\(?\bretry #\d+\)?", re.I)
@@ -30,9 +35,15 @@ def unittest_ids(log):
         if match and not f"{match[2]}.".startswith("unittest.")))
 
 
+def _scrub(text):
+    text = _CHARS.sub("[N chars]", _RETRY.sub("", _DURATION.sub("", text)))
+    return _HEX.sub("HEX", text)
+
+
 def normalized(line):
-    line = _CHARS.sub("[N chars]", _RETRY.sub("", _DURATION.sub("", line)))
-    return " ".join(_HEX.sub("HEX", line).split())
+    match = _GO_HEADER.match(line)
+    text = match[0] + _scrub(line[match.end():]) if match else _scrub(line)
+    return " ".join(text.split())
 
 
 @dataclass(frozen=True)
