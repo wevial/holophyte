@@ -20,7 +20,9 @@ from loop_fixture import UNTRIMMED, MergeModeFixture, StubProvider, a_task  # no
 import holophyte.cli.operator  # noqa: E402 - after the sys.path insert above
 import holophyte.pr.github  # noqa: E402 - after the sys.path insert above
 import holophyte.pr.pr_status  # noqa: E402 - after the sys.path insert above
+import store  # noqa: E402 - after the sys.path insert above
 
+RUN_READ = "repos/example/repo/actions/runs/77"
 RERUN = "repos/example/repo/actions/runs/77/rerun-failed-jobs"
 JOB = "https://github.com/example/repo/actions/runs/77/job/"
 
@@ -46,14 +48,16 @@ class BabysitRerunTests(cases.BabysitHelpers, MergeModeFixture):
 
     def red_check(self, *after_rerun, green_after_fix=False, refuse_rerun=False,
                   config="", rollup="SUCCESS",
-                  log="FAIL: test_x (tests.test_y.Case.test_x)"):
+                  log="FAIL: test_x (tests.test_y.Case.test_x)",
+                  workflow_runs=None):
         """`UNIT` red on the candidate; once a rerun was sent, the rows of
         `after_rerun` read in order, the last for good (the rerun's own red
         job without them); green on a later head when `green_after_fix`.
         `rollup` is the head's status rollup state, None for none."""
         self.configure('[merge]\nmode = "pr"\n' + config + UNTRIMMED)
         self.fake_route(refuse_rerun=refuse_rerun,
-                        states=[self.pr_state(checks=rollup)])
+                        states=[self.pr_state(checks=rollup)],
+                        workflow_runs=workflow_runs)
         self.job_log.write_text(log)
         self.naps = []
         self.enterContext(patch.object(holophyte.pr.github, "SLEEP", self.naps.append))
@@ -334,6 +338,140 @@ class BabysitRerunTests(cases.BabysitHelpers, MergeModeFixture):
                                   " WHERE kind = 'check_rerun_skipped'")
         self.assertEqual(json.loads(payload)["reproduced"],
                          ["first.test_shared.Case.test_x"])
+
+    def test_in_progress_workflow_run_is_awaited_before_rerun_and_merges_green(self):
+        self.red_check(self.QUEUED, self.GREEN,
+                       workflow_runs=["in_progress", "in_progress", "completed"])
+        fake, _ = self.loop(Commit("the scripted work"), APPROVE, Idle(""),
+                            provider=self.provider())
+        calls = [line for line in self.recorded() if RUN_READ in line]
+        self.assertEqual(
+            [line.split("--method ", 1)[1] for line in calls],
+            [f"GET {RUN_READ}", f"GET {RUN_READ}", f"GET {RUN_READ}",
+             f"POST {RERUN}"])
+        self.assertEqual(len(self.naps), 3)
+        self.assert_merged_without_a_fix_turn(fake)
+
+    def test_second_job_failing_during_wait_is_not_read_as_rerun_result(self):
+        macos_running = dict(self.UNIT, name="macos", status="in_progress",
+                             conclusion=None, html_url=JOB + "44", id=44)
+        macos_red = dict(macos_running, status="completed",
+                         conclusion="failure")
+        macos_green = dict(macos_red, html_url=JOB + "45", id=45,
+                           conclusion="success")
+        self.configure('[merge]\nmode = "pr"\n' + UNTRIMMED)
+        self.fake_route(states=[self.pr_state(checks="SUCCESS")],
+                        workflow_runs=["in_progress", "completed"])
+        self.job_log.write_text("FAIL: test_x (tests.test_y.Case.test_x)")
+        self.naps = []
+        self.enterContext(patch.object(holophyte.pr.github, "SLEEP",
+                                       self.naps.append))
+        after_rerun = [[self.GREEN, macos_red], [self.GREEN, macos_green]]
+
+        def check_runs(target, pull, sha):
+            if self.reruns():
+                return (after_rerun.pop(0) if len(after_rerun) > 1
+                        else after_rerun[0])
+            reads = sum(f"GET {RUN_READ}" in line for line in self.recorded())
+            return ([self.UNIT, macos_red] if reads >= 2
+                    else [self.UNIT, macos_running])
+
+        self.enterContext(patch("holophyte.pr.pr_status._check_runs_of",
+                                check_runs))
+        fake, _ = self.loop(Commit("the scripted work"), APPROVE, Idle(""),
+                            provider=self.provider())
+        self.assertEqual(len(self.reruns()), 1)
+        (event,) = self.events("check_rerun")
+        self.assertIn("unit", event)
+        self.assertIn("macos", event)
+        self.assert_merged_without_a_fix_turn(fake)
+
+    def test_workflow_run_still_in_progress_after_check_wait_warns_and_fixes(self):
+        self.red_check(green_after_fix=True, config="check_wait_sec = 60\n",
+                       workflow_runs=["in_progress"])
+        clock = {"side_effect": lambda: sum(self.naps)}
+        with patch("holophyte.babysit.babysitter.monotonic", **clock), \
+                patch("holophyte.babysit.check_fix.monotonic", **clock):
+            fake, _ = self.loop(Commit("the scripted work"), APPROVE, Idle(""),
+                                Commit("fix: the unit failure"), APPROVE,
+                                Idle(""), provider=self.provider())
+        self.assertEqual(self.reruns(), [])
+        self.assertEqual(sum(self.naps), 60)
+        (warning,) = [w for w in self.events("warning") if "rerun" in w]
+        self.assertIn("unit", warning)
+        self.assertIn("77", warning)
+        self.assertIn("in progress", warning)
+        self.assertIn("60s", warning)
+        self.assertEqual(fake.roles, ["implement", "review", "implement"] * 2)
+        self.assertIn("CHECK unit", fake.turns[3].goal)
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
+    def test_pause_during_workflow_run_wait_stops_without_sending_a_rerun(self):
+        self.red_check(self.GREEN, workflow_runs=["in_progress", "completed"])
+        paused = []
+
+        def sleep_and_pause(seconds):
+            self.naps.append(seconds)
+            if not paused:
+                conn = store.open(self.db)
+                try:
+                    (run_id,) = conn.execute(
+                        "SELECT id FROM runs WHERE endedAt IS NULL").fetchone()
+                    store.pause(conn, run_id, "operator pause during wait")
+                finally:
+                    conn.close()
+                paused.append(True)
+
+        self.enterContext(patch.object(holophyte.pr.github, "SLEEP",
+                                       sleep_and_pause))
+        fake, _ = self.loop(Commit("the scripted work"), APPROVE, Idle(""),
+                            provider=self.provider())
+        self.assertTrue(paused)
+        self.assertEqual(len(self.naps), 1)
+        self.assertEqual(self.reruns(), [])
+        self.assertEqual(fake.roles, ["implement", "review", "implement"])
+        self.assertEqual(self.read("SELECT outcome, resumePhase FROM runs"),
+                         [("paused", "merge_gate")])
+
+    def test_new_commit_pushed_during_wait_ends_wait_without_sending_a_rerun(self):
+        foreign = self.git("commit-tree", f"{self.base}^{{tree}}",
+                           "-m", "foreign commit").strip()
+        self.red_check(self.GREEN, config="check_wait_sec = 600\n",
+                       workflow_runs=["in_progress"])
+        moved = []
+
+        def push_foreign_during_wait(seconds):
+            self.naps.append(seconds)
+            if not moved:
+                moved.append(foreign)
+                self.serve(self.pr_state(head=foreign, checks="PENDING"))
+
+        self.enterContext(patch.object(holophyte.pr.github, "SLEEP",
+                                       push_foreign_during_wait))
+        with patch("holophyte.pr.pr_head._remote_head", return_value=foreign):
+            fake, _ = self.loop(Commit("the scripted work"), APPROVE, Idle(""),
+                                provider=self.provider())
+        self.assertEqual(len(self.naps), 1)
+        self.assertEqual(self.reruns(), [])
+        self.assertEqual(fake.roles, ["implement", "review", "implement"])
+        self.assertIn("someone else pushed", self.question())
+        self.assertEqual(self.read("SELECT phase, outcome FROM runs"),
+                         [("awaiting_merge_approval", None)])
+
+    def test_unreadable_workflow_run_status_tries_rerun_and_handles_refusal(self):
+        self.red_check(green_after_fix=True, refuse_rerun=True,
+                       workflow_runs=[None])
+        fake, _ = self.loop(Commit("the scripted work"), APPROVE, Idle(""),
+                            Commit("fix: the unit failure"), APPROVE, Idle(""),
+                            provider=self.provider())
+        calls = [line.split("--method ", 1)[1]
+                 for line in self.recorded() if RUN_READ in line]
+        self.assertEqual(calls, [f"GET {RUN_READ}", f"POST {RERUN}"])
+        self.assertEqual(self.naps, [])
+        (warning,) = [w for w in self.events("warning") if "rerun" in w]
+        self.assertIn("HTTP 403", warning)
+        self.assertEqual(fake.roles, ["implement", "review", "implement"] * 2)
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
 
 
 if __name__ == "__main__":

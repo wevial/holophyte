@@ -546,7 +546,8 @@ class MergeModeFixture(LoopFixture):
                    comments=(), open_pr=None, close_exit=0,
                    refuse_labels=False, refuse_reactions=False,
                    refuse_rerun=False, merge_queue=None, merge_groups=(),
-                   plan_gated_rules=False, fetch_from=None, gh_on_path=False):
+                   plan_gated_rules=False, fetch_from=None, gh_on_path=False,
+                   workflow_runs=None):
         """Put a recording `git` and `gh` ahead of the real PATH, and give
         the target an `origin` for them to name.
 
@@ -625,6 +626,13 @@ class MergeModeFixture(LoopFixture):
             (queue / f"{n:03d}.json").write_text(json.dumps(read))
         for n, runs in enumerate(merge_groups, 1):
             (queue / f"page-{n}").write_text(json.dumps({"workflow_runs": runs}))
+        runs_dir = bindir / "runs"
+        runs_dir.mkdir()
+        for n, run in enumerate(workflow_runs or (), 1):
+            text = ("ERROR:HTTP 500" if run is None
+                    else json.dumps({"status": run}) if isinstance(run, str)
+                    else json.dumps(run))
+            (runs_dir / f"{n:03d}.json").write_text(text)
         # Kept on the fixture so `serve()` can hand a resumed run a fresh
         # answer sequence mid-test without re-faking PATH.
         self.answers = answers
@@ -708,6 +716,13 @@ class MergeModeFixture(LoopFixture):
             ' exit 1;;\n'
             f'    *"actions/runs?event=merge_group"*) a="$*"; cat "{queue}/page-'
             """${a##*&page=}" 2>/dev/null || echo '{}'; exit 0;;\n"""
+            + f'    *"--method GET repos/example/repo/actions/runs/"*[0-9]) '
+            f'f=$(ls "{runs_dir}"/*.json 2>/dev/null | head -1); '
+            'if [ -z "$f" ]; then echo \'{"status":"completed"}\'; exit 0; fi; '
+            'body=$(cat "$f"); '
+            f'[ $(ls "{runs_dir}"/*.json | wc -l) -gt 1 ] && rm "$f"; '
+            'case "$body" in ERROR:*) echo "${body#ERROR:}" >&2; exit 1;; '
+            '*) printf \'%s\\n\' "$body"; exit 0;; esac;;\n'
             '    *"GET repos/example/repo/pulls/"*) '
             "python3 -c 'import json,pathlib; "
             f'p=pathlib.Path("{self.pr_body}"); '
@@ -769,7 +784,8 @@ class MergeModeFixture(LoopFixture):
                 self.open_answer, self.pr_body, self.job_log, self.label_log,
                 self.target, real_git, BRANCH, self.HEAD, self.MERGE_SHA,
                 self.ENQUEUED_AT, close_exit, refuse_labels, refuse_reactions,
-                refuse_rerun, bool(merge_queue), plan_gated_rules))
+                refuse_rerun, bool(merge_queue), plan_gated_rules,
+                runs=runs_dir))
             gh.start()
             self.addCleanup(gh.stop)
 

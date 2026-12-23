@@ -55,6 +55,7 @@ class FakeGitHub:
     refuse_rerun: bool = False
     merge_queue: bool = False
     plan_gated_rules: bool = False
+    runs: Path | None = None
 
     def __call__(self, target, argv, body, path):
         args = " ".join(argv[1:])
@@ -95,6 +96,8 @@ class FakeGitHub:
         if "actions/runs?event=merge_group" in args:
             page = self.queue / f"page-{args.rsplit('&page=', 1)[-1]}"
             return Answer(stdout=page.read_text()) if page.exists() else out("{}")
+        if re.search(r"--method GET repos/example/repo/actions/runs/\d+$", args):
+            return self.workflow_run()
         if "GET repos/example/repo/pulls/" in args:
             return out(json.dumps(dict(
                 title="feat(x): do y (KO-1)", node_id="PR_1",
@@ -154,3 +157,14 @@ class FakeGitHub:
         text = files[0].read_text()
         files[0].unlink()
         return Answer(stdout=text)
+
+    def workflow_run(self):
+        files = sorted(self.runs.glob("*.json")) if self.runs else []
+        if not files:
+            return out('{"status":"completed"}')
+        text = files[0].read_text()
+        if len(files) > 1:
+            files[0].unlink()
+        if text.startswith("ERROR:"):
+            return refused(text[len("ERROR:"):])
+        return out(text)
