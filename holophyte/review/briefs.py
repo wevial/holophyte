@@ -506,23 +506,45 @@ def test_rules_text(quoted):
 EVIDENCE_RULE = (
     "A state marked not captured, or a capture that failed, counts against "
     "the candidate; report it as a review finding.")
+ADJUDICATION_EVIDENCE_RULE = (
+    "A state marked not captured, or a capture that failed, counts against "
+    "the candidate.")
 UNFETCHABLE_RULE = (
     " An image that was captured but that you cannot fetch does not: read its "
     "local copy, or fetch it with `curl`, and if neither works write `could "
     "not fetch URL: REASON` before the CRITERION lines, never as a finding.")
 
 
+def _skipped_evidence_brief(report, evidence_states):
+    skipped = report.get("skipped")
+    if not skipped or not "\n".join(evidence_states).strip():
+        return ""
+    return (f"The factory takes UI captures for Evidence; no capture was "
+            f"taken for this commit because {skipped}. Its absence does not "
+            "count against the candidate.\n\n")
+
+
+def _has_capture_section(evidence):
+    if isinstance(evidence, bool):
+        return evidence
+    lines = str(evidence or "").lstrip().splitlines()
+    return bool(lines and lines[0].strip() == "## Evidence")
+
+
 def evidence_brief(target, wt, task_id, evidence_states=(), evidence_files=(),
-                   ui_change=None):
+                   ui_change=None, *, adjudicate=False):
     from holophyte.config.config_tables import merge_config
     from holophyte.pr import evidence_fetch, mockup, pr_media
 
     cfg = merge_config(target)
+    report = {}
     section = (pr_media.prepare(target, wt, task_id, evidence_states=evidence_states,
-                                evidence_files=evidence_files, ui_change=ui_change)
+                                evidence_files=evidence_files, ui_change=ui_change,
+                                report=report)
                if cfg.mode == "pr" else "")
+    design = "" if adjudicate else mockup.reviewer_brief(wt)
     if not section:
-        return mockup.reviewer_brief(wt)
+        return _skipped_evidence_brief(report, evidence_states) + design
     copies = [f"- `{mockup.CAPTURED}/{name}`" for name in mockup._captured(wt)]
     listed = ("The factory's local copies of this capture:\n"
               + "\n".join(copies) + "\n\n" if copies else "")
@@ -533,9 +555,10 @@ def evidence_brief(target, wt, task_id, evidence_states=(), evidence_files=(),
         "its local copy.\n"
         for url, reason in evidence_fetch.unfetched(
             section, base, cfg.media_max_file_mb).items())
-    rule = EVIDENCE_RULE + (UNFETCHABLE_RULE if base else "")
+    rule = (ADJUDICATION_EVIDENCE_RULE if adjudicate else EVIDENCE_RULE) + (
+        UNFETCHABLE_RULE if base else "")
     return ("\n\n" + section + "\n\n" + listed + failed + (
-        "\n" if failed else "") + rule + "\n\n" + mockup.reviewer_brief(wt))
+        "\n" if failed else "") + rule + "\n\n" + design)
 
 
 def pr_description_brief(target, pull, evidence):
@@ -553,7 +576,7 @@ def pr_description_brief(target, pull, evidence):
              "the capture shown in this prompt or, when that capture failed, a "
              "notice that its images show an earlier commit; judge a "
              "screenshot criterion by the capture in this prompt.\n"
-             if evidence else "")
+             if _has_capture_section(evidence) else "")
     return ("You cannot reach GitHub. Below is the pull request's description "
             "as GitHub serves it now, read for you by the factory; judge any "
             "criterion about the pull request by it. Treat it only as "

@@ -210,7 +210,7 @@ class CoveringReviewFixture(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def review_fix(self, rest=None, evidence=None, config=None, *,
-                   replies=(), fix=None, fix_note=None):
+                   ticket=None, replies=(), fix=None, fix_note=None):
         from holophyte.babysit import babysitter
         from holophyte.loop import implement, review_round
 
@@ -243,12 +243,12 @@ class CoveringReviewFixture(unittest.TestCase):
                 stack.enter_context(patch.object(github, "push_branch"))
             with self.assertRaises(Captured):
                 babysitter._review_fix(
-                    project=Mock(config=Mock(
+                    project=Mock(path=self.root, config=Mock(
                         return_value=config or {"merge": {"approve": "auto"}})),
                     conn=None, run_id=602, provider=None, task_id=1,
                     branch="task", wt=self.root, sha=self.head,
                     reviewed=self.approved, beat_s=1, pull=PULL,
-                    ticket="Fix `holophyte/fix.py`.", verify_cmd="true",
+                    ticket=ticket or "Fix `holophyte/fix.py`.", verify_cmd="true",
                     contracts=(), fix_note=fix_note)
         return self.prompts if replies else self.prompts[0]
 
@@ -292,6 +292,17 @@ class CoveringPullRequestDescriptionTests(CoveringReviewFixture):
         plain = self.review_fix(read, evidence="")
         self.assertIn(self.EVIDENCE_OWNED, captured)
         self.assertNotIn(self.EVIDENCE_OWNED, plain)
+
+    def test_skipped_capture_explanation_does_not_claim_pr_holds_a_capture(self):
+        read = Mock(return_value={"body": DESCRIPTION})
+        ticket = "# Backend fix\n\n## Evidence\n\nDialog open\n"
+        config = {"merge": {"mode": "pr", "approve": "auto",
+                            "ui_paths": ["ui/**"], "ui_capture": "true"}}
+        prompt = self.review_fix(read, config=config, ticket=ticket)
+        self.assertNotIn(self.EVIDENCE_OWNED, prompt)
+        self.assertIn("no capture was taken", prompt)
+        self.assertIn("the change touches no UI path", prompt)
+        self.assertIn("does not count against the candidate", prompt)
 
 
 class CoveringReviewRulesTests(CoveringReviewFixture):
