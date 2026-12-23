@@ -27,6 +27,7 @@ from holophyte.redact import safe_print as print
 from holophyte.review import review_runner
 from holophyte.review.briefs import (
     criteria_brief,
+    evidence_brief,
     left_open_brief,
     test_name_listing,
     tests_brief,
@@ -43,6 +44,7 @@ from holophyte.review.reply_parsing import (
     missing_witnesses,
     test_references,
 )
+from holophyte.tickets import ticket_template
 
 
 def _findings_across_resumes(conn, run_id, review_round):
@@ -186,6 +188,40 @@ def _recited(project, conn, run_id, wt, beat_s, base_sha, sha, reply, refused,
                                            wt, left_open)
 
 
+def _evidence_brief(project, wt, task_id, ticket):
+    parsed = ticket_template.parse(ticket)
+    return evidence_brief(project, wt, task_id, parsed.evidence_states,
+                          parsed.evidence_files, ui_change=parsed.ui_change,
+                          adjudicate=True)
+
+
+def adjudication_prompt(project, run_id, task_id, wt, sha, ticket, verify_cmd,
+                        criteria, ok, out, left_open=()):
+    return (
+        f"You are a READ-ONLY final adjudicator. Judge commit {sha} "
+        f"using {review_refs(run_id)[0]} as the frozen base and "
+        f"{review_refs(run_id)[1]} as the candidate "
+        "in this repo against the ticket below. The ticket is the "
+        "contract, acceptance criteria included: a candidate that "
+        "leaves a criterion unmet or unwitnessed is not approvable.\n\n"
+        f"{ticket}\n\n"
+        + _verify_brief(verify_cmd, ok, out)
+        + criteria_brief(criteria, "FAIL", wt)
+        + left_open_brief(criteria, left_open)
+        + tests_brief(wt)
+        + _evidence_brief(project, wt, task_id, ticket)
+        + "This candidate has already had its review rounds and their "
+        "fixes; no further fix round exists. Your job is a verdict on "
+        "the state as it stands, not a review.\n"
+        "Do not modify anything. Do NOT list findings, request "
+        "changes, or propose follow-up work — a reply that reads as a "
+        "findings list is not a verdict and is treated as FAIL. Give "
+        "at most one short paragraph of justification, then exactly "
+        "one final line:\n"
+        "VERDICT: PASS  or  VERDICT: FAIL\n"
+        "PASS means the candidate is mergeable as it stands.")
+
+
 def _terminal_adjudication(project, conn, run_id, provider, task_id, task,
                            branch, wt, beat_s, base_sha, sha, ticket,
                            verify_cmd, contracts, cap, criteria=(), resume=None,
@@ -237,29 +273,12 @@ def _terminal_adjudication(project, conn, run_id, provider, task_id, task,
     else:
         round_started = int(time() * 1000)
         with heartbeat_while(conn, run_id, beat_s):
-            reply = agent(project, "adjudicate",
-                f"You are a READ-ONLY final adjudicator. Judge commit {sha} "
-                f"using {review_refs(run_id)[0]} as the frozen base and "
-                f"{review_refs(run_id)[1]} as the candidate "
-                "in this repo against the ticket below. The ticket is the "
-                "contract, acceptance criteria included: a candidate that "
-                "leaves a criterion unmet or unwitnessed is not approvable.\n\n"
-                f"{ticket}\n\n"
-                + _verify_brief(verify_cmd, ok, out)
-                + criteria_brief(criteria, "FAIL", wt)
-                + left_open_brief(criteria, left_open)
-                + tests_brief(wt)
-                + "This candidate has already had its review rounds and their "
-                "fixes; no further fix round exists. Your job is a verdict on "
-                "the state as it stands, not a review.\n"
-                "Do not modify anything. Do NOT list findings, request "
-                "changes, or propose follow-up work — a reply that reads as a "
-                "findings list is not a verdict and is treated as FAIL. Give "
-                "at most one short paragraph of justification, then exactly "
-                "one final line:\n"
-                "VERDICT: PASS  or  VERDICT: FAIL\n"
-                "PASS means the candidate is mergeable as it stands.", wt,
-                base_sha=base_sha, candidate_sha=sha, conn=conn, run_id=run_id)
+            prompt = adjudication_prompt(project, run_id, task_id, wt, sha,
+                                         ticket, verify_cmd, criteria, ok, out,
+                                         left_open)
+            reply = agent(project, "adjudicate", prompt, wt,
+                          base_sha=base_sha, candidate_sha=sha, conn=conn,
+                          run_id=run_id)
         failed = failure_line(reply)
         if failed:
             raise InfraFailure(f"terminal adjudication turn failed: {failed}")

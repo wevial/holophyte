@@ -8,6 +8,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -20,10 +21,18 @@ from fake_agent import (  # noqa: E402
     Idle,
     Reply,
 )
-from loop_fixture import BRANCH, LoopFixture  # noqa: E402
+from loop_fixture import (  # noqa: E402
+    BRANCH,
+    UNTRIMMED,
+    VALID_BODY,
+    LoopFixture,
+    MergeModeFixture,
+)
 from pause_fixture import PauseReply  # noqa: E402
 
+import holophyte.pr.pr_media  # noqa: E402
 import store  # noqa: E402
+from holophyte.loop.review_round import round_prompt  # noqa: E402
 from holophyte.loop.stop import command, resume_paused  # noqa: E402
 from tests.test_steer import SteerFixture  # noqa: E402
 from tests.test_steer_live import Steering  # noqa: E402
@@ -45,8 +54,8 @@ LEFT_OPEN = ("The newest review round left these criteria unmet or "
 class PausingCommit:
     role = IMPLEMENT
 
-    def __init__(self, db, message):
-        self.db, self.commit = db, Commit(message)
+    def __init__(self, db, message, **kwargs):
+        self.db, self.commit = db, Commit(message, **kwargs)
 
     def play(self, cwd, turn):
         reply = self.commit.play(cwd, turn)
@@ -355,6 +364,92 @@ class SteeredAdjudicationTests(SteerFixture):
         ((reason,),) = self.read("SELECT outcomeReason FROM runs"
                                  " WHERE outcome = 'failed'")
         self.assertIn("criterion C1 unwitnessed", reason)
+
+
+EVIDENCE_BODY = VALID_BODY.replace(
+    "## Implementation notes",
+    "## Evidence\n\nDialog open\n\n## Implementation notes")
+
+
+class AdjudicationEvidenceTests(MergeModeFixture):
+    def setup_capture(self, body):
+        self.BODY = body
+        self.fake_route()
+        self.captures = (script := self.db.parent / "capture.py").with_name("log")
+        script.write_text(
+            "import subprocess, sys\nfrom pathlib import Path\nhead = subprocess"
+            ".check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()\n"
+            f"open({str(self.captures)!r}, 'a').write(head + '\\n')\n"
+            "Path(sys.argv[1], '01-dialog.png').write_bytes(b'png')\n")
+        self.configure(
+            UNTRIMMED
+            + '[loop]\nreview_rounds = 1\n'
+            + '[merge]\nmode = "pr"\nui_paths = ["ui/**"]\n'
+            + f'ui_capture = "{sys.executable} {script}"\n')
+        self.enterContext(patch.object(holophyte.pr.pr_media, "repo_is_private",
+                                       return_value=False))
+
+    def test_terminal_adjudication_prompt_holds_the_capture_section_at_its_head(self):
+        (self.target / "ui").mkdir()
+        (self.target / "ui" / "app.txt").write_text("base\n")
+        self.git("add", "ui/app.txt")
+        self.git("commit", "-qm", "ui base")
+        self.base = self.git("rev-parse", "main").strip()
+        self.setup_capture(EVIDENCE_BODY)
+        self.loop(Commit("first cut", path="ui/app.txt"), REQUEST_CHANGES,
+                  PausingCommit(self.db, "fix round 1", path="ui/app.txt"),
+                  provider=self.provider())
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("paused",)])
+
+        wt = self.worktrees / "ko-131-add-a-thing"
+        head = self.git("rev-parse", "HEAD", cwd=wt).strip()
+        review_prompt = round_prompt(
+            self.project, 1, "KO-131", wt, self.base, head, EVIDENCE_BODY,
+            "echo ok", [CRITERION], "standard", True, "ok")
+        start = review_prompt.index(f"## Evidence\n\nCaptured at {head[:12]}")
+        end = review_prompt.index("\n\nA state marked not captured", start)
+        capture_section = review_prompt[start:end]
+
+        command(self.project, "KO-131", None, resume=True)
+        resumed, _ = self.loop(Reply("Not mergeable.\nVERDICT: FAIL"),
+                               provider=self.provider())
+
+        self.assertEqual(resumed.roles, ["adjudicate"])
+        prompt = resumed.turns[0].goal
+        self.assertIn(capture_section, prompt)
+        self.assertIn(f"Captured at {head[:12]}", prompt)
+        self.assertIn("- Dialog open — captured", prompt)
+        self.assertIn("A state marked not captured, or a capture that failed, "
+                      "counts against the candidate.", prompt)
+        self.assertNotIn("report it as a review finding", prompt)
+        self.assertEqual(self.captures.read_text().splitlines().count(head), 1)
+
+    def test_terminal_adjudication_explains_skipped_capture_for_non_ui_change(self):
+        self.setup_capture(EVIDENCE_BODY)
+        fake, _ = self.loop(Commit("first cut", path="work.txt"), REQUEST_CHANGES,
+                            Commit("fix round 1", path="work.txt"),
+                            Reply("Not mergeable.\nVERDICT: FAIL"),
+                            provider=self.provider())
+
+        self.assertEqual(fake.roles[-1], "adjudicate")
+        prompt = fake.turns[-1].goal
+        self.assertFalse(self.captures.exists())
+        self.assertIn("no capture was taken", prompt)
+        self.assertIn("the change touches no UI path", prompt)
+        self.assertIn("does not count against the candidate", prompt)
+        self.assertNotIn("counts against the candidate", prompt)
+
+    def test_terminal_adjudication_omits_capture_without_evidence_or_ui_change(self):
+        self.setup_capture(VALID_BODY)
+        fake, _ = self.loop(Commit("first cut", path="work.txt"), REQUEST_CHANGES,
+                            Commit("fix round 1", path="work.txt"),
+                            Reply("Not mergeable.\nVERDICT: FAIL"),
+                            provider=self.provider())
+
+        self.assertEqual(fake.roles[-1], "adjudicate")
+        prompt = fake.turns[-1].goal
+        self.assertFalse(self.captures.exists())
+        self.assertNotIn("capture", prompt.lower())
 
 
 if __name__ == "__main__":
