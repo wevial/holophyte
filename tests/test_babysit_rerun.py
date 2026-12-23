@@ -457,6 +457,125 @@ class BabysitRerunTests(cases.BabysitHelpers, MergeModeFixture):
         self.assertEqual(fake.roles, ["implement", "review", "implement"] * 2)
         self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
 
+    def test_sibling_failing_during_local_run_is_not_read_as_rerun_result(self):
+        macos_running = dict(self.UNIT, name="macos", status="in_progress",
+                             conclusion=None, html_url=JOB + "44", id=44)
+        macos_red = dict(macos_running, status="completed",
+                         conclusion="failure")
+        macos_green = dict(macos_red, html_url=JOB + "45", id=45,
+                           conclusion="success")
+        self.red_check(log=SHARD_LOG, workflow_runs=["completed"])
+        after_rerun = [[self.GREEN, macos_red], [self.GREEN, macos_green]]
+
+        def check_runs(target, pull, sha):
+            if self.reruns():
+                return (after_rerun.pop(0) if len(after_rerun) > 1
+                        else after_rerun[0])
+            reads = sum(f"GET {RUN_READ}" in line for line in self.recorded())
+            return ([self.UNIT, macos_red] if reads >= 1
+                    else [self.UNIT, macos_running])
+
+        self.enterContext(patch("holophyte.pr.pr_status._check_runs_of",
+                                check_runs))
+        fake, _ = self.loop(Commit("a passing test", path=TEST_Y, body=PASSING),
+                            APPROVE, Idle(""), provider=self.provider())
+        self.assertEqual(len(self.reruns()), 1)
+        (event,) = self.events("check_rerun")
+        self.assertIn("unit", event)
+        self.assertIn("macos", event)
+        self.assert_merged_without_a_fix_turn(fake)
+
+    def test_newly_failing_workflow_discovered_during_wait_refreshes_before_rerun(self):
+        run88_read = "repos/example/repo/actions/runs/88"
+        job88 = "https://github.com/example/repo/actions/runs/88/job/"
+        lint_red = dict(self.UNIT, name="lint", html_url=job88 + "50", id=50)
+        lint_green = dict(lint_red, html_url=job88 + "52", id=52,
+                          conclusion="success")
+        docs_running = dict(self.UNIT, name="docs", status="in_progress",
+                            conclusion=None, html_url=job88 + "51", id=51)
+        docs_red = dict(docs_running, status="completed", conclusion="failure")
+        docs_green = dict(docs_red, html_url=job88 + "53", id=53,
+                          conclusion="success")
+        self.red_check(workflow_runs=["in_progress", "completed", "completed"])
+        after_rerun = [[self.GREEN, lint_green, docs_red],
+                       [self.GREEN, lint_green, docs_green]]
+
+        def check_runs(target, pull, sha):
+            if len(self.reruns()) >= 2:
+                return (after_rerun.pop(0) if len(after_rerun) > 1
+                        else after_rerun[0])
+            calls = self.recorded()
+            if any(f"GET {run88_read}" in line for line in calls):
+                return [self.UNIT, lint_red, docs_red]
+            if sum(f"GET {RUN_READ}" in line for line in calls) >= 2:
+                return [self.UNIT, lint_red, docs_running]
+            return [self.UNIT]
+
+        self.enterContext(patch("holophyte.pr.pr_status._check_runs_of",
+                                check_runs))
+        fake, _ = self.loop(Commit("the scripted work"), APPROVE, Idle(""),
+                            provider=self.provider())
+        self.assertEqual(len(self.reruns()), 2)
+        (event,) = self.events("check_rerun")
+        self.assertIn("unit", event)
+        self.assertIn("lint", event)
+        self.assertIn("docs", event)
+        self.assert_merged_without_a_fix_turn(fake)
+
+    def test_workflow_wait_timeout_awaits_failed_check_on_fix_commit(self):
+        lint_green = dict(self.GREEN, name="lint", html_url=JOB + "90", id=90)
+        self.red_check(config="check_wait_sec = 60\n",
+                       workflow_runs=["in_progress"])
+        heads = []
+
+        def check_runs(target, pull, sha):
+            if sha not in heads:
+                heads.append(sha)
+            return [self.UNIT] if sha == heads[0] else [lint_green]
+
+        self.enterContext(patch("holophyte.pr.pr_status._check_runs_of",
+                                check_runs))
+        self.loop_on_a_nap_clock(
+            Commit("fix: the unit failure"), APPROVE, Idle(""))
+        self.assertEqual(self.reruns(), [])
+        self.assertEqual(sum(self.naps), 120)
+        self.assertFalse([v for kind, v in self.api_calls() if kind == "merge"])
+        self.assertEqual(self.read("SELECT phase, outcome FROM runs"),
+                         [("awaiting_merge_approval", None)])
+        self.assertIn("pending checks exceeded 60s on the pull request",
+                      self.question())
+
+    def test_pause_during_final_status_poll_at_deadline_stops_without_fix_turn(self):
+        self.red_check(green_after_fix=True, config="check_wait_sec = 60\n",
+                       workflow_runs=["in_progress"])
+        real = holophyte.pr.pr_status.pr_state
+        paused = []
+
+        def pr_state_and_pause(target, pull):
+            state = real(target, pull)
+            if not paused and sum(self.naps) >= 60:
+                paused.append(True)
+                conn = store.open(self.db)
+                try:
+                    (run_id,) = conn.execute(
+                        "SELECT id FROM runs WHERE endedAt IS NULL").fetchone()
+                    store.pause(conn, run_id, "operator pause at deadline")
+                finally:
+                    conn.close()
+            return state
+
+        self.enterContext(patch.object(holophyte.pr.pr_status, "pr_state",
+                                       pr_state_and_pause))
+        fake = self.loop_on_a_nap_clock(
+            Commit("fix: the unit failure"), APPROVE, Idle(""))
+        self.assertTrue(paused)
+        self.assertEqual(self.reruns(), [])
+        self.assertEqual(self.events("warning"), [])
+        self.assertEqual(self.events("check_fix_round"), [])
+        self.assertEqual(fake.roles, ["implement", "review", "implement"])
+        self.assertEqual(self.read("SELECT outcome, resumePhase FROM runs"),
+                         [("paused", "merge_gate")])
+
 
 if __name__ == "__main__":
     unittest.main()
