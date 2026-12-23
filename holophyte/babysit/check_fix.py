@@ -318,19 +318,18 @@ def _wait_for_workflow_runs(run, beat_s, pull, state, reviewed):
         return state, True
     wait = merge_config(run.project).check_wait_sec
     deadline = monotonic() + wait
-    listed = ", ".join(str(n) for n in pending)
-    print(f"[holo2] workflow run(s) {listed} still in progress on {pull.url};"
-          " waiting before check rerun")
+    print(f"[holo2] workflow run(s) {', '.join(map(str, pending))} still in"
+          f" progress on {pull.url}; waiting before check rerun")
     while True:
         remaining = deadline - monotonic()
         if remaining <= 0:
             names = ", ".join(
                 check.name for check in (state.failed_checks or initial_failed))
-            still = ", ".join(str(n) for n in pending)
             warn_on_run(
                 run.conn, run.run_id,
-                f"check rerun of {names} skipped: workflow run(s) {still}"
-                f" still in progress after {wait}s")
+                f"check rerun of {names} skipped: workflow run(s)"
+                f" {', '.join(map(str, pending))} still in progress"
+                f" after {wait}s")
             return state, False
         stop_if_requested(run.conn, run.run_id, "merge_gate")
         with heartbeat_while(run.conn, run.run_id, beat_s):
@@ -342,16 +341,16 @@ def _wait_for_workflow_runs(run, beat_s, pull, state, reviewed):
         if not _open(state, run.sha):
             _foreign_head(run, pull, state, reviewed)
             return state, False
+        if pending:
+            continue
+        if (not _red(state, run.sha) or not state.failed_checks
+                or any(check.workflow_run_id is None
+                       for check in state.failed_checks)):
+            return state, False
+        pending = _pending_runs(
+            run, beat_s, pull, _workflow_runs(state.failed_checks), completed)
         if not pending:
-            if (not _red(state, run.sha) or not state.failed_checks
-                    or any(check.workflow_run_id is None
-                           for check in state.failed_checks)):
-                return state, False
-            pending = _pending_runs(
-                run, beat_s, pull, _workflow_runs(state.failed_checks),
-                completed)
-            if not pending:
-                return state, True
+            return state, True
 
 
 def _rerun_and_settle(run, beat_s, pull, state, reviewed, check_fix, approval,

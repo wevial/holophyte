@@ -344,11 +344,9 @@ class BabysitRerunTests(cases.BabysitHelpers, MergeModeFixture):
                        workflow_runs=["in_progress", "in_progress", "completed"])
         fake, _ = self.loop(Commit("the scripted work"), APPROVE, Idle(""),
                             provider=self.provider())
-        calls = [line for line in self.recorded() if RUN_READ in line]
-        self.assertEqual(
-            [line.split("--method ", 1)[1] for line in calls],
-            [f"GET {RUN_READ}", f"GET {RUN_READ}", f"GET {RUN_READ}",
-             f"POST {RERUN}"])
+        calls = [line.split("--method ", 1)[1]
+                 for line in self.recorded() if RUN_READ in line]
+        self.assertEqual(calls, [f"GET {RUN_READ}"] * 3 + [f"POST {RERUN}"])
         self.assertEqual(len(self.naps), 3)
         self.assert_merged_without_a_fix_turn(fake)
 
@@ -398,25 +396,23 @@ class BabysitRerunTests(cases.BabysitHelpers, MergeModeFixture):
 
     def test_pause_during_workflow_run_wait_stops_without_sending_a_rerun(self):
         self.red_check(self.GREEN, workflow_runs=["in_progress", "completed"])
-        paused = []
 
         def sleep_and_pause(seconds):
             self.naps.append(seconds)
-            if not paused:
-                conn = store.open(self.db)
-                try:
-                    (run_id,) = conn.execute(
-                        "SELECT id FROM runs WHERE endedAt IS NULL").fetchone()
-                    store.pause(conn, run_id, "operator pause during wait")
-                finally:
-                    conn.close()
-                paused.append(True)
+            if len(self.naps) > 1:
+                return
+            conn = store.open(self.db)
+            try:
+                (run_id,) = conn.execute(
+                    "SELECT id FROM runs WHERE endedAt IS NULL").fetchone()
+                store.pause(conn, run_id, "operator pause during wait")
+            finally:
+                conn.close()
 
         self.enterContext(patch.object(holophyte.pr.github, "SLEEP",
                                        sleep_and_pause))
         fake, _ = self.loop(Commit("the scripted work"), APPROVE, Idle(""),
                             provider=self.provider())
-        self.assertTrue(paused)
         self.assertEqual(len(self.naps), 1)
         self.assertEqual(self.reruns(), [])
         self.assertEqual(fake.roles, ["implement", "review", "implement"])
@@ -428,12 +424,10 @@ class BabysitRerunTests(cases.BabysitHelpers, MergeModeFixture):
                            "-m", "foreign commit").strip()
         self.red_check(self.GREEN, config="check_wait_sec = 600\n",
                        workflow_runs=["in_progress"])
-        moved = []
 
         def push_foreign_during_wait(seconds):
             self.naps.append(seconds)
-            if not moved:
-                moved.append(foreign)
+            if len(self.naps) == 1:
                 self.serve(self.pr_state(head=foreign, checks="PENDING"))
 
         self.enterContext(patch.object(holophyte.pr.github, "SLEEP",
