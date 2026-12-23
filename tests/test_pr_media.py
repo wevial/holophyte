@@ -737,6 +737,49 @@ class MediaTests(unittest.TestCase):
         self.assertNotIn("## Evidence", body)
         self.assertFalse((self.repo / "captured").exists())
 
+    def test_review_round_prompt_explains_skipped_capture_for_non_ui_change(self):
+        from holophyte.loop.review_round import round_prompt
+
+        self.config["merge"]["mode"] = "pr"
+        self.candidate("holophyte/loop/loop.py")
+        ticket = "# Backend fix\n\n## Evidence\n\nDialog open\n"
+        base = self.git("rev-parse", "main")
+        head = self.git("rev-parse", "HEAD")
+
+        prompt = round_prompt(self.target, 1, "KO-505", self.repo, base, head,
+                              ticket, "echo ok", [], "standard", True, "ok")
+
+        self.assertFalse((self.repo / "captured").exists())
+        self.assertIn("no capture was taken", prompt)
+        self.assertIn("the change touches no UI path", prompt)
+        self.assertIn("does not count against the candidate", prompt)
+        self.assertNotIn("## Evidence\n\nCaptured at", prompt)
+
+    def test_failed_capture_counts_against_candidate_in_both_prompts(self):
+        from holophyte.loop.adjudicate import adjudication_prompt
+        from holophyte.loop.review_round import round_prompt
+
+        self.config["merge"]["mode"] = "pr"
+        self.candidate(script="raise SystemExit(7)")
+        ticket = "# UI fix\n\n## Evidence\n\nDialog open\n"
+        base = self.git("rev-parse", "main")
+        head = self.git("rev-parse", "HEAD")
+
+        review_prompt = round_prompt(
+            self.target, 1, "KO-505", self.repo, base, head,
+            ticket, "echo ok", [], "standard", True, "ok")
+        adjudicate_prompt = adjudication_prompt(
+            self.target, 1, "KO-505", self.repo, head,
+            ticket, "echo ok", [], True, "ok")
+
+        for prompt in (review_prompt, adjudicate_prompt):
+            self.assertIn("The UI capture failed (exit 7).", prompt)
+            self.assertIn("- Dialog open — not captured", prompt)
+            self.assertIn("A state marked not captured, or a capture that "
+                          "failed, counts against the candidate", prompt)
+        self.assertIn("report it as a review finding", review_prompt)
+        self.assertNotIn("report it as a review finding", adjudicate_prompt)
+
     def test_legacy_ticket_declaring_no_ui_change_is_not_refreshed_or_briefed(self):
         from holophyte.review.briefs import evidence_brief
 
