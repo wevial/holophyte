@@ -6,6 +6,7 @@ from time import monotonic
 
 import store
 from holophyte.babysit import maintainer_notes
+from holophyte.babysit.bot_threads import route_bot_threads
 from holophyte.babysit.check_failures import (
     LISTED_MAX,
     Failure,
@@ -19,7 +20,7 @@ from holophyte.loop.gates import InfraFailure, run_verify, verify_timed_out
 from holophyte.loop.runs import heartbeat_while, warn_on_run
 from holophyte.loop.stop import stop_if_requested
 from holophyte.pr import github, pr_status
-from holophyte.pr.pr_head import _just_pushed_state
+from holophyte.pr.pr_head import _just_pushed_state, _pr_terminal
 from holophyte.redact import safe_print as print
 from holophyte.stages import record
 
@@ -100,7 +101,7 @@ def fix_checks_or_park(run, beat_s, pull, state, ticket, verify_cmd, contracts,
         pull, state, logs = _rerun_unless_reproduced(
             run, beat_s, pull, state, reviewed, check_fix, approval)
         if logs is None and not _red(state, run.sha):
-            return run.sha, state
+            return run.sha, _without_pending_notes(state)
         if logs is None:
             _park_unless_fixable(run, pull, state, reviewed)
     why, failed = _why(state, group), state.failed_checks
@@ -137,19 +138,18 @@ def fix_checks_or_park(run, beat_s, pull, state, ticket, verify_cmd, contracts,
 
 def _rerun_unless_reproduced(run, beat_s, pull, state, reviewed, check_fix,
                              approval):
-    check_fix.reran = True
     failed = state.failed_checks
     logs = _job_logs(run, beat_s, pull, failed)
     named = list(dict.fromkeys(
         found for log in logs for found in unittest_ids(log)))
     reproduced, reason, out = _local_run(run, beat_s, named)
     if reproduced:
+        check_fix.reran = True
         _record_skip(run, pull, failed, named, reproduced, out)
         return pull, state, logs
-    check_fix.awaited = tuple(dict.fromkeys(check.name for check in failed))
-    pull = replace(pull, awaited=check_fix.awaited)
-    return pull, _rerun_and_settle(run, beat_s, pull, state, reviewed,
-                                   approval, reason), None
+    pull, state = _rerun_and_settle(
+        run, beat_s, pull, state, reviewed, check_fix, approval, reason)
+    return pull, state, None
 
 
 def _local_run(run, beat_s, named):
@@ -279,9 +279,167 @@ def _park_on_checks(run, pull, why, reviewed):
                 run.branch, run.sha, pull, why, (), reviewed=reviewed)
 
 
-def _rerun_and_settle(run, beat_s, pull, state, reviewed, approval, local):
+def _workflow_runs(failed):
+    return tuple(dict.fromkeys(check.workflow_run_id for check in failed))
+
+
+def _workflow_run_completed(run, beat_s, pull, workflow_run_id):
+    try:
+        with heartbeat_while(run.conn, run.run_id, beat_s):
+            answer = github.rest(
+                run.project, pull, "GET",
+                f"repos/{pull.repo}/actions/runs/{workflow_run_id}")
+    except InfraFailure:
+        return True
+    status = answer.get("status") if isinstance(answer, dict) else None
+    return not isinstance(status, str) or not status or status == "completed"
+
+
+def _pending_runs(run, beat_s, pull, runs, completed, deadline=None):
+    pending = []
+    for workflow_run_id in runs:
+        if workflow_run_id in completed:
+            continue
+        if pending and deadline is not None and monotonic() >= deadline:
+            break
+        if _workflow_run_completed(run, beat_s, pull, workflow_run_id):
+            completed.add(workflow_run_id)
+        else:
+            pending.append(workflow_run_id)
+    return pending
+
+
+def _without_pending_notes(state):
+    threads = tuple(t for t in state.threads
+                    if not maintainer_notes.is_note(t)
+                    and not maintainer_notes.is_console_ask(t))
+    return state if len(threads) == len(state.threads) else replace(
+        state, threads=threads)
+
+
+def _foreign_head(run, pull, state, reviewed):
+    if (not state.merged and not state.closed
+            and state.head_sha and state.head_sha != run.sha):
+        _pr_terminal(run.project, run.conn, run.run_id, run.provider,
+                     run.task_id, run.branch, run.sha, pull, state, reviewed)
+
+
+def _can_rerun(state, sha):
+    return (_red(state, sha) and bool(state.failed_checks)
+            and all(check.workflow_run_id is not None
+                    for check in state.failed_checks))
+
+
+def _refresh_state(run, beat_s, pull, reviewed):
+    with heartbeat_while(run.conn, run.run_id, beat_s):
+        state = pr_status.pr_state(run.project, pull)
+        state = maintainer_notes.pending_state(
+            run.conn, run.run_id, state, pull.url)
+        if not state.merged and not state.closed and state.head_sha == run.sha:
+            state = route_bot_threads(
+                run.project, run.conn, run.run_id, beat_s, pull, state,
+                merge_config(run.project))
+    stop_if_requested(run.conn, run.run_id, "merge_gate")
+    if not _open(state, run.sha):
+        _foreign_head(run, pull, state, reviewed)
+        return state, False
+    return state, True
+
+
+def _settle_completed(run, beat_s, pull, state, reviewed, completed,
+                      deadline=None, refreshed=False):
+    while True:
+        if refreshed and not _can_rerun(state, run.sha):
+            return state, (), False
+        runs = _workflow_runs(state.failed_checks)
+        if refreshed and all(r in completed for r in runs):
+            return state, (), True
+        pending = _pending_runs(run, beat_s, pull, runs, completed, deadline)
+        stop_if_requested(run.conn, run.run_id, "merge_gate")
+        if pending:
+            return state, pending, True
+        state, opened = _refresh_state(run, beat_s, pull, reviewed)
+        if not opened:
+            return state, (), False
+        refreshed = True
+
+
+def _timeout_workflow_wait(run, beat_s, pull, state, reviewed, pending,
+                           initial_failed, wait, refreshed):
+    if not refreshed:
+        state, opened = _refresh_state(run, beat_s, pull, reviewed)
+        if not opened:
+            return state, False, False
+    if not _red(state, run.sha):
+        return state, False, False
+    names = ", ".join(
+        check.name for check in (state.failed_checks or initial_failed))
+    warn_on_run(
+        run.conn, run.run_id,
+        f"check rerun of {names} skipped: workflow run(s)"
+        f" {', '.join(map(str, pending))} still in progress"
+        f" after {wait}s")
+    return state, False, True
+
+
+def _wait_for_workflow_runs(run, beat_s, pull, state, reviewed):
+    wait = merge_config(run.project).check_wait_sec
+    deadline = monotonic() + wait
+    initial_failed = state.failed_checks
+    completed = set()
+    state, pending, ready = _settle_completed(
+        run, beat_s, pull, state, reviewed, completed, deadline=deadline)
+    if not pending:
+        return state, ready, False
+    announced, refreshed = False, False
+    while True:
+        stop_if_requested(run.conn, run.run_id, "merge_gate")
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return _timeout_workflow_wait(
+                run, beat_s, pull, state, reviewed, pending,
+                initial_failed, wait, refreshed)
+        if not announced:
+            print(f"[holo2] workflow run(s) {', '.join(map(str, pending))}"
+                  f" still in progress on {pull.url}; waiting before"
+                  " check rerun")
+            announced = True
+        with heartbeat_while(run.conn, run.run_id, beat_s):
+            github.SLEEP(min(github.CHECK_POLL_S, remaining))
+        stop_if_requested(run.conn, run.run_id, "merge_gate")
+        pending = _pending_runs(run, beat_s, pull, pending, completed,
+                                deadline=deadline)
+        stop_if_requested(run.conn, run.run_id, "merge_gate")
+        state, opened = _refresh_state(run, beat_s, pull, reviewed)
+        if not opened:
+            return state, False, False
+        if pending:
+            refreshed = True
+            continue
+        state, pending, ready = _settle_completed(
+            run, beat_s, pull, state, reviewed, completed,
+            deadline=deadline, refreshed=True)
+        if not pending:
+            return state, ready, False
+        refreshed = False
+
+
+def _rerun_and_settle(run, beat_s, pull, state, reviewed, check_fix, approval,
+                      local):
+    initial = state.failed_checks
+    state, ready, timed_out = _wait_for_workflow_runs(
+        run, beat_s, pull, state, reviewed)
+    check_fix.awaited = tuple(dict.fromkeys(
+        check.name for check in (*initial, *state.failed_checks)))
+    pull = replace(pull, awaited=check_fix.awaited)
+    if timed_out:
+        check_fix.reran = True
+    if not ready:
+        return pull, state
     failed = state.failed_checks
-    runs = tuple(dict.fromkeys(check.workflow_run_id for check in failed))
+    stop_if_requested(run.conn, run.run_id, "merge_gate")
+    check_fix.reran = True
+    runs = _workflow_runs(failed)
     names = ", ".join(check.name for check in failed)
     listed = ", ".join(str(n) for n in runs)
     print(f"[holo2] checks failed on {pull.url} ({names}); rerunning the"
@@ -298,9 +456,9 @@ def _rerun_and_settle(run, beat_s, pull, state, reviewed, approval, local):
     except InfraFailure as refused:
         warn_on_run(run.conn, run.run_id,
                     f"check rerun of {names} failed: {refused}")
-        return state
-    return _rerun_result(run, beat_s, pull, reviewed, names,
-                         {check.job_id for check in failed}, approval)
+        return pull, state
+    return pull, _rerun_result(run, beat_s, pull, reviewed, names,
+                               {check.job_id for check in failed}, approval)
 
 
 def _rerun_result(run, beat_s, pull, reviewed, names, rerun_jobs,
