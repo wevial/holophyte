@@ -364,6 +364,24 @@ def _settle_completed(run, beat_s, pull, state, reviewed, completed,
         refreshed = True
 
 
+def _timeout_workflow_wait(run, beat_s, pull, state, reviewed, pending,
+                           initial_failed, wait, refreshed):
+    if not refreshed:
+        state, opened = _refresh_state(run, beat_s, pull, reviewed)
+        if not opened:
+            return state, False, False
+    if not _red(state, run.sha):
+        return state, False, False
+    names = ", ".join(
+        check.name for check in (state.failed_checks or initial_failed))
+    warn_on_run(
+        run.conn, run.run_id,
+        f"check rerun of {names} skipped: workflow run(s)"
+        f" {', '.join(map(str, pending))} still in progress"
+        f" after {wait}s")
+    return state, False, True
+
+
 def _wait_for_workflow_runs(run, beat_s, pull, state, reviewed):
     wait = merge_config(run.project).check_wait_sec
     deadline = monotonic() + wait
@@ -373,19 +391,14 @@ def _wait_for_workflow_runs(run, beat_s, pull, state, reviewed):
         run, beat_s, pull, state, reviewed, completed, deadline=deadline)
     if not pending:
         return state, ready, False
-    announced = False
+    announced, refreshed = False, False
     while True:
         stop_if_requested(run.conn, run.run_id, "merge_gate")
         remaining = deadline - monotonic()
         if remaining <= 0:
-            names = ", ".join(
-                check.name for check in (state.failed_checks or initial_failed))
-            warn_on_run(
-                run.conn, run.run_id,
-                f"check rerun of {names} skipped: workflow run(s)"
-                f" {', '.join(map(str, pending))} still in progress"
-                f" after {wait}s")
-            return state, False, True
+            return _timeout_workflow_wait(
+                run, beat_s, pull, state, reviewed, pending,
+                initial_failed, wait, refreshed)
         if not announced:
             print(f"[holo2] workflow run(s) {', '.join(map(str, pending))}"
                   f" still in progress on {pull.url}; waiting before"
@@ -401,12 +414,14 @@ def _wait_for_workflow_runs(run, beat_s, pull, state, reviewed):
         if not opened:
             return state, False, False
         if pending:
+            refreshed = True
             continue
         state, pending, ready = _settle_completed(
             run, beat_s, pull, state, reviewed, completed,
             deadline=deadline, refreshed=True)
         if not pending:
             return state, ready, False
+        refreshed = False
 
 
 def _rerun_and_settle(run, beat_s, pull, state, reviewed, check_fix, approval,

@@ -668,6 +668,45 @@ class BabysitRerunTests(cases.BabysitHelpers, MergeModeFixture):
         self.assertIn("CHECK unit", fake.turns[3].goal)
         self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
 
+    def test_foreign_head_during_slow_initial_status_read_stops_without_fix_round(
+            self):
+        foreign = self.git("commit-tree", f"{self.base}^{{tree}}",
+                           "-m", "foreign commit").strip()
+        self.red_check(self.GREEN, config="check_wait_sec = 60\n",
+                       workflow_runs=["in_progress"])
+        now = [0.0]
+        real_rest = holophyte.pr.github.rest
+
+        def slow_rest(target, pull, method, path, *args, **kwargs):
+            if method == "GET" and "/actions/runs/" in path:
+                now[0] += 75
+                self.serve(self.pr_state(head=foreign, checks="PENDING"))
+            return real_rest(target, pull, method, path, *args, **kwargs)
+
+        def sleep_on_clock(seconds):
+            self.naps.append(seconds)
+            now[0] += seconds
+
+        self.enterContext(patch.object(holophyte.pr.github, "rest", slow_rest))
+        self.enterContext(patch.object(holophyte.pr.github, "SLEEP",
+                                       sleep_on_clock))
+        clock = {"side_effect": lambda: now[0]}
+        with patch("holophyte.babysit.babysitter.monotonic", **clock), \
+                patch("holophyte.babysit.check_fix.monotonic", **clock), \
+                patch("holophyte.pr.pr_head._remote_head",
+                      return_value=foreign):
+            fake, _ = self.loop(Commit("the scripted work"), APPROVE, Idle(""),
+                                Commit("fix: should not run"), APPROVE,
+                                Idle(""), provider=self.provider())
+        self.assertEqual(self.reruns(), [])
+        self.assertEqual(self.naps, [])
+        self.assertEqual(self.events("warning"), [])
+        self.assertEqual(self.events("check_fix_round"), [])
+        self.assertEqual(fake.roles, ["implement", "review", "implement"])
+        self.assertIn("someone else pushed", self.question())
+        self.assertEqual(self.read("SELECT phase, outcome FROM runs"),
+                         [("awaiting_merge_approval", None)])
+
     def test_live_maintainer_note_during_wait_interrupts_and_is_processed_once(
             self):
         self.red_check(green_after_fix=True,
