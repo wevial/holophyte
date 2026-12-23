@@ -175,10 +175,9 @@ class BabysitCheckRoundsTests(cases.BabysitHelpers, MergeModeFixture):
             "- --- FAIL: TestUploadCLI/stage_four_files_into_a_draft (8.91s)",
             listed[0])
         self.assertIn("- --- FAIL: TestDeleteCLI (2.40s)", listed[1])
-        events = self.events("check_fix_round")
-        self.assertEqual(len(events), 2)
-        self.assertIn("--- FAIL: TestUploadCLI (9.34s)", events[0])
-        self.assertIn("--- FAIL: TestDeleteCLI (2.40s)", events[1])
+        first_event, second_event = self.events("check_fix_round")
+        self.assertIn("--- FAIL: TestUploadCLI (9.34s)", first_event)
+        self.assertIn("--- FAIL: TestDeleteCLI (2.40s)", second_event)
         self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
 
 
@@ -251,19 +250,15 @@ class GoFailureTests(unittest.TestCase):
         self.assertEqual(second.repeated_round([first]), 1)
 
     def test_timeout_panic_and_build_failure_lines_are_read(self):
-        timeout_log = _stamped(
+        self.assertEqual(failure_lines(_stamped(
             "ok  \texample.com/app/internal/config\t1.036s",
-            "panic: test timed out after 10m0s")
-        build_log = _stamped(
+            "panic: test timed out after 10m0s")),
+            ["panic: test timed out after 10m0s"])
+        self.assertEqual(failure_lines(_stamped(
             "# example.com/app/cmd/app [example.com/app/cmd/app.test]",
             "cmd/app/upload_test.go:12:5: undefined: missingHelper",
-            "FAIL\texample.com/app/cmd/app [build failed]", "FAIL")
-        self.assertEqual(failure_lines(timeout_log), [
-            "panic: test timed out after 10m0s",
-        ])
-        self.assertEqual(failure_lines(build_log), [
-            "FAIL\texample.com/app/cmd/app [build failed]",
-        ])
+            "FAIL\texample.com/app/cmd/app [build failed]", "FAIL")),
+            ["FAIL\texample.com/app/cmd/app [build failed]"])
 
 
 if __name__ == "__main__":
