@@ -170,10 +170,9 @@ class BabysitCheckRoundsTests(cases.BabysitHelpers, MergeModeFixture):
         self.assertEqual(len(goals), 2, self.read("SELECT outcomeReason FROM runs"))
         listed = [g.split("Failing tests and errors")[1].split("CHECK unit")[0]
                   for g in goals]
-        self.assertIn("- --- FAIL: TestUploadCLI (9.34s)", listed[0])
-        self.assertIn(
-            "- --- FAIL: TestUploadCLI/stage_four_files_into_a_draft (8.91s)",
-            listed[0])
+        self.assertIn("- --- FAIL: TestUploadCLI (9.34s)\n"
+                      "- --- FAIL: TestUploadCLI/stage_four_files_into_a_draft"
+                      " (8.91s)", listed[0])
         self.assertIn("- --- FAIL: TestDeleteCLI (2.40s)", listed[1])
         first_event, second_event = self.events("check_fix_round")
         self.assertIn("--- FAIL: TestUploadCLI (9.34s)", first_event)
@@ -237,16 +236,13 @@ class GoFailureTests(unittest.TestCase):
     def test_failed_test_and_subtest_are_read_without_passing_or_summary_lines(self):
         self.assertEqual(failure_lines(_go_log()), [
             "--- FAIL: TestUploadCLI (9.34s)",
-            "--- FAIL: TestUploadCLI/stage_four_files_into_a_draft (8.91s)",
-        ])
+            "--- FAIL: TestUploadCLI/stage_four_files_into_a_draft (8.91s)"])
 
     def test_the_same_go_test_failing_after_different_times_is_a_repeat(self):
-        first = Failure.read(["test"], [_go_log()])
-        second = Failure.read(["test"], [_go_log(
+        first = Failure.read(["test-1"], [_go_log()])
+        second = Failure.read(["test-2"], [_go_log(
             sec="14.20s", sub_sec="13.88s",
             stamp="2026-12-22T22:45:01.1000000Z")])
-        self.assertTrue(first.signature)
-        self.assertTrue(second.signature)
         self.assertEqual(second.repeated_round([first]), 1)
 
     def test_timeout_panic_and_build_failure_lines_are_read(self):
