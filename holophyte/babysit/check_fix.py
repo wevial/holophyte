@@ -279,8 +279,7 @@ def _park_on_checks(run, pull, why, reviewed):
 
 
 def _workflow_runs(failed):
-    return tuple(dict.fromkeys(
-        check.workflow_run_id for check in failed if check.workflow_run_id))
+    return tuple(dict.fromkeys(check.workflow_run_id for check in failed))
 
 
 def _workflow_run_completed(run, beat_s, pull, workflow_run_id):
@@ -351,9 +350,9 @@ def _wait_for_workflow_runs(run, beat_s, pull, state, reviewed):
             _foreign_head(run, pull, state, reviewed)
             return state, False
         if not pending:
-            if not _red(state, run.sha) or any(
-                    check.workflow_run_id is None
-                    for check in state.failed_checks):
+            if (not _red(state, run.sha) or not state.failed_checks
+                    or any(check.workflow_run_id is None
+                           for check in state.failed_checks)):
                 return state, False
             pending = _unseen_running_workflow_runs(
                 run, beat_s, pull, state.failed_checks, completed)
@@ -367,8 +366,6 @@ def _rerun_and_settle(run, beat_s, pull, state, reviewed, check_fix, approval,
     if not ready:
         return pull, state
     failed = state.failed_checks
-    if not failed or any(check.workflow_run_id is None for check in failed):
-        return pull, state
     stop_if_requested(run.conn, run.run_id, "merge_gate")
     check_fix.awaited = tuple(dict.fromkeys(check.name for check in failed))
     pull = replace(pull, awaited=check_fix.awaited)

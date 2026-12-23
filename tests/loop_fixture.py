@@ -630,8 +630,7 @@ class MergeModeFixture(LoopFixture):
         runs_dir.mkdir()
         for n, run in enumerate(workflow_runs or (), 1):
             text = ("ERROR:HTTP 500" if run is None
-                    else json.dumps({"status": run}) if isinstance(run, str)
-                    else json.dumps(run))
+                    else json.dumps({"status": run}))
             (runs_dir / f"{n:03d}.json").write_text(text)
         # Kept on the fixture so `serve()` can hand a resumed run a fresh
         # answer sequence mid-test without re-faking PATH.
