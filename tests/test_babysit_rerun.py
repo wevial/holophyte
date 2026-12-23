@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))  # factory.py imports store by name
 sys.path.insert(0, str(HERE))  # `discover -s tests` and `-m unittest` alike
 import babysit_fixture as cases  # noqa: E402
-from fake_agent import APPROVE, Commit, Idle  # noqa: E402
+from fake_agent import APPROVE, Commit, Idle, Reply  # noqa: E402
 from loop_fixture import UNTRIMMED, MergeModeFixture, StubProvider, a_task  # noqa: E402
 
 import holophyte.cli.operator  # noqa: E402 - after the sys.path insert above
@@ -49,14 +49,14 @@ class BabysitRerunTests(cases.BabysitHelpers, MergeModeFixture):
     def red_check(self, *after_rerun, green_after_fix=False, refuse_rerun=False,
                   config="", rollup="SUCCESS",
                   log="FAIL: test_x (tests.test_y.Case.test_x)",
-                  workflow_runs=None):
+                  workflow_runs=None, states=None):
         """`UNIT` red on the candidate; once a rerun was sent, the rows of
         `after_rerun` read in order, the last for good (the rerun's own red
         job without them); green on a later head when `green_after_fix`.
         `rollup` is the head's status rollup state, None for none."""
         self.configure('[merge]\nmode = "pr"\n' + config + UNTRIMMED)
         self.fake_route(refuse_rerun=refuse_rerun,
-                        states=[self.pr_state(checks=rollup)],
+                        states=states or [self.pr_state(checks=rollup)],
                         workflow_runs=workflow_runs)
         self.job_log.write_text(log)
         self.naps = []
@@ -575,6 +575,62 @@ class BabysitRerunTests(cases.BabysitHelpers, MergeModeFixture):
         self.assertEqual(fake.roles, ["implement", "review", "implement"])
         self.assertEqual(self.read("SELECT outcome, resumePhase FROM runs"),
                          [("paused", "merge_gate")])
+
+    def test_sibling_failing_before_completed_read_is_not_rerun_result(self):
+        macos_red = dict(self.UNIT, name="macos", html_url=JOB + "44", id=44)
+        macos_green = dict(macos_red, html_url=JOB + "45", id=45,
+                           conclusion="success")
+        self.red_check(log="python did not pass: failure",
+                       workflow_runs=["completed"])
+        after_rerun = [[self.GREEN, macos_red], [self.GREEN, macos_green]]
+
+        def check_runs(target, pull, sha):
+            if self.reruns():
+                return (after_rerun.pop(0) if len(after_rerun) > 1
+                        else after_rerun[0])
+            reads = sum(f"GET {RUN_READ}" in line for line in self.recorded())
+            return [self.UNIT, macos_red] if reads >= 1 else [self.UNIT]
+
+        self.enterContext(patch("holophyte.pr.pr_status._check_runs_of",
+                                check_runs))
+        fake, _ = self.loop(Commit("the scripted work"), APPROVE, Idle(""),
+                            provider=self.provider())
+        self.assertEqual(len(self.reruns()), 1)
+        (event,) = self.events("check_rerun")
+        self.assertIn("unit", event)
+        self.assertIn("macos", event)
+        self.assert_merged_without_a_fix_turn(fake)
+
+    def test_advisory_bot_comment_during_wait_does_not_spend_rerun_allowance(
+            self):
+        self.red_check(
+            self.QUEUED, self.GREEN,
+            config='bot_threads = "advisory"\n',
+            workflow_runs=["in_progress", "completed"],
+            states=[self.pr_state(), self.pr_state([self.NIT]),
+                    self.pr_state()])
+        fake, _ = self.loop(Commit("the scripted work"), APPROVE, Idle(""),
+                            provider=self.provider())
+        self.assertEqual(len(self.reruns()), 1)
+        self.assertEqual(len(self.events("bot_finding")), 1)
+        self.assertEqual(self.events("check_fix_round"), [])
+        self.assert_merged_without_a_fix_turn(fake)
+
+    def test_declined_bot_thread_during_wait_preserves_rerun_eligibility(self):
+        self.red_check(
+            self.QUEUED, self.GREEN,
+            config='bot_authors = ["style-bot"]\n',
+            workflow_runs=["in_progress", "completed", "completed"],
+            states=[self.pr_state(), self.pr_state([self.NIT]),
+                    self.pr_state()])
+        fake, _ = self.loop(Commit("the scripted work"), APPROVE, Idle(""),
+                            Reply("THREAD 1: DECLINE -- style preference"),
+                            provider=self.provider())
+        self.assertEqual(len(self.reruns()), 1)
+        self.assertEqual(self.events("check_fix_round"), [])
+        self.assertEqual(fake.roles,
+                         ["implement", "review", "implement", "adjudicate"])
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
 
 
 if __name__ == "__main__":

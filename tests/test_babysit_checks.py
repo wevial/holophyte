@@ -552,13 +552,13 @@ class MergeModeBabysitCheckFixTests(cases.BabysitHelpers, MergeModeFixture):
 
     def test_pending_checks_after_a_check_rerun_wait_in_the_worker(self):
         self.configure('[merge]\nmode = "pr"\nbot_authors = ["style-bot"]\n')
-        self.fake_route(states=[self.pr_state(), self.pr_state([self.NIT]),
+        self.fake_route(states=[self.pr_state(), self.pr_state(),
+                                self.pr_state([self.NIT]),
                                 self.pr_state(checks="PENDING"), self.pr_state()])
-        reads = []
         def check_runs(target, pull, sha):
-            reads.append(sha)
-            return ([self.UNIT] if len(reads) == 1
-                    else [dict(self.UNIT, id=43, conclusion="success")])
+            return ([dict(self.UNIT, id=43, conclusion="success")]
+                    if any("rerun-failed-jobs" in c for c in self.recorded())
+                    else [self.UNIT])
         self.enterContext(patch("holophyte.pr.pr_status._check_runs_of", check_runs))
         naps = []
         with patch.object(holophyte.pr.github, "SLEEP", naps.append):
