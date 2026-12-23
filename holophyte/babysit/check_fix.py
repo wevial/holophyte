@@ -101,7 +101,7 @@ def fix_checks_or_park(run, beat_s, pull, state, ticket, verify_cmd, contracts,
         pull, state, logs = _rerun_unless_reproduced(
             run, beat_s, pull, state, reviewed, check_fix, approval)
         if logs is None and not _red(state, run.sha):
-            return run.sha, state
+            return run.sha, _without_pending_notes(state)
         if logs is None:
             _park_unless_fixable(run, pull, state, reviewed)
     why, failed = _why(state, group), state.failed_checks
@@ -295,12 +295,26 @@ def _workflow_run_completed(run, beat_s, pull, workflow_run_id):
     return not isinstance(status, str) or not status or status == "completed"
 
 
-def _pending_runs(run, beat_s, pull, runs, completed):
-    unseen = [r for r in runs if r not in completed]
-    pending = [r for r in unseen
-               if not _workflow_run_completed(run, beat_s, pull, r)]
-    completed.update(set(unseen) - set(pending))
+def _pending_runs(run, beat_s, pull, runs, completed, deadline=None):
+    pending = []
+    for workflow_run_id in runs:
+        if workflow_run_id in completed:
+            continue
+        if pending and deadline is not None and monotonic() >= deadline:
+            break
+        if _workflow_run_completed(run, beat_s, pull, workflow_run_id):
+            completed.add(workflow_run_id)
+        else:
+            pending.append(workflow_run_id)
     return pending
+
+
+def _without_pending_notes(state):
+    threads = tuple(t for t in state.threads
+                    if not maintainer_notes.is_note(t)
+                    and not maintainer_notes.is_console_ask(t))
+    return state if len(threads) == len(state.threads) else replace(
+        state, threads=threads)
 
 
 def _foreign_head(run, pull, state, reviewed):
@@ -333,14 +347,14 @@ def _refresh_state(run, beat_s, pull, reviewed):
 
 
 def _settle_completed(run, beat_s, pull, state, reviewed, completed,
-                      refreshed=False):
+                      deadline=None, refreshed=False):
     while True:
         if refreshed and not _can_rerun(state, run.sha):
             return state, (), False
         runs = _workflow_runs(state.failed_checks)
         if refreshed and all(r in completed for r in runs):
             return state, (), True
-        pending = _pending_runs(run, beat_s, pull, runs, completed)
+        pending = _pending_runs(run, beat_s, pull, runs, completed, deadline)
         stop_if_requested(run.conn, run.run_id, "merge_gate")
         if pending:
             return state, pending, True
@@ -351,16 +365,15 @@ def _settle_completed(run, beat_s, pull, state, reviewed, completed,
 
 
 def _wait_for_workflow_runs(run, beat_s, pull, state, reviewed):
+    wait = merge_config(run.project).check_wait_sec
+    deadline = monotonic() + wait
     initial_failed = state.failed_checks
     completed = set()
     state, pending, ready = _settle_completed(
-        run, beat_s, pull, state, reviewed, completed)
+        run, beat_s, pull, state, reviewed, completed, deadline=deadline)
     if not pending:
         return state, ready, False
-    wait = merge_config(run.project).check_wait_sec
-    deadline = monotonic() + wait
-    print(f"[holo2] workflow run(s) {', '.join(map(str, pending))} still in"
-          f" progress on {pull.url}; waiting before check rerun")
+    announced = False
     while True:
         stop_if_requested(run.conn, run.run_id, "merge_gate")
         remaining = deadline - monotonic()
@@ -373,10 +386,16 @@ def _wait_for_workflow_runs(run, beat_s, pull, state, reviewed):
                 f" {', '.join(map(str, pending))} still in progress"
                 f" after {wait}s")
             return state, False, True
+        if not announced:
+            print(f"[holo2] workflow run(s) {', '.join(map(str, pending))}"
+                  f" still in progress on {pull.url}; waiting before"
+                  " check rerun")
+            announced = True
         with heartbeat_while(run.conn, run.run_id, beat_s):
             github.SLEEP(min(github.CHECK_POLL_S, remaining))
         stop_if_requested(run.conn, run.run_id, "merge_gate")
-        pending = _pending_runs(run, beat_s, pull, pending, completed)
+        pending = _pending_runs(run, beat_s, pull, pending, completed,
+                                deadline=deadline)
         stop_if_requested(run.conn, run.run_id, "merge_gate")
         state, opened = _refresh_state(run, beat_s, pull, reviewed)
         if not opened:
@@ -384,7 +403,8 @@ def _wait_for_workflow_runs(run, beat_s, pull, state, reviewed):
         if pending:
             continue
         state, pending, ready = _settle_completed(
-            run, beat_s, pull, state, reviewed, completed, refreshed=True)
+            run, beat_s, pull, state, reviewed, completed,
+            deadline=deadline, refreshed=True)
         if not pending:
             return state, ready, False
 

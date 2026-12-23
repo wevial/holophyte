@@ -632,6 +632,75 @@ class BabysitRerunTests(cases.BabysitHelpers, MergeModeFixture):
                          ["implement", "review", "implement", "adjudicate"])
         self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
 
+    def test_slow_initial_workflow_status_read_counts_against_check_wait(self):
+        self.red_check(self.GREEN, green_after_fix=True,
+                       config="check_wait_sec = 60\n",
+                       workflow_runs=["in_progress", "completed"])
+        now = [0.0]
+        real_rest = holophyte.pr.github.rest
+
+        def slow_rest(target, pull, method, path, *args, **kwargs):
+            if method == "GET" and "/actions/runs/" in path:
+                now[0] += 75
+            return real_rest(target, pull, method, path, *args, **kwargs)
+
+        def sleep_on_clock(seconds):
+            self.naps.append(seconds)
+            now[0] += seconds
+
+        self.enterContext(patch.object(holophyte.pr.github, "rest", slow_rest))
+        self.enterContext(patch.object(holophyte.pr.github, "SLEEP",
+                                       sleep_on_clock))
+        clock = {"side_effect": lambda: now[0]}
+        with patch("holophyte.babysit.babysitter.monotonic", **clock), \
+                patch("holophyte.babysit.check_fix.monotonic", **clock):
+            fake, _ = self.loop(Commit("the scripted work"), APPROVE, Idle(""),
+                                Commit("fix: the unit failure"), APPROVE,
+                                Idle(""), provider=self.provider())
+        self.assertEqual(self.reruns(), [])
+        self.assertEqual(self.naps, [])
+        (warning,) = [w for w in self.events("warning") if "rerun" in w]
+        self.assertIn("unit", warning)
+        self.assertIn("77", warning)
+        self.assertIn("in progress", warning)
+        self.assertIn("60s", warning)
+        self.assertEqual(fake.roles, ["implement", "review", "implement"] * 2)
+        self.assertIn("CHECK unit", fake.turns[3].goal)
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
+    def test_live_maintainer_note_during_wait_interrupts_and_is_processed_once(
+            self):
+        self.red_check(green_after_fix=True,
+                       workflow_runs=["in_progress", "completed"])
+        note = "also log the port"
+
+        def sleep_and_note(seconds):
+            self.naps.append(seconds)
+            if len(self.naps) > 1:
+                return
+            conn = store.open(self.db)
+            try:
+                (run_id,) = conn.execute(
+                    "SELECT id FROM runs WHERE endedAt IS NULL").fetchone()
+                store.operator_notes.note_live(conn, run_id, note, "maintainer")
+            finally:
+                conn.close()
+
+        self.enterContext(patch.object(holophyte.pr.github, "SLEEP",
+                                       sleep_and_note))
+        fake, _ = self.loop(Commit("the scripted work"), APPROVE, Idle(""),
+                            Commit("fix: log the port"), APPROVE, Idle(""),
+                            provider=self.provider())
+        self.assertEqual(len(self.naps), 1)
+        self.assertEqual(self.reruns(), [])
+        self.assertEqual(len(self.events("operator_note_consumed")), 1)
+        self.assertEqual(fake.roles, ["implement", "review", "implement"] * 2)
+        threads_section = fake.turns[3].goal.split("Threads to address:")[1]
+        self.assertIn(note, threads_section)
+        self.assertEqual(threads_section.count("Cite operator_note event "), 1)
+        self.assertNotIn("THREAD 2", threads_section)
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
 
 if __name__ == "__main__":
     unittest.main()
