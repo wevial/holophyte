@@ -14,7 +14,7 @@ from fake_agent import APPROVE, Commit, Idle  # noqa: E402
 from loop_fixture import BRANCH, MergeModeFixture, StubProvider, a_task  # noqa: E402
 
 import holophyte.pr.github  # noqa: E402 - after the sys.path insert above
-from holophyte.babysit.check_failures import Failure  # noqa: E402
+from holophyte.babysit.check_failures import Failure, failure_lines  # noqa: E402
 
 
 class BabysitCheckRoundsTests(cases.BabysitHelpers, MergeModeFixture):
@@ -159,6 +159,44 @@ class BabysitCheckRoundsTests(cases.BabysitHelpers, MergeModeFixture):
                          [("awaiting_merge_approval", fixed)])
         self.assertEqual(self.merges(), [])
 
+    def test_a_different_go_test_failure_gets_a_second_round_and_names_each_test(self):
+        first = (
+            "2026-12-22T22:17:21.0682540Z --- FAIL: TestUploadCLI (9.34s)\n"
+            "2026-12-22T22:17:21.0683289Z     --- FAIL:"
+            " TestUploadCLI/stage_four_files_into_a_draft (8.91s)\n"
+            "2026-12-22T22:17:21.0684407Z         upload_test.go:665:"
+            " list_attachments failed: timed_out\n"
+            "2026-12-22T22:17:21.0685205Z FAIL\texample.com/app/cmd/app\t195.609s\n"
+            "2026-12-22T22:17:21.0685641Z ok  \texample.com/app/internal/config"
+            "\t1.036s\n"
+        )
+        second = (
+            "2026-12-22T22:25:10.1000000Z --- FAIL: TestDeleteCLI (2.40s)\n"
+            "2026-12-22T22:25:10.1005000Z     delete_test.go:42: expected 204\n"
+            "2026-12-22T22:25:10.1010000Z FAIL\texample.com/app/cmd/app\t41.200s\n"
+            "2026-12-22T22:25:10.1020000Z ok  \texample.com/app/internal/config"
+            "\t0.980s\n"
+        )
+        self.red_per_head(first, second)
+        fake, _ = self.loop(Commit("the scripted work"), APPROVE, Idle(""),
+                            Commit("fix: upload"), Commit("fix: delete"),
+                            APPROVE, Idle(""),
+                            provider=StubProvider(dict(a_task(), body=self.BODY)))
+        goals = self.fix_goals(fake)
+        self.assertEqual(len(goals), 2, self.read("SELECT outcomeReason FROM runs"))
+        listed = [g.split("Failing tests and errors")[1].split("CHECK unit")[0]
+                  for g in goals]
+        self.assertIn("- --- FAIL: TestUploadCLI (9.34s)", listed[0])
+        self.assertIn(
+            "- --- FAIL: TestUploadCLI/stage_four_files_into_a_draft (8.91s)",
+            listed[0])
+        self.assertIn("- --- FAIL: TestDeleteCLI (2.40s)", listed[1])
+        events = self.events("check_fix_round")
+        self.assertEqual(len(events), 2)
+        self.assertIn("--- FAIL: TestUploadCLI (9.34s)", events[0])
+        self.assertIn("--- FAIL: TestDeleteCLI (2.40s)", events[1])
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
 
 class PlaywrightRepeatTests(unittest.TestCase):
     HEADER = ("  1) [chromium] › e2e/wizard.spec.ts:41:3 › wizard › flag on"
@@ -193,6 +231,59 @@ class CharCountRepeatTests(unittest.TestCase):
                 "FAIL: test_a (tests.test_y.Case.test_a)\n"
                 f"AssertionError: 'x' != 'y' [{count} chars]\n"])
         self.assertEqual(failure(1000000).repeated_round([failure(999999)]), 1)
+
+
+class GoFailureTests(unittest.TestCase):
+    def go_log(self, test_sec="9.34s", sub_sec="8.91s", pkg_sec="195.609s",
+               ok_sec="1.036s", stamp="2026-12-22T22:17:21.068"):
+        return (
+            f"{stamp}2540Z --- FAIL: TestUploadCLI ({test_sec})\n"
+            f"{stamp}3289Z     --- FAIL:"
+            f" TestUploadCLI/stage_four_files_into_a_draft ({sub_sec})\n"
+            f"{stamp}4407Z         upload_test.go:665:"
+            " list_attachments failed: timed_out\n"
+            f"{stamp}4900Z FAIL\n"
+            f"{stamp}5205Z FAIL\texample.com/app/cmd/app\t{pkg_sec}\n"
+            f"{stamp}5641Z ok  \texample.com/app/internal/config\t{ok_sec}\n"
+            f"{stamp}6000Z FAIL\n"
+        )
+
+    def test_failed_test_and_subtest_are_read_without_passing_or_summary_lines(self):
+        self.assertEqual(failure_lines(self.go_log()), [
+            "--- FAIL: TestUploadCLI (9.34s)",
+            "--- FAIL: TestUploadCLI/stage_four_files_into_a_draft (8.91s)",
+        ])
+
+    def test_the_same_go_test_failing_after_different_times_is_a_repeat(self):
+        first = Failure.read(["test"], [self.go_log()])
+        second = Failure.read(["test"], [self.go_log(
+            test_sec="14.20s", sub_sec="13.88s", pkg_sec="210.451s",
+            ok_sec="0.912s", stamp="2026-12-22T22:45:01.100")])
+        self.assertTrue(first.signature)
+        self.assertTrue(second.signature)
+        self.assertEqual(second.repeated_round([first]), 1)
+
+    def test_timeout_panic_and_build_failure_lines_are_read(self):
+        timeout_log = (
+            "2026-12-22T22:17:21.0000000Z ok  \texample.com/app/internal/config"
+            "\t1.036s\n"
+            "2026-12-22T22:27:21.0000000Z panic: test timed out after 10m0s\n"
+        )
+        build_log = (
+            "2026-12-22T22:17:21.0682540Z # example.com/app/cmd/app"
+            " [example.com/app/cmd/app.test]\n"
+            "2026-12-22T22:17:21.0683289Z cmd/app/upload_test.go:12:5:"
+            " undefined: missingHelper\n"
+            "2026-12-22T22:17:21.0684407Z FAIL\texample.com/app/cmd/app"
+            " [build failed]\n"
+            "2026-12-22T22:17:21.0685205Z FAIL\n"
+        )
+        self.assertEqual(failure_lines(timeout_log), [
+            "panic: test timed out after 10m0s",
+        ])
+        self.assertEqual(failure_lines(build_log), [
+            "FAIL\texample.com/app/cmd/app [build failed]",
+        ])
 
 
 if __name__ == "__main__":

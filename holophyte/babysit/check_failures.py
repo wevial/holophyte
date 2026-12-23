@@ -7,6 +7,9 @@ _FAILURE = re.compile(
     r"(?:FAIL|ERROR): \S+ \(\S+\)"
     r"|(?:FAILED|ERROR) \S*::"
     r"|\d+\) \[[^\]]+\] › "
+    r"|--- FAIL: \S+"
+    r"|FAIL\s+\S+ \[build failed\]"
+    r"|panic: "
     r"|[\w.]*(?:Error|Exception):")
 _UNITTEST = re.compile(r"(?:FAIL|ERROR): (\w+) \((\S+)\.(\w+\.\1)\)")
 _DURATION = re.compile(
