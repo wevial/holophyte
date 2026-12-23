@@ -234,8 +234,8 @@ class CharCountRepeatTests(unittest.TestCase):
 
 
 class GoFailureTests(unittest.TestCase):
-    def go_log(self, test_sec="9.34s", sub_sec="8.91s", pkg_sec="195.609s",
-               ok_sec="1.036s", stamp="2026-12-22T22:17:21.068"):
+    def go_log(self, test_sec="9.34s", sub_sec="8.91s",
+               stamp="2026-12-22T22:17:21.068"):
         return (
             f"{stamp}2540Z --- FAIL: TestUploadCLI ({test_sec})\n"
             f"{stamp}3289Z     --- FAIL:"
@@ -243,9 +243,8 @@ class GoFailureTests(unittest.TestCase):
             f"{stamp}4407Z         upload_test.go:665:"
             " list_attachments failed: timed_out\n"
             f"{stamp}4900Z FAIL\n"
-            f"{stamp}5205Z FAIL\texample.com/app/cmd/app\t{pkg_sec}\n"
-            f"{stamp}5641Z ok  \texample.com/app/internal/config\t{ok_sec}\n"
-            f"{stamp}6000Z FAIL\n"
+            f"{stamp}5205Z FAIL\texample.com/app/cmd/app\t195.609s\n"
+            f"{stamp}5641Z ok  \texample.com/app/internal/config\t1.036s\n"
         )
 
     def test_failed_test_and_subtest_are_read_without_passing_or_summary_lines(self):
@@ -257,8 +256,8 @@ class GoFailureTests(unittest.TestCase):
     def test_the_same_go_test_failing_after_different_times_is_a_repeat(self):
         first = Failure.read(["test"], [self.go_log()])
         second = Failure.read(["test"], [self.go_log(
-            test_sec="14.20s", sub_sec="13.88s", pkg_sec="210.451s",
-            ok_sec="0.912s", stamp="2026-12-22T22:45:01.100")])
+            test_sec="14.20s", sub_sec="13.88s",
+            stamp="2026-12-22T22:45:01.100")])
         self.assertTrue(first.signature)
         self.assertTrue(second.signature)
         self.assertEqual(second.repeated_round([first]), 1)
