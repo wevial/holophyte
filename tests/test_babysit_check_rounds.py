@@ -245,6 +245,18 @@ class GoFailureTests(unittest.TestCase):
             stamp="2026-12-22T22:45:01.1000000Z")])
         self.assertEqual(second.repeated_round([first]), 1)
 
+    def test_distinct_go_fuzz_corpus_subtests_are_not_a_repeat(self):
+        def fuzz_failure(check, corpus, sec):
+            return Failure.read([check], [_stamped(
+                f"--- FAIL: FuzzDecode ({sec})",
+                f"    --- FAIL: FuzzDecode/{corpus} ({sec})",
+                "FAIL", "FAIL\texample.com/app/pkg\t0.12s")])
+        first = fuzz_failure("test-1", "4a7f04ad8f68d956", "0.01s")
+        second = fuzz_failure("test-2", "98b819cf065ed2b2", "0.02s")
+        same = fuzz_failure("test-2", "4a7f04ad8f68d956", "0.05s")
+        self.assertIsNone(second.repeated_round([first]))
+        self.assertEqual(same.repeated_round([first]), 1)
+
     def test_timeout_panic_and_build_failure_lines_are_read(self):
         self.assertEqual(failure_lines(_stamped(
             "ok  \texample.com/app/internal/config\t1.036s",
