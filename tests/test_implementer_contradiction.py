@@ -42,6 +42,7 @@ from holophyte.loop.contradiction import (  # noqa: E402
     held,
     proposed,
 )
+from holophyte.loop.stop import resume_paused  # noqa: E402 - after the insert above
 
 # Spelled out rather than imported: the loop's parse is what is under test.
 REASON = "the pr_open facts carry only open_threads"
@@ -190,6 +191,23 @@ class RequeueAfterContradictionTests(LoopFixture):
         conn = store.open(str(self.db))
         self.addCleanup(conn.close)
         self.assertEqual(holophyte.board.projection.failure_history(conn, 1), [])
+
+    def test_a_requeue_of_a_paused_contradiction_waits_for_its_resume(self):
+        self.loop(Declare("render the parked word"), REQUEST_CHANGES)
+        ((run, ticket, question),) = self.read(
+            "SELECT lastRunId, id, blockedQuestion FROM tickets")
+        conn = store.open(str(self.db))
+        self.addCleanup(conn.close)
+        store.pause(conn, run, "hold the release")
+
+        with self.assertRaisesRegex(store.RequeueRefused, "hold the release"):
+            store.requeue(conn, ticket, "criterion 2 is amended")
+
+        resume_paused(self.project, conn, ticket, "release is out")
+        self.assertEqual(self.read("SELECT status, blockedQuestion FROM tickets"),
+                         [("blocked_on_operator", question)])
+        store.requeue(conn, ticket, "criterion 2 is amended")
+        self.assertEqual(self.read("SELECT status FROM tickets"), [("ready",)])
 
 
 AMENDED = ("Given one bot thread, when the page renders, then it says"

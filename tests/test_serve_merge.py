@@ -263,6 +263,21 @@ class ReadyMergeTests(MergeCase):
         self.assertEqual((code, merged["ok"], merged["recorded"]),
                          (200, True, approve[0]), merged)
 
+    def test_a_paused_park_is_released_to_the_loop_only_after_its_resume(self):
+        self.park()
+        self.start_actions()
+        code, _, paused = self.request("POST", "/actions/pause", BEARER, body={
+            "run": self.run, "note": "hold the release"})
+        self.assertEqual((code, paused["ok"]), (200, True), paused)
+        self.assertIn("hold the release",
+                      self.assert_refused("not_parked")["detail"])
+
+        code, _, resumed = self.request("POST", "/actions/resume", BEARER, body={
+            "ticket": "KO-7", "note": "release is out"})
+        self.assertEqual((code, resumed["ok"]), (200, True), resumed)
+        code, _, posted = self.post_merge(run=self.run)
+        self.assertEqual((code, posted["ok"]), (200, True), posted)
+
     def test_a_run_superseded_during_the_github_read_approves_nothing(self):
         self.park()
         self.start_actions()

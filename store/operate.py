@@ -13,6 +13,7 @@ from . import _append_event, _redact_values, record_ledger, set_phase
 from . import enums as _enums
 from .enums import RESUMABLE_WORK_PHASES, RUN_PHASE_TRANSITIONS  # noqa: F401
 from .enums import RunPhase as _Phase
+from .run_reads import PAUSE_NOTE_SQL
 from .schema import _transaction
 from .tickets import walk_ticket
 from .writes import _bounded_reason
@@ -88,6 +89,21 @@ class RequeueRefused(Exception):
     pass
 
 
+def parked_pause(conn, run_id):
+    marks = ", ".join("?" * len(PARKED_PHASES))
+    row = conn.execute(f"SELECT {PAUSE_NOTE_SQL} FROM runs r WHERE r.id = ?"
+                       f" AND r.phase IN ({marks})",
+                       (run_id, *PARKED_PHASES)).fetchone()
+    return None if row is None else row[0]
+
+
+def _refuse_paused(conn, identifier, run_id, refusal):
+    note = parked_pause(conn, run_id)
+    if note is not None:
+        raise refusal(f"{identifier} is paused: {note}; --resume {identifier}"
+                      f" first, which leaves run {run_id} parked as it was")
+
+
 # The loop composes the merge gate's conflict reason from this prefix.
 GATE_CONFLICT_REASON = "merging main into "
 
@@ -119,6 +135,7 @@ def requeue(conn, ticket_id, note, now=None, source="human", force=False,
                if last_run_id is not None else None)
         released = _requeue_admits(identifier, status, last_run_id, run,
                                    _aborted(conn, last_run_id))
+        _refuse_paused(conn, identifier, last_run_id, RequeueRefused)
         relaunched = [] if amend is not None else _relaunches(conn, ticket_id)
         if len(relaunched) >= RELAUNCH_LIMIT:
             if not force:
@@ -340,6 +357,7 @@ def _release_parked(conn, ticket_id, action, note, reason, now,
                 f"{identifier} is {status} and its newest run {last_run_id}"
                 f" is {phase}, not awaiting_merge_approval; nothing to"
                 " approve")
+        _refuse_paused(conn, identifier, last_run_id, ApproveRefused)
         if require_pr and pr_url is None:
             raise ApproveRefused(
                 f"{identifier} is parked with no pull request (run"
@@ -515,6 +533,11 @@ def resume(conn, run_id, guidance=None, source="human", now=None, note=None):
                 f"run {run_id} is in phase {phase}, not blocked_on_operator:"
                 " guidance is only accepted by a run that asked for it"
             )
+        if guidance is None and parked_pause(conn, run_id) is not None:
+            conn.execute("UPDATE runs SET stopRequested = NULL WHERE id = ?",
+                         (run_id,))
+            _record_resume(conn, run_id, source, guidance, note, now)
+            return phase
         if phase not in RESUMABLE_PHASES:
             raise ResumeRefused(
                 f"run {run_id}: phase {phase} is not one state-model §5 resumes"
@@ -539,13 +562,17 @@ def resume(conn, run_id, guidance=None, source="human", now=None, note=None):
                 " outcomeClass = 'work' WHERE id = ?",
                 (run_id,),
             )
-        conn.execute(
-            'INSERT INTO interventions'
-            ' (runId, source, "trigger", "action", guidance, note, at, actor)'
-            " VALUES (?, ?, 'manual', 'resume', ?, ?, ?, ?)",
-            (run_id, source, guidance, note, now, intervention_actor(source)),
-        )
+        _record_resume(conn, run_id, source, guidance, note, now)
     return target
+
+
+def _record_resume(conn, run_id, source, guidance, note, now):
+    conn.execute(
+        'INSERT INTO interventions'
+        ' (runId, source, "trigger", "action", guidance, note, at, actor)'
+        " VALUES (?, ?, 'manual', 'resume', ?, ?, ?, ?)",
+        (run_id, source, guidance, note, now, intervention_actor(source)),
+    )
 
 
 INTERVENTION_SOURCES = tuple(e.value for e in _enums.InterventionSource)

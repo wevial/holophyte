@@ -69,6 +69,7 @@ def _parked(project, run_id, park):
             (not park.newest, f"{run} is not {ticket}'s newest run"),
             (park.phase != PARKED_PHASE,
              f"{run} is {park.phase}, not {PARKED_PHASE}"),
+            (park.pause_note is not None, f"{run} is paused: {park.pause_note}"),
             (park.active_run_id is not None,
              f"{ticket} has run {park.active_run_id} live"),
             (park.ticket_status != "blocked_on_operator",

@@ -754,7 +754,8 @@ def _undo(undo):
 def _parked_at_pull_request(conn, run_id):
     park = None if run_id is None else store.read.park_facts(conn, run_id)
     return park is not None and park.ticket_status == "blocked_on_operator" \
-        and park.phase == PARKED_PHASE and bool(park.pr_url)
+        and park.phase == PARKED_PHASE and bool(park.pr_url) \
+        and park.pause_note is None
 
 
 def babysit_ticket(target, identifier, note, out=None, author=None):

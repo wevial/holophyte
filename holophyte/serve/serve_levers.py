@@ -3,7 +3,7 @@ from __future__ import annotations
 import store
 import store.read
 from holophyte.admission import held_line, project_of, set_hold, state
-from holophyte.loop.stop import abort_run, resume_paused
+from holophyte.loop.stop import abort_run, pause_run, resume_paused, stop_line
 from holophyte.serve.serve_actions import action_store, tickets_named, written_on
 from holophyte.serve.serve_runs import no_store, parse_limit
 
@@ -75,8 +75,9 @@ def pause_action(target, body):
         return 400, {"error": "run must be a positive integer"}
 
     def act(conn, reason):
-        store.pause(conn, run_id, reason)
-        return True, f"pause requested for run {run_id}", {"run": run_id}
+        pause_run(target, conn, run_id, reason)
+        return True, f"run {run_id}: {stop_line(conn, run_id, False)}", {
+            "run": run_id}
     return lever("pause", target, body, act)
 
 
@@ -95,7 +96,7 @@ def resume_action(target, body):
             return False, (f"{identifier} names {named} tickets in the store;"
                            " refusing to pick one"), {}
         run_id = resume_paused(target, conn, ticket.id, reason)
-        return True, f"{identifier} ready to resume run {run_id}", {
+        return True, f"{identifier} run {run_id}: {stop_line(conn, run_id, True)}", {
             "ticket": identifier, "run": run_id}
     return lever("resume", target, body, act)
 
@@ -133,7 +134,7 @@ def abort_action(target, body):
 def paused_item(ticket):
     return {"kind": "paused", "ticket": ticket.linearIdentifier,
             "ticket_url": ticket.ticketUrl, "title": ticket.title,
-            "note": ticket.blockedQuestion, "run": ticket.runId,
+            "note": ticket.pauseNote or ticket.blockedQuestion, "run": ticket.runId,
             "asked_ms": ticket.askedMs, "pr_url": ticket.prUrl,
             "level": "attention"}
 
