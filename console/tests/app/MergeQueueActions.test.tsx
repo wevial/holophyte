@@ -105,8 +105,9 @@ const press = async (button: HTMLElement) => {
   await flush();
 };
 
+const toggle = (row: HTMLElement) => press(within(row).getByRole("button", { name: /^Position / }));
 const openRows = async () => {
-  for (const row of rows()) await press(within(row).getByRole("button", { name: /^Position / }));
+  for (const row of rows()) await toggle(row);
 };
 
 async function openJump(on: ReturnType<typeof daemon>) {
@@ -187,7 +188,6 @@ test("a hand pull request's open row offers Remove from queue beside Open on Git
   expect(within(factory).queryByRole("button", { name: "Remove from queue" })).toBeNull();
 });
 
-const toggle = (row: HTMLElement) => press(within(row).getByRole("button", { name: /^Position / }));
 const confirmJump = () => press(within(dialog()!).getByRole("button", { name: "Jump to front" }));
 const closeDialog = () => press(within(dialog()!).getByRole("button", { name: "Cancel" }));
 
