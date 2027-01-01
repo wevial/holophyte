@@ -21,7 +21,6 @@ from holophyte.loop.gates import InfraFailure
 from holophyte.pr.github import open_pull_request
 from store import steer_notes
 
-CLAIMABLE = ("ready", "blocked_on_deps")
 REFUSALS = (_StepFailed, InfraFailure, ValueError, store.RevisionMoved,
             store.ApproveRefused, sqlite3.Error)
 
@@ -48,8 +47,17 @@ def take_branch(target, identifier, branch, note):
                 f"\n\n{note.strip()}")
 
         def release():
-            return _release(conn, project_id, ticket_id, identifier, revision,
-                            text)
+            with store.transaction(conn):
+                steer_notes.steer(conn, ticket_id, text, getpass.getuser(),
+                                  hint=True)
+                moved = store.board.move_ticket(conn, project_id, identifier,
+                                                "ready", revision)
+                status = store.read.ticket_by_id(conn, ticket_id).status
+                if status not in ("ready", "blocked_on_deps"):
+                    raise _StepFailed(f"the ticket is {status}, which no claim"
+                                      " takes")
+            return moved
+
         moved = _place(target.path, identifier, own, sha, release)
         print(f"[holo2] {identifier} takes {branch} at {sha[:12]}: {own.branch}"
               f" is checked out there in {own.wt}; moved {identifier} to ready"
@@ -120,7 +128,7 @@ def _source_commit(repo, branch):
             raise _StepFailed(f"{branch} is at {sha[:12]} in the checkout and"
                               f" at {remote[:12]} on origin")
         main = _origin_tip(repo, "origin", "refs/heads/main")
-        mains += filter(None, [main])
+        mains += [main] if main else []
         _fetch(repo, [name for name, tip in ((head, remote),
                                              ("refs/heads/main", main)) if tip])
         sha = sha or remote
@@ -181,14 +189,3 @@ def _place(repo, identifier, own, sha, release):
         if stuck:
             print(f"[holo2] {identifier}: {left}", file=sys.stderr)
         raise
-
-
-def _release(conn, project_id, ticket_id, identifier, revision, text):
-    with store.transaction(conn):
-        steer_notes.steer(conn, ticket_id, text, getpass.getuser(), hint=True)
-        moved = store.board.move_ticket(conn, project_id, identifier, "ready",
-                                        revision)
-        status = store.read.ticket_by_id(conn, ticket_id).status
-        if status not in CLAIMABLE:
-            raise _StepFailed(f"the ticket is {status}, which no claim takes")
-    return moved
