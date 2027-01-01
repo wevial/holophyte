@@ -56,11 +56,11 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
   if (requeueing && !page.actions) setRequeueing(false);
   const { run } = page.detail;
   const actionOf = (label: string) => (label === PAUSE ? pause : label === ABORT ? abort : action);
-  // A taken Pause or Abort ends the offer of both, which must not hide the other's wait or refusal.
+  // A recorded stop ends the offer of both, but an Abort may still replace a Pause or be retried; a Pause may not replace an Abort.
   const stopping = offered.length === 0 && page.liveRun != null;
   const held: Record<string, boolean> = {
-    [PAUSE]: pause.isPending || (abort.isPending && abortedLive) || (stopping && refusalOf(pause) != null),
-    [ABORT]: abort.isPending || (stopping && (refusalOf(abort) != null || (aborting && (pause.isPending || retrying)))),
+    [PAUSE]: pause.isPending || (abort.isPending && abortedLive),
+    [ABORT]: abort.isPending || (stopping && (refusalOf(abort) != null || retrying || (pause.isPending && page.liveRun?.stop_action === "pause"))),
   };
   const labels = [PAUSE, ABORT, RESUME, REQUEUE].filter((label) => offered.includes(label) || held[label]);
   const confirming = aborting && (labels.includes(ABORT) || refusalOf(abort) != null);
@@ -81,7 +81,7 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
     [ABORT]: () => {
       setReason("");
       setClosing(false);
-      setRetrying(!offered.includes(ABORT));
+      if (abortRefused != null) setRetrying(true);
       setAborting(true);
     },
   };
@@ -108,7 +108,9 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
     const said = close ? `Aborted run ${run.id} and closed ${pr}.` : `Aborted run ${run.id}.`;
     setAbortedLive(page.liveRun != null);
     const result = await post(ABORT, ROUTES[ABORT]!, { run: run.id, close, note: reason.trim() }, said);
-    if (result.ok) setAborting(false);
+    if (!result.ok) return;
+    setAborting(false);
+    setRetrying(false);
   };
   const items: MenuItem[] = labels.map((label) => ({
     label,

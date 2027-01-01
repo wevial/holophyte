@@ -228,12 +228,31 @@ test("Abort confirmed while a Pause waits sends one abort, however often it is c
   expect(daemon.sent).toEqual(["pause", "abort"]);
 });
 
+test("while a Pause waits that a poll already reports, Abort stays in the buttons and the menu and sends one abort", async () => {
+  const daemon = heldDaemon();
+  const { live, poll, stop } = reportedRun();
+  await mount(12, { post: daemon.post, live });
+  await press("Pause");
+  await press("Abort");
+  await press("Keep running", dialog());
+  stop("pause");
+  await poll();
+  expect(labels()).toEqual(["Pausing…", "Abort"]);
+  await press("Abort");
+  await press("Keep running", dialog());
+  await pressMenuItem("Abort");
+  await confirmAbort("wrong ticket");
+  expect(daemon.sent).toEqual(["pause", "abort"]);
+});
+
 const ENDED = "run 12 already ended with outcome failed";
 const SAID = { pause: "Pause requested for run 12.", abort: "Aborted run 12." };
 
 for (const [taken, refused] of [["pause", "abort"], ["abort", "pause"]] as const) {
   const waits = { pause: "Pausing…", abort: "Aborting…" }[refused];
   const line = `${refused === "pause" ? "Pause" : "Abort"} refused: ${ENDED}`;
+  // An Abort can still replace a recorded Pause; a Pause sent after a recorded Abort does nothing.
+  const retryable = refused === "abort" ? ["Abort"] : [];
 
   /** Both sent and the Abort confirm closed; the daemon reports the stop
    *  from the moment it takes `taken`, as `/status` does. */
@@ -263,6 +282,7 @@ for (const [taken, refused] of [["pause", "abort"], ["abort", "pause"]] as const
     expect(refusals()).toEqual([]);
     await daemon.answer(refused, false, ENDED);
     expect(refusals()).toEqual([line]);
+    expect(labels()).toEqual(retryable);
     expect(toast()).toBe(SAID[taken]);
   });
 
@@ -276,6 +296,7 @@ for (const [taken, refused] of [["pause", "abort"], ["abort", "pause"]] as const
     await take();
     expect(toast()).toBe(SAID[taken]);
     expect(refusals()).toEqual([line]);
+    expect(labels()).toEqual(retryable);
   });
 }
 
@@ -381,6 +402,28 @@ test("an Abort refused after a Pause was taken opens its confirm again and sends
   await daemon.answer("abort", true, "requested");
   expect(screen.queryByRole("alertdialog")).toBeNull();
   expect(actionsBox()).toBeNull();
+});
+
+test("an Abort retry opened while a Pause waits outlives the Pause being taken, closed or open, and sends a new abort", async () => {
+  const daemon = heldDaemon();
+  const { live, stop } = reportedRun();
+  await mount(12, { post: daemon.post, live });
+  await press("Pause");
+  await press("Abort");
+  await confirmAbort("wrong ticket");
+  await daemon.answer("abort", false, "the store is busy");
+  await press("Keep running", dialog());
+  await press("Abort");
+  await act(async () => void fireEvent.change(within(dialog()).getByRole("textbox"), { target: { value: "still wrong" } }));
+  stop("pause");
+  await daemon.answer("pause", true, "requested");
+  expect(confirmOpen()).toBe(true);
+  expect((within(dialog()).getByRole("textbox") as HTMLTextAreaElement).value).toBe("still wrong");
+  await press("Keep running", dialog());
+  expect(labels()).toEqual(["Abort"]);
+  await press("Abort");
+  await confirmAbort("still wrong");
+  expect(daemon.sent).toEqual(["pause", "abort", "abort"]);
 });
 
 test("a live run's ⋯ menu offers Pause and Abort before Open ticket, and its Abort opens the same confirm", async () => {
