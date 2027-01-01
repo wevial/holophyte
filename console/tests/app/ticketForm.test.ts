@@ -214,6 +214,37 @@ test("filling blank prose preserves the separator after each Markdown label", ()
   }
 });
 
+test("plain text and one-line code between triple backticks stay on their label's line and read back", () => {
+  for (const value of ["Show notes.\n\n```\nholo notes\n```", "```holo notes``` lists them.\n\n```\nholo notes\n```"]) {
+    for (const [field, label] of [["what", "What"], ["why", "Why"], ["how", "How"]] as const) {
+      const body = composeBody(withField(blankForm(), field, value));
+      expect(body).toBe(composeBody(blankForm()).replace(`**${label}:** \n`, `**${label}:** ${value}\n`));
+      expect(fieldOf(parseBody(body), field)).toBe(value.split("\n")[0]!);
+    }
+  }
+});
+
+test("an unclosed fence on a label's line stays there and leaves the later labels and sections readable", () => {
+  for (const how of ["Read the stored notes.", "Read:\n```ts\nread();\n```", "```ts"]) {
+    const form = parseBody(detailedBody.replace("**What:** ", "**What:** ```ts\n").replace("**How:** Read the stored notes.", `**How:** ${how}`));
+    expect(form.sections.map(section => section.name)).toEqual(parseBody(detailedBody).sections.map(section => section.name));
+    expect(fieldOf(form, "why")).toBe("Operators need context.");
+    expect(fieldOf(form, "how")).toBe(how.split("\n")[0]!);
+  }
+  expect(composeBody(withField(parseBody(detailedBody), "how", "```ts\nread();"))).toContain("**How:** ```ts\nread();");
+});
+
+test("replacing a leading code block with plain text moves the text to the label's line, and back", () => {
+  for (const eol of ["\n", "\r\n"]) {
+    const block = `\`\`\`ts${eol}read();${eol}\`\`\``;
+    const plain = detailedBody.replaceAll("\n", eol);
+    const fenced = plain.replace("**How:** Read the stored notes.", `**How:**${eol}${eol}${block}`);
+    expect(fieldOf(parseBody(fenced), "how")).toBe(block);
+    expect(composeBody(withField(parseBody(fenced), "how", "Read the stored notes."))).toBe(plain);
+    expect(composeBody(withField(parseBody(plain), "how", block))).toBe(fenced);
+  }
+});
+
 test("setting an empty field inserts its absent section in template order", () => {
   const original = parseBody(mockupBody);
   const summary = withField(original, "summary", "");
