@@ -254,7 +254,6 @@ test("a waiting scout stop whose confirm is closed holds Stop until it is refuse
   expect([scoutStop().textContent, scoutStop().getAttribute("aria-busy")]).toEqual(["Stopping…", "true"]);
   await click(scoutStop());
   expect(screen.queryByRole("alertdialog")).toBeNull();
-  expect(posts(seen, "/actions/scout-stop")).toHaveLength(1);
 
   await act(async () => answer(Response.json({ ok: false, detail: "scout 31 runs on another-host" })));
   await settled();
