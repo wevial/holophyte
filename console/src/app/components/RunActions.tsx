@@ -1,5 +1,6 @@
+import { useMutationState, useQueryClient, type Mutation } from "@tanstack/react-query";
 import { useContext, useId, useRef, useState, type ReactNode } from "react";
-import { ROUTES } from "../../lib/actions";
+import { ROUTES, type ActionResult } from "../../lib/actions";
 import { ABORT, RESUME } from "../../lib/attention";
 import { prLabel } from "../../lib/shipped";
 import { useAction } from "../actions";
@@ -20,7 +21,32 @@ const PARKED = new Set(["parked", "on_ci", "ready_to_merge"]);
 
 type Page = Extract<RunPage, { kind: "run" }>;
 
-const refusalOf = ({ data }: ReturnType<typeof useAction>) => (data != null && !data.ok ? data.detail : null);
+type Sent = Parameters<ReturnType<typeof useAction>["mutateAsync"]>[0];
+
+const refusalOf = ({ data }: { data?: ActionResult }) => (data != null && !data.ok ? data.detail : null);
+
+/** The latest `label` request for `run` at `base`, sent through
+ *  `useAction()` but read from the mutation cache, so it is still known
+ *  when the operator leaves the page and returns. */
+function useStopRequest(label: string, base: string, run: number) {
+  const { mutateAsync } = useAction();
+  const cache = useQueryClient().getMutationCache();
+  const predicate = ({ state }: Mutation<any, any, any, any>) => {
+    const sent = state.variables as Sent | undefined;
+    return sent?.label === label && sent.base === base && sent.body.run === run;
+  };
+  const latest = useMutationState({ filters: { predicate } }).at(-1);
+  const reset = () => {
+    for (const each of cache.findAll({ predicate })) if (each.state.status !== "pending") cache.remove(each);
+  };
+  return {
+    isPending: latest?.status === "pending",
+    variables: latest?.variables as Sent | undefined,
+    data: latest?.data as ActionResult | undefined,
+    mutateAsync,
+    reset,
+  };
+}
 
 function labelsOf(page: Page, newest: boolean): string[] {
   const { run } = page.detail;
@@ -33,13 +59,13 @@ function labelsOf(page: Page, newest: boolean): string[] {
 /** Pause, Abort, Resume or Requeue for the Run page's run, as its state
  *  allows, each posted through `useAction()`; Abort first asks for a
  *  reason in a confirm and Requeue for a note in its form. Pause and Abort
- *  each stay drawn until their own request is answered. A refusal reads
- *  under the buttons, or in the open confirm or requeue form. `after`
- *  follows the buttons, then `menu` drawn with the same actions as menu
- *  items. */
+ *  each stay drawn until their own request is answered, even when the page
+ *  is left and opened again meanwhile. A refusal reads under the buttons,
+ *  or in the open confirm or requeue form. `after` follows the buttons,
+ *  then `menu` drawn with the same actions as menu items. */
 export function RunActions({ page, project, after, menu }: { page: Page; project: string; after?: ReactNode; menu: (items: MenuItem[]) => ReactNode }) {
-  const pause = useAction();
-  const abort = useAction();
+  const pause = useStopRequest(PAUSE, page.host.base, page.detail.run.id);
+  const abort = useStopRequest(ABORT, page.host.base, page.detail.run.id);
   const action = useAction();
   const deps = useContext(PollDepsContext);
   const ticket = useTicket(page.base, page.detail.run.ticket, deps);
@@ -47,7 +73,7 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
   const [reason, setReason] = useState("");
   const [closing, setClosing] = useState(false);
   const [retrying, setRetrying] = useState(false);
-  const [abortedLive, setAbortedLive] = useState(false);
+  const [abortedLive, setAbortedLive] = useState(page.liveRun != null);
   const [requeueing, setRequeueing] = useState(false);
   const reasonId = useId();
   const opener = useRef<HTMLButtonElement>(null);
@@ -70,7 +96,8 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
   const blocked = (label: string) => label === PAUSE && abort.isPending && !pause.isPending;
   const pauseRefused = refusalOf(pause) == null ? null : `Pause refused: ${refusalOf(pause)}`;
   const abortRefused = refusalOf(abort) == null ? null : `Abort refused: ${refusalOf(abort)}`;
-  const refusals = [pauseRefused, confirming ? null : abortRefused, requeueing ? null : refusalOf(action)].filter((line) => line != null);
+  const stopRefusals = [pauseRefused, abortRefused].filter((line) => line != null);
+  const refusals = [...(confirming ? [] : stopRefusals), requeueing ? null : refusalOf(action)].filter((line) => line != null);
 
   const post = (label: string, route: string, body: Record<string, unknown>, said: string) =>
     actionOf(label).mutateAsync({ label, base: page.host.base, route, body, said });
@@ -123,7 +150,7 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
 
   return (
     <>
-    {(labels.length > 0 || pauseRefused != null || abortRefused != null) && (
+    {(labels.length > 0 || stopRefusals.length > 0) && (
     <div data-run-actions className="flex shrink-0 flex-col items-end gap-2">
       <div className="flex flex-wrap justify-end gap-2">
         {labels.map((label) => (
@@ -164,16 +191,14 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
           busy={abort.isPending}
           cancelLabel="Keep running"
           confirmVariant="danger-fill"
-          confirmDisabled={reason.trim() === ""}
+          confirmDisabled={reason.trim() === "" || !labels.includes(ABORT)}
           onConfirm={() => void confirmAbort()}
           onCancel={keepRunning}
-          refusal={
-            abortRefused != null && (
-              <p role="alert" className={`mt-3 text-bad ${detailLine}`}>
-                {abortRefused}
-              </p>
-            )
-          }
+          refusal={stopRefusals.map((line) => (
+            <p key={line} role="alert" className={`mt-3 text-bad ${detailLine}`}>
+              {line}
+            </p>
+          ))}
         >
           <p className="m-0 mt-3 font-sans text-[14px] leading-[1.5] text-ink-2">
             {page.stops} stops now. {kept}, and {run.ticket} waits for you to requeue it.

@@ -123,6 +123,15 @@ async function pressMenuItem(name: string) {
   if (screen.queryByRole("menu") != null) await act(async () => void fireEvent.keyDown(document.activeElement!, { key: "Escape" }));
 }
 
+async function navigate(id: number) {
+  await act(async () => {
+    window.location.hash = `#/runs/demo/${id}`;
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
+  for (let round = 0; round < 6; round += 1) await act(settle);
+  expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(`DEMO-${id} title`);
+}
+
 async function confirmAbort(reason: string) {
   await act(async () => void fireEvent.change(within(dialog()).getByRole("textbox"), { target: { value: reason } }));
   await press("Abort run", dialog());
@@ -334,6 +343,90 @@ test("an Abort refused in its open confirm after the run paused is named in the 
   expect(toast()).toBe(SAID.pause);
 });
 
+test("a Pause refused while the sent Abort's confirm is open reads as its own in the confirm, which keeps waiting", async () => {
+  const daemon = heldDaemon();
+  await mount(12, { post: daemon.post });
+  await press("Pause");
+  await press("Abort");
+  await confirmAbort("wrong ticket");
+  await daemon.answer("pause", false, ENDED);
+  expect(within(dialog()).getByRole("alert").textContent).toBe(`Pause refused: ${ENDED}`);
+  expect(within(dialog()).getByRole("button", { name: "Aborting…" }).getAttribute("aria-busy")).toBe("true");
+  await daemon.answer("abort", true, "requested");
+  expect(confirmOpen()).toBe(false);
+  expect(toast()).toBe(SAID.abort);
+  expect(refusals()).toEqual([`Pause refused: ${ENDED}`]);
+});
+
+test("an Abort refused in its open confirm after the run merged stays readable there and cannot be sent again", async () => {
+  const daemon = heldDaemon();
+  const { live, details, poll, end } = reportedRun();
+  await mount(12, { post: daemon.post, live, details });
+  await press("Abort");
+  await confirmAbort("wrong ticket");
+  end("done", "merged");
+  await poll();
+  await daemon.answer("abort", false, "run 12 already ended with outcome merged");
+  expect(within(dialog()).getByRole("alert").textContent).toBe("Abort refused: run 12 already ended with outcome merged");
+  expect(within(dialog()).getByRole("button", { name: "Abort run" }).hasAttribute("disabled")).toBe(true);
+  await press("Abort run", dialog());
+  expect(daemon.sent).toEqual(["abort"]);
+});
+
+test("a refused Abort sent again from its open confirm drops the old refusal and waits for the new answer", async () => {
+  const daemon = heldDaemon();
+  await mount(12, { post: daemon.post });
+  await press("Abort");
+  await confirmAbort("wrong ticket");
+  await daemon.answer("abort", false, "the store is busy");
+  await press("Abort run", dialog());
+  expect(within(dialog()).queryAllByRole("alert").length).toBe(0);
+  expect(within(dialog()).getByRole("button", { name: "Aborting…" }).getAttribute("aria-busy")).toBe("true");
+  expect(daemon.sent).toEqual(["abort", "abort"]);
+});
+
+test("an Abort recorded while the operator is on another run still reads Aborting… beside a disabled Pause on return", async () => {
+  const daemon = heldDaemon();
+  const { live, details, poll, stop } = reportedRun();
+  await mount(12, { post: daemon.post, live, details });
+  await press("Abort");
+  await confirmAbort("wrong ticket");
+  await navigate(13);
+  stop("abort");
+  await poll();
+  await navigate(12);
+  expect(labels()).toEqual(["Pause", "Aborting…"]);
+  expect(button("Pause").hasAttribute("disabled")).toBe(true);
+});
+
+test("a Pause and an Abort still waiting when the operator leaves the run and returns are not sent again, and a later refusal reads as its own", async () => {
+  const daemon = heldDaemon();
+  await mount(12, { post: daemon.post });
+  await press("Pause");
+  await navigate(13);
+  expect(labels()).toEqual(["Pause", "Abort"]);
+  await navigate(12);
+  expect(labels()).toEqual(["Pausing…", "Abort"]);
+  await press("Pausing…");
+  await pressMenuItem("Pause");
+  await press("Abort");
+  await confirmAbort("wrong ticket");
+  await navigate(13);
+  await navigate(12);
+  expect(labels()).toEqual(["Pausing…", "Aborting…"]);
+  await press("Aborting…");
+  await pressMenuItem("Abort");
+  expect(daemon.sent).toEqual(["pause", "abort"]);
+  await daemon.answer("pause", false, "the store is busy");
+  expect(labels()).toEqual(["Pause", "Aborting…"]);
+  expect(button("Pause").hasAttribute("disabled")).toBe(true);
+  expect(refusals()).toEqual(["Pause refused: the store is busy"]);
+  await daemon.answer("abort", false, "the store is busy");
+  await press("Pause");
+  expect(refusals()).toEqual([]);
+  expect(daemon.sent).toEqual(["pause", "abort", "pause"]);
+});
+
 test("an unsent Abort confirm stays while Pause waits, goes once Pause is taken, and does not return when the run is paused", async () => {
   const daemon = heldDaemon();
   const { live, details, poll, stop, end } = reportedRun();
@@ -518,14 +611,6 @@ test("a run parked on its pull request offers Abort alone, whose ticked Close PR
 test("navigating to a cached run closes Abort and requires a fresh reason for that run", async () => {
   const post = fakeFetch({ ok: true, detail: "aborted run 13" });
   await mount(13, { post: post.fetchImpl });
-  const navigate = async (id: number) => {
-    await act(async () => {
-      window.location.hash = `#/runs/demo/${id}`;
-      window.dispatchEvent(new PopStateEvent("popstate"));
-    });
-    for (let round = 0; round < 6; round += 1) await act(settle);
-    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(`DEMO-${id} title`);
-  };
   await navigate(12);
   await press("Abort");
   await act(async () => void fireEvent.change(within(dialog()).getByRole("textbox"), { target: { value: "reason for twelve" } }));
