@@ -197,6 +197,18 @@ def _deps(raw):
     return parts
 
 
+def _bold_keys(body):
+    keys = (BOLD_KEY_RE.match(line.strip()) for line in body.splitlines())
+    kv, label = {m.group(1): _clean(m.group(2)) for m in keys if m}, None
+    for line in COMMENT_RE.sub("", body).splitlines():
+        m = BOLD_KEY_RE.match(line.strip())
+        if m:
+            label = m.group(1)
+        elif label in ("What", "Why", "How") and kv.get(label) == "":
+            kv[label] = _clean(line)
+    return kv
+
+
 class Ticket:
     def __init__(self):
         self.title = ""
@@ -252,11 +264,7 @@ def parse(text):
         _keep(t, cur, "\n".join(buf))
 
     t.summary = _clean(t.sections.get("Summary", ""))
-    kv = {}
-    for ln in t.sections.get("What / Why / How", "").splitlines():
-        m = BOLD_KEY_RE.match(ln.strip())
-        if m:
-            kv[m.group(1)] = _clean(m.group(2))
+    kv = _bold_keys(t.sections.get("What / Why / How", ""))
     t.what, t.why, t.how = kv.get("What", ""), kv.get("Why", ""), kv.get("How", "")
     t.ui_change, t.blast_radius = kv.get("UI change"), kv.get("Blast radius")
     t.reproduce = COMMENT_RE.sub("", t.sections.get("Reproduce", "")).strip()

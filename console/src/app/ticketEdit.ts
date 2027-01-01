@@ -1,4 +1,4 @@
-import { clampEstimate, composeBody, criterionDetails, fieldOf, parseBody, withCriteria, withCriterion, withField, type Evidence, type TicketForm } from "./ticketForm";
+import { clampEstimate, composeBody, criterionDetails, fenceAfter, fieldOf, labelFor, labelText, parseBody, withCriteria, withCriterion, withField, type Evidence, type TicketForm } from "./ticketForm";
 import { headerSpan, readHeader } from "./ticketHeader";
 
 const TITLE = "Title";
@@ -93,16 +93,11 @@ function segments(text: string): Segment[] {
   const found: Segment[] = [{ label: null, start: 0, value: 0, end: text.length }];
   let fence = "";
   for (const line of text.matchAll(/[^\n]+|\n/g)) {
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line[0]);
-    if (marker) {
-      if (!fence) fence = marker[1]!;
-      else if (marker[1]![0] === fence[0] && marker[1]!.length >= fence.length && !marker[2]!.trim()) fence = "";
-      continue;
-    }
     const label = fence ? null : LABEL.exec(line[0]);
+    fence = fenceAfter(fence, text, line.index);
     if (!label) continue;
     found[found.length - 1]!.end = line.index;
-    found.push({ label: label[1]!, start: line.index, value: line.index + label[0].length, end: text.length });
+    found.push({ label: label[1]!, start: line.index, value: labelText(text, line.index + label[0].length), end: text.length });
   }
   return found;
 }
@@ -200,6 +195,7 @@ function withText(text: string, value: string): string {
 function withProse(text: string, loaded: EditFields, edited: EditFields): string {
   const found = segments(text);
   const owned = owners(found);
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
   const restAt = edited.others.findIndex(other => other.index === -1);
   const rest = restAt < 0 ? null : edited.others[restAt]!.text;
   const restChanged = rest !== null && rest !== loaded.others[restAt]?.text;
@@ -208,7 +204,7 @@ function withProse(text: string, loaded: EditFields, edited: EditFields): string
     const field = owned.get(segment);
     if (field) {
       if (loaded[field] === edited[field]) return piece;
-      return text.slice(segment.start, segment.value) + edited[field] + piece.slice(piece.trimEnd().length);
+      return labelFor(text.slice(segment.start, segment.value), edited[field], eol) + edited[field] + piece.slice(piece.trimEnd().length);
     }
     if (!restChanged) return piece;
     const kept = text.slice(segment.start, segment.end - unowned(text, segment).length);

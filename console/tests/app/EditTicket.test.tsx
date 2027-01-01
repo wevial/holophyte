@@ -321,6 +321,23 @@ test("How holds every paragraph up to the next label, and section text under no 
   expect(puts.map(put => (put.body as { body: string }).body)).toEqual([BODY.replace(served, "Read the steers once.")]);
 });
 
+const SERVED_HOW = "**How:** Read the stored steers.\n\n1. Fetch them with the run.\n2. Render each under its turn.";
+const CODE_HOW = "```ts\nreadSteers();\n```\nRender each under its turn.";
+
+test.each([["on the label's line", " "], ["below the label", "\n\n"]])("a How whose code block opens %s loads beside every later section's own text", async (_form, gap) => {
+  const body = BODY.replace(SERVED_HOW, `**How:**${gap}${CODE_HOW}`);
+  await mount("#/tickets/demo/DEMO-2/edit", { ticket: demo2({ body, current: { ...demo2().current!, body } }) });
+  const loaded = { Why: "Operators lose track of what they asked.", How: CODE_HOW, "In scope": "The run page", AC1: SERVED.AC1, AC2, AC3: SERVED.AC3, "Verify commands": "bun --cwd=console test" };
+  for (const [name, value] of Object.entries(loaded)) expect(box(name).value).toBe(value);
+});
+
+test("a How changed to start with a code block saves the block below the label and every other section as served", async () => {
+  await mount("#/tickets/demo/DEMO-2/edit", { save: fakeFetch({ ticket: "DEMO-2", revision: 4 }).fetchImpl });
+  await type("How", CODE_HOW);
+  await pressSave();
+  expect(puts.map(put => (put.body as { body: string }).body)).toEqual([BODY.replace(SERVED_HOW, `**How:**\n\n${CODE_HOW}`)]);
+});
+
 test("a changed custom Project section under Other sections draws the shared field head, not the Project control's", async () => {
   const body = BODY.replace("## Open questions", "## Project\n\nThe orders team owns it.\n\n## Open questions");
   await mount("#/tickets/demo/DEMO-2/edit", { ticket: demo2({ body, current: { ...demo2().current!, body } }) });
