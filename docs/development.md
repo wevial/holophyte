@@ -45,6 +45,10 @@ Each module, one line:
 - `holophyte/cli/store_verbs.py` — the operator verbs that write the store:
   `--requeue`, `--approve`, `--babysit`, `--repoint`, `--close`, `--abort`
   and the rest.
+- `holophyte/cli/take_branch.py` — `take_branch()`, `--take-branch`: checks the
+  ticket, the source branch and its pull request, then creates the ticket's own
+  branch and worktree at the source commit, records the implementer's hint and
+  moves the ticket to ready, undoing the earlier steps when one fails.
 - `holophyte/cli/board_verbs.py` — the modes on the built board: `--sweep
   [--act]`, `--board-diff`, `--board-import`, `--move`, `--cancel`, and
   `require_board()`.

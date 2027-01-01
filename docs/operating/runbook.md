@@ -145,6 +145,55 @@ one already approved (its release is in flight; `--requeue` it instead),
 or a malformed sha, naming it, and writes nothing then. Never re-point
 with raw SQL on `runs.candidateSha` now that this verb exists.
 
+### Work on a ticket already sits on a branch
+
+```
+# the ticket is in backlog, and BRANCH is committed: not half-saved in a worktree
+holo take HOLO-n BRANCH "what is done, and what is left"
+# the same, without the short form
+python3 factory.py PROJECT --take-branch HOLO-n BRANCH \
+    --note "what is done, and what is left"
+```
+
+On a native board, `holo take` hands the factory work that was started
+elsewhere, by hand or by another agent. It creates the ticket's own branch
+and worktree at `BRANCH`'s commit, tells the next implementer turn the
+branch, the commit and your note, and moves the ticket to ready. The next
+claim merges a moved-on `main` in, continues from those commits and reviews
+the whole result as any other run. `BRANCH` is kept as it was: nothing is
+committed or pushed to it, so delete it yourself once the ticket has merged.
+A branch that only `origin` holds is fetched first.
+
+Do not change the ticket's title between the take and its next claim: the
+branch name comes from the title, so a retitled ticket looks for another
+branch and starts from `main`.
+
+It refuses, naming what is in the way, and changes nothing:
+
+- a ticket not in backlog, with a live, parked or paused run, or whose own
+  branch or worktree already exists (a claim continues that one; `--requeue`
+  or `--move` is the verb);
+- a branch that does not exist, holds no commit beyond `main`, shares no
+  history with it, or differs between the checkout and `origin`: push or
+  pull until both agree;
+- a branch checked out in a worktree with uncommitted changes: commit or
+  discard them there first;
+- the head of an open pull request, which it names, or GitHub that cannot
+  be read.
+
+A step that fails later, such as an incomplete ticket refused its move to
+ready, removes the branch, the worktree and the hint again. If undoing it
+also fails, the message names the branch and the worktree that need you. A
+ticket the loop would still skip after the move is refused the same way,
+naming its status: clear a `needs_spec` park with `--move HOLO-n ready`,
+which re-checks it, or requeue a failed one, with the project held
+(`holo hold`) so that no claim starts it from `main`; then move it back to
+backlog and take the branch again.
+
+The hint goes to the turn that implements the ticket. A bug ticket with a
+`## Reproduce` section first gets a turn that writes its failing test, and
+that turn starts from the same commits but does not read the hint.
+
 ### The supervisor ended a run that was fine
 
 Read the run's round findings and the sweep's reason in the store with
