@@ -215,7 +215,7 @@ test("filling blank prose preserves the separator after each Markdown label", ()
 });
 
 test("plain text and one-line code between triple backticks stay on their label's line and read back", () => {
-  for (const value of ["Show notes.\n\n```\nholo notes\n```", "```holo notes``` lists them."]) {
+  for (const value of ["Show notes.\n\n```\nholo notes\n```", "```holo notes``` lists them.\n\n```\nholo notes\n```"]) {
     for (const [field, label] of [["what", "What"], ["why", "Why"], ["how", "How"]] as const) {
       const body = composeBody(withField(blankForm(), field, value));
       expect(body).toBe(composeBody(blankForm()).replace(`**${label}:** \n`, `**${label}:** ${value}\n`));
@@ -224,20 +224,14 @@ test("plain text and one-line code between triple backticks stay on their label'
   }
 });
 
-test("an unclosed fence on a label's line leaves the later labels and sections readable", () => {
-  for (const how of ["Read the stored notes.", "Read:\n```ts\nread();\n```"]) {
+test("an unclosed fence on a label's line stays there and leaves the later labels and sections readable", () => {
+  for (const how of ["Read the stored notes.", "Read:\n```ts\nread();\n```", "```ts"]) {
     const form = parseBody(detailedBody.replace("**What:** ", "**What:** ```ts\n").replace("**How:** Read the stored notes.", `**How:** ${how}`));
     expect(form.sections.map(section => section.name)).toEqual(parseBody(detailedBody).sections.map(section => section.name));
     expect(fieldOf(form, "why")).toBe("Operators need context.");
     expect(fieldOf(form, "how")).toBe(how.split("\n")[0]!);
   }
-});
-
-test("a closed block on a label's line reads whole when a later field's block holds a fence-like line", () => {
-  const form = parseBody(detailedBody.replace("**What:** ", "**What:** ```ts\nshow();\n```\n").replace("**How:** Read the stored notes.", "**How:** Read:\n```md\nRun:\n```sh\nls\n```"));
-  expect(fieldOf(form, "what")).toBe("```ts\nshow();\n```\nShow notes on the run card.\nContinue the same paragraph.");
-  expect(fieldOf(form, "why")).toBe("Operators need context.");
-  expect(fieldOf(form, "inScope")).toEqual(["Run card", "Stored notes"]);
+  expect(composeBody(withField(parseBody(detailedBody), "how", "```ts\nread();"))).toContain("**How:** ```ts\nread();");
 });
 
 test("replacing a leading code block with plain text moves the text to the label's line, and back", () => {

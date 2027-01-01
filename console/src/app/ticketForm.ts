@@ -43,7 +43,7 @@ function withoutComments(text: string): string {
 
 const fenceMark = "(?:\x60{3,}(?![^\\r\\n]*\x60)|~{3,})";
 const proseLabel = "\\*\\*(?:What|Why|How):\\*\\*[ \\t]*";
-const fieldStart = new RegExp(`^(?:${proseLabel}|## )`);
+const fieldStart = new RegExp(`^(?:${proseLabel}|## )`, "m");
 const fenceOpening = new RegExp(`^(?: {0,3}|${proseLabel})(${fenceMark})`);
 const blockBelow = new RegExp(`(?:[ \\t]*\\r?\\n)+(?= {0,3}${fenceMark})|[ \\t]*`, "y");
 
@@ -53,28 +53,18 @@ function nextFence(fence: string, line: string): string {
   return closing?.startsWith(fence) ? "" : fence;
 }
 
-/** Whether `text` closes `fence`. An opening fence inside an open block, past
- *  a label or heading, starts another field's block: `fence` was never closed. */
 function closes(fence: string, text: string): boolean {
-  let open = fence;
-  let crossed = false;
-  for (const row of text.split("\n")) {
-    const next = nextFence(open, row);
-    crossed = next === open && (crossed || fieldStart.test(row));
-    if (open && crossed && nextFence("", row).startsWith(open)) return false;
-    open = next;
-  }
-  return !open;
+  return text.split("\n").some(row => !nextFence(fence, row));
 }
 
 /** The fence open after the line of `text` at `start`, given the one open
  *  before it. A fence on a What, Why or How label's own line opens only when
- *  its section closes it. */
+ *  it closes before the next such label or heading. */
 export function fenceAfter(fence: string, text: string, start: number): string {
   const line = text.slice(start).split("\n", 1)[0];
   const next = nextFence(fence, line);
   if (fence || !next || !line.startsWith("**")) return next;
-  return closes(next, text.slice(start + line.length + 1).split(sectionStart)[0]) ? next : "";
+  return closes(next, text.slice(start + line.length + 1).split(fieldStart)[0]) ? next : "";
 }
 
 /** Where a label's text starts, `at` being just past the label: at the code
@@ -88,9 +78,8 @@ export function labelText(text: string, at: number): number {
  *  closed code block starts on its own line, other text on the label's. */
 export function labelFor(label: string, value: string, eol: string): string {
   const [first, ...rows] = value.split("\n");
-  let fence = first.startsWith("**") ? "" : nextFence("", first);
-  const block = !!fence && rows.some(row => !(fence = nextFence(fence, row)));
-  return block ? label.trimEnd() + eol + eol : label.replace(/\s*\n$/, " ");
+  const fence = nextFence("", first);
+  return fence && closes(fence, rows.join("\n")) ? label.trimEnd() + eol + eol : label.replace(/\s*\n$/, " ");
 }
 
 function visibleSource(text: string) {
@@ -172,7 +161,6 @@ const order = [
   "Summary", "What / Why / How", "Reproduce", "Mock-up", "In scope", "Out of scope", "Acceptance criteria",
   "Verify command(s)", "Contract checks", "Evidence", "Implementation notes", "Story", "Estimate & dependencies", "Open questions",
 ];
-const sectionStart = new RegExp(`^## (?:${order.map(name => name.replace(/[()]/g, "\\$&")).join("|")})[ \\t]*\\r?$`, "m");
 const labels = { what: "What", why: "Why", how: "How" };
 const scopePattern = /^- (.*)$/;
 const mockupLinkPattern = /^https?:\/\/\S+[ \t]*$/;
@@ -201,7 +189,7 @@ function paragraph(text: string, field: keyof typeof labels): Span | undefined {
     last = line;
   }
   const end = Math.max(start, last.contentEnd);
-  return { start, end, after: last.end - last.eol.length, value: visibleSource(text.slice(start, end)).visible.trimEnd() };
+  return { start, end, after: last.end - last.eol.length, value: withoutComments(text.slice(start, end)).trimEnd() };
 }
 
 function matching(text: string, pattern: RegExp): Line[] {

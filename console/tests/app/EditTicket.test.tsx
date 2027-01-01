@@ -327,7 +327,7 @@ const CODE_HOW = "```ts\nreadSteers();\n```\nRender each under its turn.";
 test.each([["on the label's line", " "], ["below the label", "\n\n"]])("a How whose code block opens %s loads beside every later section's own text", async (_form, gap) => {
   const body = BODY.replace(SERVED_HOW, `**How:**${gap}${CODE_HOW}`);
   await mount("#/tickets/demo/DEMO-2/edit", { ticket: demo2({ body, current: { ...demo2().current!, body } }) });
-  const loaded = { How: CODE_HOW, "In scope": "The run page", AC1: SERVED.AC1, AC2, AC3: SERVED.AC3, "Verify commands": "bun --cwd=console test" };
+  const loaded = { Why: "Operators lose track of what they asked.", How: CODE_HOW, "In scope": "The run page", AC1: SERVED.AC1, AC2, AC3: SERVED.AC3, "Verify commands": "bun --cwd=console test" };
   for (const [name, value] of Object.entries(loaded)) expect(box(name).value).toBe(value);
 });
 
