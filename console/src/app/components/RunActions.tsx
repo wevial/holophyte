@@ -46,6 +46,8 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
   const [aborting, setAborting] = useState(false);
   const [reason, setReason] = useState("");
   const [closing, setClosing] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [abortedLive, setAbortedLive] = useState(false);
   const [requeueing, setRequeueing] = useState(false);
   const reasonId = useId();
   const opener = useRef<HTMLButtonElement>(null);
@@ -54,20 +56,21 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
   if (requeueing && !page.actions) setRequeueing(false);
   const { run } = page.detail;
   const actionOf = (label: string) => (label === PAUSE ? pause : label === ABORT ? abort : action);
-  // A taken Pause or Abort ends the offer of both, which must not hide the other's wait, refusal or open confirm.
+  // A taken Pause or Abort ends the offer of both, which must not hide the other's wait or refusal.
   const stopping = offered.length === 0 && page.liveRun != null;
   const held: Record<string, boolean> = {
-    [PAUSE]: pause.isPending || (stopping && refusalOf(pause) != null),
-    [ABORT]: abort.isPending || (stopping && (aborting || refusalOf(abort) != null)),
+    [PAUSE]: pause.isPending || (abort.isPending && abortedLive) || (stopping && refusalOf(pause) != null),
+    [ABORT]: abort.isPending || (stopping && (refusalOf(abort) != null || (aborting && (pause.isPending || retrying)))),
   };
   const labels = [PAUSE, ABORT, RESUME, REQUEUE].filter((label) => offered.includes(label) || held[label]);
+  const confirming = aborting && (labels.includes(ABORT) || refusalOf(abort) != null);
+  // A run being parked leaves the live list before its detail says so; that gap only hides the confirm.
+  if (aborting && !confirming && (offered.length > 0 || page.liveRun != null)) setAborting(false);
   const busy = (label: string) => actionOf(label).isPending && actionOf(label).variables?.label === label;
   const blocked = (label: string) => label === PAUSE && abort.isPending && !pause.isPending;
-  const refusals = [
-    refusalOf(pause) != null && `Pause refused: ${refusalOf(pause)}`,
-    refusalOf(abort) != null && !aborting && `Abort refused: ${refusalOf(abort)}`,
-    refusalOf(action),
-  ].filter((line) => typeof line === "string");
+  const pauseRefused = refusalOf(pause) == null ? null : `Pause refused: ${refusalOf(pause)}`;
+  const abortRefused = refusalOf(abort) == null ? null : `Abort refused: ${refusalOf(abort)}`;
+  const refusals = [pauseRefused, confirming ? null : abortRefused, requeueing ? null : refusalOf(action)].filter((line) => line != null);
 
   const post = (label: string, route: string, body: Record<string, unknown>, said: string) =>
     actionOf(label).mutateAsync({ label, base: page.host.base, route, body, said });
@@ -78,6 +81,7 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
     [ABORT]: () => {
       setReason("");
       setClosing(false);
+      setRetrying(!offered.includes(ABORT));
       setAborting(true);
     },
   };
@@ -102,6 +106,7 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
   const close = pr != null && closing;
   const confirmAbort = async () => {
     const said = close ? `Aborted run ${run.id} and closed ${pr}.` : `Aborted run ${run.id}.`;
+    setAbortedLive(page.liveRun != null);
     const result = await post(ABORT, ROUTES[ABORT]!, { run: run.id, close, note: reason.trim() }, said);
     if (result.ok) setAborting(false);
   };
@@ -116,7 +121,7 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
 
   return (
     <>
-    {labels.length > 0 && (
+    {(labels.length > 0 || pauseRefused != null || abortRefused != null) && (
     <div data-run-actions className="flex shrink-0 flex-col items-end gap-2">
       <div className="flex flex-wrap justify-end gap-2">
         {labels.map((label) => (
@@ -134,7 +139,7 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
           </Btn>
         ))}
       </div>
-      {requeueing && (
+      {requeueing && labels.length > 0 && (
         <RequeueForm
           ticket={run.ticket}
           busy={busy(REQUEUE)}
@@ -143,12 +148,12 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
           onCancel={closeRequeue}
         />
       )}
-      {!requeueing && refusals.map((line) => (
+      {refusals.map((line) => (
         <p key={line} role="status" data-action-detail className={`m-0 text-bad ${detailLine}`}>
           {line}
         </p>
       ))}
-      {aborting && (
+      {confirming && (
         <ConfirmDialog
           label={`Abort · ${project}`}
           heading={`Abort run ${run.id}?`}
@@ -161,9 +166,9 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
           onConfirm={() => void confirmAbort()}
           onCancel={keepRunning}
           refusal={
-            refusalOf(abort) != null && (
+            abortRefused != null && (
               <p role="alert" className={`mt-3 text-bad ${detailLine}`}>
-                {refusalOf(abort)}
+                {abortRefused}
               </p>
             )
           }
