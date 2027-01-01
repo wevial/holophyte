@@ -167,6 +167,15 @@ class TakeBranchTests(LoopFixture):
             "SELECT boardColumn FROM tickets WHERE projectId = ?",
             (self.project_id,)).fetchall(), [("ready",)])
 
+    def test_a_key_only_another_board_holds_is_refused(self):
+        other = store.tickets.ensure_project(self.conn, "other-team",
+                                             self.target.parent / "other")
+        self.assertEqual(store.board.file_ticket(
+            self.conn, other, "NAT", VALID_BODY, column="backlog"), "NAT-1")
+        self.branch()
+        self.assert_refused("NAT-1: no such ticket on the configured board",
+                            self.board.team)
+
     def test_the_next_claim_starts_there_and_its_prompt_carries_the_note(self):
         self.backlog()
         sha = self.branch()

@@ -15,7 +15,6 @@ from holophyte.cli.operator import (
     _origin_tip,
     _step,
     _StepFailed,
-    _ticket_by_identifier,
     _undo,
 )
 from holophyte.loop.claim import claimed_run
@@ -70,11 +69,16 @@ def take_branch(target, identifier, branch, note):
 
 
 def _ticket(target, conn, identifier):
+    team = board_for(target).team
     own = conn.execute(
         "SELECT t.id FROM tickets t JOIN projects p ON p.id = t.projectId"
         " WHERE t.linearIdentifier = ? AND p.linearTeamId = ?",
-        (identifier, board_for(target).team)).fetchone()
-    return own[0] if own else _ticket_by_identifier(target, conn, identifier)
+        (identifier, team)).fetchone()
+    if own is None:
+        raise SystemExit(f"[holo2] {identifier}: no such ticket on the"
+                         f" configured board {team} in {target.store_path};"
+                         " nothing changed")
+    return own[0]
 
 
 def _reason(refused):
