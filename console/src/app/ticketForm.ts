@@ -36,7 +36,8 @@ export interface TicketForm {
 }
 interface Line { start: number; end: number; contentEnd: number; text: string; eol: string; suffix: string; fenced: boolean }
 
-const commentPattern = /<!--(?!`)[\s\S]*?-->/g;
+const commentPattern = /<!--[\s\S]*?-->/g;
+const codeSpan = /(?<![\\`])(?<ticks>`+)(?!`)[^\r\n]*?(?<!`)\k<ticks>(?!`)/g;
 function withoutComments(text: string): string {
   return text.replace(commentPattern, "");
 }
@@ -71,7 +72,7 @@ function closes(fence: string, text: string, end: number): boolean {
 /** The fence open after the line of `text` at `start`, given the one open
  *  before it. A fence on a What, Why or How label's own line opens only when
  *  a later line closes it. */
-export function fenceAfter(fence: string, text: string, start: number): string {
+function fenceAfter(fence: string, text: string, start: number): string {
   const line = text.slice(start).split("\n", 1)[0];
   const next = nextFence(fence, line);
   if (fence || !next || fenceLine.test(line)) return next;
@@ -81,7 +82,7 @@ export function fenceAfter(fence: string, text: string, start: number): string {
 /** Where a label's text starts, `at` being just past the label: at the code
  *  block below it, or else on the label's line. One blank separates a label
  *  from a fence on its line; any more are the fence's indentation. */
-export function labelText(text: string, at: number): number {
+function labelText(text: string, at: number): number {
   textStart.lastIndex = at;
   return at + textStart.exec(text)![0].length;
 }
@@ -95,25 +96,35 @@ export function labelFor(label: string, value: string, eol: string): string {
   return block ? label.trimEnd() + eol + eol : label.replace(/\s*\n$/, " ");
 }
 
+/** `text` without its comments, a comment mark shown as code left in place. */
 function visibleSource(text: string) {
   let visible = "";
   const offsets: number[] = [];
   const comments: string[] = [];
   let start = 0;
   let fence = "";
+  const keep = (end: number) => {
+    visible += text.slice(start, end);
+    for (; start < end; start++) offsets.push(start);
+  };
   const markers = /^ {0,3}(?:`{3,}|~{3,})[^\r\n]*/gm;
-  const tokens = new RegExp(`${fenceOpening.source}[^\\r\\n]*|${commentPattern.source}`, "gm");
+  const tokens = new RegExp(`${fenceOpening.source}[^\\r\\n]*|${commentPattern.source}|${codeSpan.source}`, "gm");
   while (start < text.length) {
     const pattern = fence ? markers : tokens;
     pattern.lastIndex = start;
     const match = pattern.exec(text);
-    const comment = match && match[0].startsWith("<!--");
-    if (comment) comments.push(match[0]);
-    const end = match ? match.index + (comment ? 0 : match[0].length) : text.length;
-    visible += text.slice(start, end);
-    for (let i = start; i < end; i++) offsets.push(i);
-    if (match && !comment) fence = fenceAfter(fence, text, match.index);
-    start = match ? match.index + match[0].length : text.length;
+    if (!match) keep(text.length);
+    else if (fence || match[1]) {
+      keep(match.index + match[0].length);
+      fence = fenceAfter(fence, text, match.index);
+    } else {
+      for (const comment of match[0].matchAll(commentPattern)) {
+        keep(match.index + comment.index);
+        comments.push(comment[0]);
+        start += comment[0].length;
+      }
+      keep(match.index + match[0].length);
+    }
   }
   offsets.push(text.length);
   return { visible, offsets, comments };
@@ -122,7 +133,7 @@ function visibleSource(text: string) {
 /** Whether `text` holds a comment outside its code blocks. */
 export function commented(text: string): boolean {
   const rows = lines(text);
-  return visibleSource(text).comments.length > 0 || rows.some((line, i) => !line.fenced && !rows[i + 1]?.fenced && /<!--(?!`)/.test(line.text));
+  return visibleSource(text).comments.length > 0 || rows.some((line, i) => !line.fenced && !rows[i + 1]?.fenced && line.text.replace(codeSpan, "").includes("<!--"));
 }
 
 function lines(text: string): Line[] {
@@ -181,6 +192,30 @@ const order = [
   "Verify command(s)", "Contract checks", "Evidence", "Implementation notes", "Story", "Estimate & dependencies", "Open questions",
 ];
 const labels = { what: "What", why: "Why", how: "How" };
+export type Segment = { label: string | null; start: number; value: number; end: number };
+
+/** `label` as `rows` spell it: in bold, with the blank inside the bold or, for
+ *  What, Why and How, plain, each only when none before it is there. */
+function spelled(rows: Line[], label: string): RegExp {
+  const plain = Object.values(labels).includes(label) ? [`${label}:`] : [];
+  const spellings = [`\\*\\*${label}:\\*\\*`, `\\*\\*${label}:[ \\t]+\\*\\*`, ...plain].map(source => new RegExp(`^${source}`));
+  return spellings.find(spelling => rows.some(row => !row.fenced && spelling.test(row.text))) ?? spellings[0];
+}
+
+/** What / Why / How's `text` cut at each label line outside a fence: a
+ *  label's text runs to the next label, so it may hold several paragraphs. */
+export function segments(text: string): Segment[] {
+  const found: Segment[] = [{ label: null, start: 0, value: 0, end: text.length }];
+  const rows = lines(text);
+  const spellings = [...Object.values(labels), "UI change", "Blast radius"].map(label => [label, spelled(rows, label)] as const);
+  for (const row of rows) {
+    const [label, spelling] = (!row.fenced && spellings.find(([, spelling]) => spelling.test(row.text))) || [];
+    if (!label || !spelling) continue;
+    found[found.length - 1].end = row.start;
+    found.push({ label, start: row.start, value: labelText(text, row.start + spelling.exec(row.text)![0].length), end: text.length });
+  }
+  return found;
+}
 const scopePattern = /^- (.*)$/;
 const mockupLinkPattern = /^https?:\/\/\S+[ \t]*$/;
 const mockupApprovalPattern = /^Approved \d{4}-\d{2}-\d{2}:.*$/;
@@ -193,18 +228,19 @@ const htmlParagraphBoundary = /^ {0,3}<(?:\?|![A-Z]|!\[CDATA\[|(?:script|pre|sty
 
 function paragraph(text: string, field: keyof typeof labels): Span | undefined {
   const rows = lines(text);
-  const index = rows.findIndex(line => !line.fenced && line.text.startsWith(`**${labels[field]}:**`));
+  const spelling = spelled(rows, labels[field]);
+  const index = rows.findIndex(line => !line.fenced && spelling.test(line.text));
   if (index < 0) return;
   const first = rows[index];
   const source = visibleSource(text.slice(first.start, first.end - first.eol.length));
-  const own = labelText(source.visible, `**${labels[field]}:**`.length);
+  const own = labelText(source.visible, spelling.exec(source.visible)![0].length);
   const start = own < source.visible.length ? first.start + source.offsets[own] : labelText(text, first.start + source.offsets[own]);
   let at = rows.findLastIndex(line => line.start <= start);
   while (rows[at + 1]?.fenced) at++;
   let last = rows[at];
   for (const line of rows.slice(at + 1)) {
     if (htmlParagraphBoundary.test(line.text)) break;
-    if (!line.text.trim() || /^(\*\*[^*\r\n]+:\*\*| {0,3}(?:>|#{1,6}(?:[ \t]|$)|[-+*][ \t]+|1[.)][ \t]+|(?:-[ \t]*){3,}$|(?:\*[ \t]*){3,}$|(?:_[ \t]*){3,}$|`{3,}|~{3,}))/.test(line.text)) break;
+    if (!line.text.trim() || /^(\*\*[^*\r\n]+:[ \t]*\*\*| {0,3}(?:>|#{1,6}(?:[ \t]|$)|[-+*][ \t]+|1[.)][ \t]+|(?:-[ \t]*){3,}$|(?:\*[ \t]*){3,}$|(?:_[ \t]*){3,}$|`{3,}|~{3,}))/.test(line.text)) break;
     last = line;
   }
   const end = Math.max(start, last.contentEnd);
@@ -323,7 +359,7 @@ export function fieldOf<K extends Field>(form: TicketForm, field: K): Fields[K] 
   if (field === "title") value = matching(text, /^# /)[0]?.text.slice(2) ?? "";
   else if (field === "summary" || field === "notes" || field === "openQuestions") value = visibleSource(text).visible.trim();
   else if (field === "what" || field === "why" || field === "how") value = paragraph(text, field)?.value ?? "";
-  else if (field === "uiChange") value = (matching(text, /^\*\*UI change:\*\* (major|minor)[ \t]*$/)[0]?.text.match(/(major|minor)/)?.[1] as Fields["uiChange"]) ?? null;
+  else if (field === "uiChange") value = (matching(text, /^\*\*UI change:(?:\*\* |[ \t]+\*\*[ \t]*)(major|minor)[ \t]*$/)[0]?.text.match(/(major|minor)/)?.[1] as Fields["uiChange"]) ?? null;
   else if (field === "mockupLink") value = matching(text, mockupLinkPattern)[0]?.text.trim() ?? "";
   else if (field === "mockupApproval") value = matching(text, mockupApprovalPattern)[0]?.text ?? "";
   else if (field in itemPatterns) {
@@ -360,7 +396,7 @@ function replaceItems(text: string, field: keyof typeof itemPatterns, value: str
   const replacement = value.map(item => prefix + item).join(eol);
   if (!rows.length) return replacement ? eol + replacement + eol + text : text;
   for (const row of rows.slice().reverse()) {
-    text = text.slice(0, row.start) + (row === rows[0] ? replacement : "") + (text.slice(row.start, row.contentEnd).match(commentPattern) ?? []).join("") + row.suffix + (row.suffix || (row === rows[0] && replacement) ? row.eol : "") + text.slice(row.end);
+    text = text.slice(0, row.start) + (row === rows[0] ? replacement : "") + visibleSource(text.slice(row.start, row.contentEnd)).comments.join("") + row.suffix + (row.suffix || (row === rows[0] && replacement) ? row.eol : "") + text.slice(row.end);
   }
   return text;
 }
@@ -379,7 +415,7 @@ function editText(text: string, field: SectionField, value: Fields[Field], eol: 
     return labelFor(text.slice(0, span.start), String(value), eol) + splice(text.slice(span.start), 0, span.end - span.start, String(value));
   }
   if (field === "uiChange") {
-    const pattern = /^\*\*UI change:\*\*.*$/;
+    const pattern = /^\*\*UI change:[ \t]*\*\*.*$/;
     const how = paragraph(text, "how");
     if (value !== null && how && !matching(text, pattern).length) {
       const after = how.after ?? how.end;

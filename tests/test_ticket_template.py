@@ -275,12 +275,53 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(tt.validate(t), [])
         self.assertTrue(t.why.startswith("Ops needs orders"))
 
+    def test_text_around_a_comment_reads_as_it_does_without_the_block_rules(self):
+        for line in ("<!-- 1 < 2 -->## Example", "##<!-- 1 < 2 --> Example",
+                     "<!-- 1 < 2 --># Example", "<!--\n1 < 2\n-->## Example"):
+            with self.subTest(line=line):
+                t = tt.parse(FILLED.replace("\n## What", f"\n{line}\n\n## What"))
+                self.assertEqual(tt.validate(t), [])
+                self.assertEqual(t.order, tt.parse(FILLED).order)
+
+    def test_only_the_opening_character_closes_a_code_block(self):
+        for fence, other in (("~~~", "```"), ("```", "~~~")):
+            with self.subTest(fence=fence):
+                block = (f"{fence}markdown\n{fence}{other}\n## Example\n"
+                         f"**How:** Example.\n{fence}{fence[0]}")
+                text = FILLED.replace("**What:** ", f"**What:**\n\n{block}\n\n")
+                self.assertEqual(tt.validate(tt.parse(text)), [])
+                self.assertTrue(tt.parse(text).how.startswith("Reuse the orders"))
+
+    def test_sample_label_in_a_closed_block_does_not_fill_a_missing_how(self):
+        how = next(line for line in FILLED.splitlines()
+                   if line.startswith("**How:**"))
+        for block in ("```md\n**How:** Example instruction.\n```",
+                      "````md\n**How:** Example.\n```sh\nls\n```\n````"):
+            with self.subTest(block=block):
+                self.assert_problems_contain(
+                    FILLED.replace(how, "").replace(
+                        "**What:** ", f"**What:**\n\n{block}\n\n"),
+                    "'**How:**' line missing")
+
+    def test_fence_marks_shown_in_prose_keep_reproduce(self):
+        for mark, block in (("~~~", "~~~\nholo run\n~~~"),
+                            ("```", "```sh\nholo run\n```"),
+                            ("```", "```\nholo run\n```")):
+            for end in (".", ""):
+                with self.subTest(mark=mark, block=block, end=end):
+                    t = tt.parse(FILLED.replace(
+                        "## In scope", f"Show the delimiter {mark}{end}\n\n"
+                        f"## Reproduce\n\n{block}\n\n## In scope"))
+                    self.assertEqual(t.reproduce, block)
+                    self.assertEqual(tt.validate(t), [])
+
     def test_label_with_nothing_before_the_next_label_or_section_is_missing(self):
         for label in ("What", "Why", "How"):
             line = next(line for line in FILLED.splitlines()
                         if line.startswith(f"**{label}:**"))
             for empty in ("**%s:**", "**%s:**\n\n<!-- the text\ngoes here -->",
-                          "**%s:**\n\n<!-- such as\n**%s:** An example.\n-->"):
+                          "**%s:**\n\n<!-- such as\n**%s:** An example.\n-->",
+                          "**%s:**\n\n<!-- such as\n\n## Reproduce\n\nRun it.\n-->"):
                 with self.subTest(label=label, empty=empty):
                     self.assert_problems_contain(
                         FILLED.replace(line, empty.replace("%s", label)),

@@ -365,6 +365,15 @@ test("closed comments end at the first closing marker in prose but remain litera
   expect(fieldOf(form, "verify")).toEqual(["printf 'start'<!-- hidden", "still hidden -->", "printf 'done'"]);
 });
 
+test("a comment that starts with a command in backticks is hidden, and replacing its field keeps it", () => {
+  const comment = "<!--`holo notes` lists them -->";
+  const body = detailedBody.replace("Read the stored notes.", `Read the stored notes. ${comment}`);
+  expect(fieldOf(parseBody(body), "how")).toBe("Read the stored notes.");
+  const edited = composeBody(withField(parseBody(body), "how", "Read the record."));
+  expect(edited).toContain("Read the record.");
+  expect(edited).toContain(comment);
+});
+
 test("a comment between a field label and its value survives a visible-text edit", () => {
   const form = parseBody(labeledCommentBody);
   expect(fieldOf(form, "how")).toBe("Read the record.");

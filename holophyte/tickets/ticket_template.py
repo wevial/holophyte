@@ -82,12 +82,16 @@ PLACEHOLDER_RE = re.compile(r"\{\{[^{}]*\}\}|<[^<>\n\s][^<>\n]*>")
 MD_LINK_RE = re.compile(r"\[([^\[\]\n]*)\]\((?:<[^<>\n]*>|[^()\s]*)\)")
 COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 FENCE_RE = re.compile(r"^```([^\n]*)$")
-HIDDEN_RE = re.compile(
-    r"""(?<!`)<!--(?:(?!^\#\#\s).)*?-->
-    |^(?:[ ]{0,3}|[ \t]*(?:\*\*)?(?:What|Why|How):[ \t*]*
-        |(?P<inset>(?![ \t]*>)(?:[^\n`]*[ \t])?(?=[`~]+\S*$)))
-    (?P<fence>`{3,}(?![^\n]*`)|~{3,}(?!~))[ \t]*[\w+-]*(?P<code>[^\n]*\n)(?:[^\n]*\n)*?
-    (?(inset)[ \t]*|[ ]{0,3})(?P=fence)[`~]*[ \t]*$""", re.M | re.S | re.X)
+LANDMARKS = {"What / Why / How", "How", "In scope"}
+TOKEN_RE = re.compile(
+    r"""^(?:[ ]{0,3}|[ \t]*(?:\*\*)?(?:What|Why|How):[ \t*]*)(?:(?P<comment><!--.*?-->)
+      |(?P<fence>(?P<mark>[`~])(?P=mark){2,})(?!(?<=`)[^\n]*`)[ \t]*[\w+-]*
+       (?P<code>(?:[^\n]*\n)+?[ ]{0,3}(?P=fence)(?P=mark)*[ \t]*$)?)
+    |(?P<inline><!--(?:(?!\n[ \t]*\n).)*?-->)|(?:^\#\#[ \t]+In\ scope[ \t]*$.*
+      |(?<![\\`])(?P<span>`+)(?!`)[^\n]*?(?<!`)(?P=span)(?!`)
+      |(?<=[^\s>][ \t])(?P<run>`{3,}|~{3,})[\w+-]*[ \t]*\n
+       (?:(?!\#\#[ \t]+In\ scope|[ \t]*(?:```|~~~))[^\n]*\n)*?[ \t]*(?P=run)[ \t]*$
+      )(?P<plain>)""", re.M | re.S | re.X)
 # Literal only: no regex, no shell.
 CONTRACT_RE = re.compile(r"^(\S+?):\s*(.*)$")
 OPEN_QUESTIONS_NONE = ("- None", "* None", "+ None")
@@ -209,35 +213,26 @@ def _names(text):
                    if (m := BOLD_KEY_RE.match(ln.strip()) or H2_RE.match(ln)))
 
 
-def _visible(text, required, hide="code"):
-    text, shown, at = "\n".join(text.splitlines()), "", 0
+def _visible(lines, hide="code"):
+    text, shown, at = "\n".join(lines), "", 0
     names = _names(text)
-    while m := HIDDEN_RE.search(text, at):
-        if "In scope" in required & set(_names(text[at:m.start()])):
-            break
-        start, end = m.start(hide) if m["fence"] else m.start(), m.end()
-        hidden = _names(text[start:end])
-        if any(hidden[name] and hidden[name] == names[name] for name in required):
-            return text.split("\n")
+    for m in TOKEN_RE.finditer(text):
+        start = max(map(m.start, ("comment", "inline", "plain", hide)))
+        hidden = _names(text[start:m.end()])
+        if m["fence"] and (not m["code"] or (
+                re.search(re.escape(m["fence"]) + r" ?\w", m["code"])
+                and LANDMARKS & {n for n in hidden if hidden[n] == names[n]})):
+            return lines
         names -= hidden
-        shown += text[at:start] + "\n" * text.count("\n", start, end)
-        at = end
+        shown += text[at:start] + "\n" * text.count("\n", start, m.end())
+        at = m.end()
     return (shown + text[at:]).split("\n")
 
 
-def _bold_keys(body):
-    kv, label = {}, None
-    for line in _visible(body, {"How"}):
-        if m := BOLD_KEY_RE.match(line.strip()):
-            label, kv[label] = m[1], _clean(m[2])
-        elif label in ("What", "Why", "How") and kv[label] == "":
-            kv[label] = _clean(line)
-    return kv
-
-
-def _sections(lines, heads):
-    return [(H2_RE.match(lines[at])[1], "\n".join(lines[at + 1:end]))
-            for at, end in zip(heads, [*heads[1:], None])]
+def _sections(lines, heads, names):
+    bodies = ["\n".join(lines[at + 1:end])
+              for at, end in zip(heads, [*heads[1:], None])]
+    return {name: bodies[names.index(name)] for name in names}
 
 
 class Ticket:
@@ -273,22 +268,27 @@ def parse(text):
     t = Ticket()
     text, header = ticket_header.split(text)
     lines = MD_LINK_RE.sub(r"\1", text).splitlines()
-    shown = _visible(text, {"Summary", "What / Why / How", "In scope"})
-    h1s = [i for i, ln in enumerate(shown) if H1_RE.match(ln)]
+    shown = _visible(lines)
+    h1s = [i for i, ln in enumerate(lines) if H1_RE.match(ln) and H1_RE.match(shown[i])]
     t.title, *t.stray_h1s = [H1_RE.match(lines[i])[1] for i in h1s] or [""]
-    body_start = min(h1s, default=0)
-    heads = [i for i in range(body_start, len(lines)) if H2_RE.match(shown[i])]
-    for name, body in _sections(lines, heads):
-        t.order.append(name)
-        t.sections.setdefault(name, body)
+    heads = [i for i in range(min(h1s, default=0), len(lines))
+             if H2_RE.match(lines[i]) and H2_RE.match(shown[i])]
+    t.order = [H2_RE.match(lines[i])[1] for i in heads]
+    t.sections = _sections(lines, heads, t.order)
 
     t.summary = _clean(t.sections.get("Summary", ""))
-    kv = _bold_keys(t.sections.get("What / Why / How", ""))
+    kv, label = {}, None
+    prose = _sections(shown, heads, t.order).get("What / Why / How", "")
+    for ln in prose.splitlines():
+        if m := BOLD_KEY_RE.match(ln.strip()):
+            label, kv[label] = m[1], _clean(m[2])
+        elif label in ("What", "Why", "How"):
+            kv[label] = kv[label] or _clean(ln)
     t.what, t.why, t.how = kv.get("What", ""), kv.get("Why"), kv.get("How", "")
     t.ui_change, t.blast_radius = kv.get("UI change"), kv.get("Blast radius")
     t.reproduce = COMMENT_RE.sub("", t.sections.get("Reproduce", "")).strip()
     t.mockup = COMMENT_RE.sub("", t.sections.get("Mock-up", "")).strip()
-    source = dict(reversed(_sections(text.splitlines(), heads)))
+    source = _sections(text.splitlines(), heads, t.order)
     t.mockup_source = COMMENT_RE.sub("", source.get("Mock-up", "")).strip()
     t.in_scope = _list_items(t.sections.get("In scope", ""))
     t.out_of_scope = _list_items(t.sections.get("Out of scope", ""))
@@ -312,7 +312,7 @@ def parse(text):
     t.depends_on = _deps(est.group(2)) if est else None
     oq = COMMENT_RE.sub("", t.sections.get("Open questions", ""))
     t.open_questions_none = _clean(oq) in OPEN_QUESTIONS_NONE
-    ticket_header.apply(t, header, "\n".join(_visible(text, set(), "fence")))
+    ticket_header.apply(t, header, "\n".join(_visible(text.splitlines(), "fence")))
     return t
 
 

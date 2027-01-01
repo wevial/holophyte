@@ -227,6 +227,39 @@ test.each(["What", "Why", "How"].flatMap(name => ["```", "~~~"].map(fence => [na
   }
 });
 
+test("Save draft restores every field when What shows a comment mark as code and How starts with an HTML block, the block below its label or on its line", async () => {
+  const typed = {
+    ...values,
+    What: "Explain `<!-- begin` in the docs.",
+    How: "```html\n<!-- begin -->\n<li></li>\n```\nRender it once.",
+    AC1: "Each note shows.",
+  };
+  await mount();
+  await fillEveryField(typed);
+  await press("Save draft");
+  cleanup();
+  await mount();
+  expectEveryField(typed);
+  cleanup();
+  const draft = JSON.parse(storage.getItem(key)!) as { body: string };
+  expect(draft.body).toContain("**How:**\n\n```html");
+  storage.setItem(key, JSON.stringify({ ...draft, body: draft.body.replace("**How:**\n\n", "**How:** ") }));
+  await mount();
+  expectEveryField(typed);
+});
+
+test.each(["What", "Why", "How"])("Save draft keeps the blank lines typed after %s's code block and its text", async name => {
+  const typed = { ...values, AC1: "Each note shows.", [name]: "```sh\nholo notes\n```\nRun it once.\n\n" };
+  await mount();
+  await fillEveryField(typed);
+  for (let save = 0; save < 2; save += 1) {
+    await press("Save draft");
+    cleanup();
+    await mount();
+    expectEveryField(typed);
+  }
+});
+
 test("a draft stored with its opening fences on the label lines restores every field", async () => {
   const typed = {
     ...values,

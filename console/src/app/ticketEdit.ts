@@ -1,4 +1,4 @@
-import { clampEstimate, commented, composeBody, criterionDetails, fenceAfter, fieldOf, labelFor, labelText, parseBody, withCriteria, withCriterion, withField, type Evidence, type TicketForm } from "./ticketForm";
+import { clampEstimate, commented, composeBody, criterionDetails, fieldOf, labelFor, parseBody, segments, withCriteria, withCriterion, withField, type Evidence, type Segment, type TicketForm } from "./ticketForm";
 import { headerSpan, readHeader } from "./ticketHeader";
 
 const TITLE = "Title";
@@ -85,24 +85,7 @@ const FIELD_NAMES: [keyof Omit<EditFields, "others" | "criteriaFrom" | "criteria
 ];
 
 const PROSE_SECTION = "What / Why / How";
-const LABEL = /^\*\*(What|Why|How|UI change|Blast radius):\*\*/;
 const LABELLED = { What: "what", Why: "why", How: "how" } as const;
-type Segment = { label: string | null; start: number; value: number; end: number };
-
-/** What / Why / How's `text` cut at each label line outside a fence: a
- *  label's text runs to the next label, so it may hold several paragraphs. */
-function segments(text: string): Segment[] {
-  const found: Segment[] = [{ label: null, start: 0, value: 0, end: text.length }];
-  let fence = "";
-  for (const line of text.matchAll(/[^\n]+|\n/g)) {
-    const label = fence ? null : LABEL.exec(line[0]);
-    fence = fenceAfter(fence, text, line.index);
-    if (!label) continue;
-    found[found.length - 1]!.end = line.index;
-    found.push({ label: label[1]!, start: line.index, value: labelText(text, line.index + label[0].length), end: text.length });
-  }
-  return found;
-}
 
 /** The segment each of What, Why and How is read from: its label's first. */
 function owners(found: Segment[]): Map<Segment, "what" | "why" | "how"> {

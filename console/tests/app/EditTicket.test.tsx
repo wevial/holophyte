@@ -354,6 +354,26 @@ test.each(["What:", "**What: **"])("a How whose code block on the label's line s
   for (const [name, value] of Object.entries(loaded)) expect(box(name).value).toBe(value);
 });
 
+const LATER = { "In scope": "The run page", AC1: SERVED.AC1, "Verify commands": "bun --cwd=console test" };
+
+test.each(["How:", "**How: **"].flatMap(label => [" ", "\n\n"].map(gap => [label, gap] as const)))("a How spelled %s loads its code block after %j and saves a new text under the same label", async (label, gap) => {
+  const body = BODY.replace(SERVED_HOW, `${label}${gap}${CODE_HOW}`);
+  await mount("#/tickets/demo/DEMO-2/edit", { ticket: demo2({ body, current: { ...demo2().current!, body } }), save: fakeFetch({ ticket: "DEMO-2", revision: 4 }).fetchImpl });
+  const loaded = { Why: "Operators lose track of what they asked.", How: CODE_HOW, ...LATER };
+  for (const [name, value] of Object.entries(loaded)) expect(box(name).value).toBe(value);
+  await type("How", "~~~\nls\n~~~");
+  await pressSave();
+  expect(puts.map(put => (put.body as { body: string }).body)).toEqual([BODY.replace(SERVED_HOW, `${label}\n\n~~~\nls\n~~~`)]);
+});
+
+test("a line that starts with How: inside What stays in What beside a bold How", async () => {
+  const what = "List the notes under the run.\nHow: as a table.";
+  const body = BODY.replace("List the notes under the run.", what);
+  await mount("#/tickets/demo/DEMO-2/edit", { ticket: demo2({ body, current: { ...demo2().current!, body } }) });
+  expect(box("What").value).toBe(what);
+  expect(box("How").value).toBe(SERVED_HOW.replace("**How:** ", ""));
+});
+
 test("a How changed to start with a code block saves the block below the label and every other section as served", async () => {
   await mount("#/tickets/demo/DEMO-2/edit", { save: fakeFetch({ ticket: "DEMO-2", revision: 4 }).fetchImpl });
   await type("How", CODE_HOW);
