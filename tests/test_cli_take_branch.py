@@ -88,13 +88,13 @@ class TakeBranchTests(LoopFixture):
     def tip(self, name):
         return self.git("rev-parse", f"refs/heads/{name}").strip()
 
-    def take(self, branch=SOURCE):
+    def take(self, branch=SOURCE, project=None):
         """The command's exit, as the shell sees it, and what it printed."""
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 code = holophyte.cli.entry.cli(
-                    [str(self.target), "--take-branch", "NAT-1", branch,
+                    [str(project or self.target), "--take-branch", "NAT-1", branch,
                      "--note", NOTE]) or 0
             except SystemExit as stopped:
                 code = stopped.code
@@ -144,6 +144,28 @@ class TakeBranchTests(LoopFixture):
                                   cwd=worktree).strip(), own)
         self.assertEqual(self.ticket(), ("ready", "ready"))
         self.assertEqual(self.tip(SOURCE), sha)
+
+    def test_a_project_named_by_a_relative_path_is_readied_where_it_is_claimed(self):
+        _, worktree = self.backlog()
+        sha = self.branch()
+        with contextlib.chdir(self.target.parent):
+            code, said = self.take(project=self.target.name)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=worktree).strip(), sha)
+
+    def test_a_key_an_earlier_board_also_used_names_the_configured_boards(self):
+        linear = store.tickets.ensure_project(self.conn, "linear-team",
+                                              self.target.parent / "before")
+        store.tickets.mirror_ticket(self.conn, linear, "linear-uuid", "NAT-1",
+                                    "Another thing")
+        _, worktree = self.backlog()
+        sha = self.branch()
+        code, said = self.take()
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=worktree).strip(), sha)
+        self.assertEqual(self.conn.execute(
+            "SELECT boardColumn FROM tickets WHERE projectId = ?",
+            (self.project_id,)).fetchall(), [("ready",)])
 
     def test_the_next_claim_starts_there_and_its_prompt_carries_the_note(self):
         self.backlog()
@@ -228,6 +250,19 @@ class TakeBranchTests(LoopFixture):
         (checkout / "unsaved.txt").write_text("not committed\n")
         self.assert_refused(str(checkout), "uncommitted")
         self.assertEqual((checkout / "unsaved.txt").read_text(), "not committed\n")
+
+    def test_a_submodule_change_git_is_configured_to_hide_is_refused(self):
+        self.backlog()
+        self.branch()
+        library, checkout = (self.target.parent / name for name in ("lib", "a"))
+        self.git("clone", "-q", str(self.target), str(library))
+        self.git("worktree", "add", "-q", str(checkout), SOURCE)
+        self.git("-c", "protocol.file.allow=always", "submodule", "--quiet",
+                 "add", "--name", "lib", str(library), "lib", cwd=checkout)
+        self.git("commit", "-q", "-m", "use the library", cwd=checkout)
+        self.git("config", "submodule.lib.ignore", "all", cwd=checkout)
+        (checkout / "lib" / "unsaved.txt").write_text("not committed\n")
+        self.assert_refused(str(checkout), "uncommitted")
 
     def test_a_ticket_outside_backlog_is_refused(self):
         self.backlog(column="ready")

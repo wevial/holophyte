@@ -1,3 +1,4 @@
+import dataclasses
 import getpass
 import os
 import sqlite3
@@ -7,6 +8,7 @@ from pathlib import Path
 import store
 import store.board
 import store.read
+from holophyte.board.provider import board_for
 from holophyte.cli.operator import (
     _git,
     _operator_store,
@@ -28,11 +30,12 @@ REFUSALS = (_StepFailed, InfraFailure, ValueError, store.RevisionMoved,
 def take_branch(target, identifier, branch, note):
     conn = _operator_store(target)
     try:
-        ticket_id = _ticket_by_identifier(target, conn, identifier)
+        ticket_id = _ticket(target, conn, identifier)
         try:
             project_id, title, revision = _waiting(conn, ticket_id)
             own = claimed_run(target, {"id": identifier, "title": title,
                                        "budget_min": 0})
+            own = dataclasses.replace(own, wt=own.wt.absolute())
             _require_free(target.path, own)
             sha = _source_commit(target.path, branch)
             pull = open_pull_request(target, branch)
@@ -64,6 +67,14 @@ def take_branch(target, identifier, branch, note):
               f" (revision {moved}); {branch} is kept as it was")
     finally:
         conn.close()
+
+
+def _ticket(target, conn, identifier):
+    own = conn.execute(
+        "SELECT t.id FROM tickets t JOIN projects p ON p.id = t.projectId"
+        " WHERE t.linearIdentifier = ? AND p.linearTeamId = ?",
+        (identifier, board_for(target).team)).fetchone()
+    return own[0] if own else _ticket_by_identifier(target, conn, identifier)
 
 
 def _reason(refused):
@@ -161,7 +172,7 @@ def _require_committed(repo, branch):
         if f"branch refs/heads/{branch}" not in state or not worktree.is_dir():
             continue
         status = _git(worktree, "status", "--porcelain",
-                      "--untracked-files=normal")
+                      "--untracked-files=normal", "--ignore-submodules=none")
         if status.returncode != 0:
             raise _StepFailed(f"git status failed in {worktree}:"
                               f" {status.stderr.strip()}")

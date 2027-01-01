@@ -164,6 +164,10 @@ the whole result as any other run. `BRANCH` is kept as it was: nothing is
 committed or pushed to it, so delete it yourself once the ticket has merged.
 A branch that only `origin` holds is fetched first.
 
+Do not change the ticket's title between the take and its next claim: the
+branch name comes from the title, so a retitled ticket looks for another
+branch and starts from `main`.
+
 It refuses, naming what is in the way, and changes nothing:
 
 - a ticket not in backlog, with a live, parked or paused run, or whose own
