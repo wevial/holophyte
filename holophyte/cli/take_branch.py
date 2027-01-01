@@ -49,22 +49,22 @@ def take_branch(target, identifier, branch, note, close_pr):
 
         def release():
             with store.transaction(conn):
-                steer_notes.steer(conn, ticket_id, text, getpass.getuser(),
-                                  hint=True)
+                steered = steer_notes.steer(conn, ticket_id, text,
+                                            getpass.getuser(), hint=True)
                 moved = store.board.move_ticket(conn, project_id, identifier,
                                                 "ready", revision)
                 status = store.read.ticket_by_id(conn, ticket_id).status
                 if status not in ("ready", "blocked_on_deps"):
                     raise _StepFailed(f"the ticket is {status}, which no claim"
                                       " takes")
-            return moved
+            return moved, steered.intervention_id
 
-        moved = _place(target.path, identifier, own, sha, release)
+        moved, recorded = _place(target.path, identifier, own, sha, release)
         print(f"[holo2] {identifier} takes {branch} at {sha[:12]}: {own.branch}"
               f" is checked out there in {own.wt}; moved {identifier} to ready"
               f" (revision {moved}); {branch} is kept as it was")
         if pull is not None:
-            _close_pull(target, identifier, pull)
+            _close_pull(target, identifier, pull, recorded)
     finally:
         conn.close()
 
@@ -194,7 +194,7 @@ def _replaced_pull(target, branch, sha, close_pr):
     return pull
 
 
-def _close_pull(target, identifier, pull):
+def _close_pull(target, identifier, pull, recorded):
     body = (f"{COMMENT_HEADER.format(model='holophyte')}\n\n{identifier}"
             " replaces this pull request: the work continues from its commits"
             " on that ticket's own branch.")
@@ -205,10 +205,12 @@ def _close_pull(target, identifier, pull):
         rest(target, pull, "PATCH", f"repos/{pull.repo}/pulls/{pull.number}",
              {"state": "closed"})
     except InfraFailure as refused:
-        raise SystemExit(f"[holo2] {identifier}: the {step} of {pull.url}"
-                         f" failed, so it is left open: {refused};"
-                         f" {identifier} keeps the branch and stays ready, so"
-                         " close the pull request by hand") from None
+        left_open = SystemExit(
+            f"[holo2] {identifier}: the {step} of {pull.url} failed, so it is"
+            f" left open: {refused}; {identifier} keeps the branch and stays"
+            " ready, so close the pull request by hand")
+        left_open.recorded = recorded
+        raise left_open from None
     print(f"[holo2] {identifier}: commented on {pull.url} and closed it")
 
 

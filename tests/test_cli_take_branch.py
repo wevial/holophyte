@@ -25,6 +25,7 @@ from loop_fixture import INVALID_BODY, VALID_BODY, LoopFixture  # noqa: E402
 
 import holophyte.cli.entry  # noqa: E402
 import holophyte.cli.operator  # noqa: E402
+import holophyte.holo.cli  # noqa: E402
 import holophyte.loop.implement  # noqa: E402
 import holophyte.loop.review_round  # noqa: E402
 import holophyte.pr.github  # noqa: E402
@@ -149,10 +150,13 @@ class TakeBranchTests(LoopFixture):
             "SELECT boardColumn, status FROM tickets").fetchone()
 
     def assert_taken(self, own, worktree, sha):
-        """NAT-1 is ready on its own branch at `sha`, and SOURCE is kept there."""
+        """NAT-1 is ready on its own branch at `sha`, with no upstream, and SOURCE
+        is kept there."""
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=worktree).strip(), sha)
         self.assertEqual(self.git("symbolic-ref", "--short", "HEAD",
                                   cwd=worktree).strip(), own)
+        self.assertEqual(self.git("for-each-ref", "--format=%(upstream)",
+                                  f"refs/heads/{own}").strip(), "")
         self.assertEqual(self.ticket(), ("ready", "ready"))
         self.assertEqual(self.tip(SOURCE), sha)
 
@@ -470,6 +474,26 @@ class TakeBranchTests(LoopFixture):
         self.assert_ready_at_each_request(2)
         self.assertEqual([path for path, _ in self.writes()],
                          ["repos/example/repo/issues/7/comments"])
+
+    def holo_take(self):
+        """`holo take --close-pr --json`: its exit code and its one result."""
+        with contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()):
+            code = holophyte.holo.cli.main(
+                ["take", "NAT-1", SOURCE, NOTE, "--close-pr", "--json",
+                 "-p", str(self.target)])
+        return code, json.loads(out.getvalue())
+
+    def test_holo_json_cites_the_steer_row_a_refused_close_leaves(self):
+        self.backlog()
+        self.pull_request(self.branch(), refuses="PATCH")
+        code, result = self.holo_take()
+        (steer,) = self.conn.execute(
+            "SELECT id FROM interventions WHERE action = 'steer'").fetchone()
+        self.assertEqual((code, result["ok"], result["recorded"]),
+                         (1, False, steer))
+        self.assertIn(f"the close of {PULL} failed", result["detail"])
+        self.assertIn("HTTP 403", result["detail"])
 
     def test_a_take_that_fails_leaves_the_pull_request_alone(self):
         self.backlog(INVALID_BODY)
