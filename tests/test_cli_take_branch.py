@@ -1,8 +1,7 @@
 """`--take-branch KEY BRANCH --note TEXT` seats an existing branch's commits
 where the ticket's next claim continues them, and a refusal changes nothing.
 The command line runs on a real repository, a real store and a real local
-`origin`; only GitHub, behind a scripted `gh`, and the
-agents' turns are fakes.
+`origin`; only GitHub, behind a scripted `gh`, and the agents' turns are fakes.
 
 Run: python3 -m unittest discover -s tests -p 'test_cli_take_branch.py' -v
 """
@@ -41,7 +40,7 @@ NATIVE = '[board]\nkind = "native"\nkey = "NAT"\n'
 SOURCE = "spike/the-thing"
 NOTE = "Keep the parser; the error text is still wrong."
 PULL = "https://github.com/example/repo/pull/7"
-GITHUB = f"""
+GITHUB = """
 given = sys.argv.index("--method")
 method, path = sys.argv[given + 1:given + 3]
 with open(held) as file:
@@ -49,9 +48,8 @@ with open(held) as file:
 sent = json.load(sys.stdin) if "--input" in sys.argv else None
 if path == "graphql":
     found = sent["variables"]["branch"] == github["branch"]
-    nodes = [{{"url": "{PULL}"}}] if found else []
-    print(json.dumps({{"data": {{"repository": {{
-        "pullRequests": {{"nodes": nodes}}}}}}}}))
+    nodes = [{"url": github["pull"]["html_url"]}] if found else []
+    print(json.dumps({"data": {"repository": {"pullRequests": {"nodes": nodes}}}}))
 elif method == github["refuses"]:
     sys.exit("gh: Resource not accessible (HTTP 403)")
 elif method == "GET" and path == "repos/example/repo/pulls/7":
@@ -77,6 +75,7 @@ class TakeBranchTests(LoopFixture):
     def setUp(self):
         super().setUp()
         self.configure(NATIVE)
+        self.github_file = self.target.parent / "github.json"
         self.board = board_for(self.project)
         self.conn = open_store(self.project)
         self.addCleanup(self.conn.close)
@@ -125,11 +124,12 @@ class TakeBranchTests(LoopFixture):
         return code, out.getvalue() + err.getvalue()
 
     def everything(self):
-        """Every ref and worktree, the worktree directory and the store."""
+        """Every ref and worktree, the worktree directory, the store and GitHub."""
         held = sorted(self.worktrees.iterdir()) if self.worktrees.exists() else []
         return (self.git("for-each-ref"), self.git("worktree", "list"), held,
                 self.git("config", "--local", "--list"),
-                list(self.conn.iterdump()))
+                list(self.conn.iterdump()),
+                self.github_file.exists() and self.writes())
 
     def assert_refused(self, *named, branch=SOURCE, flags=()):
         before = self.everything()
@@ -381,10 +381,10 @@ class TakeBranchTests(LoopFixture):
 
     def pull_request(self, sha, source="example/repo", branch=SOURCE, refuses=""):
         """PULL open on `branch` at `sha`; GitHub refuses the `refuses` method."""
-        self.github_file = self.target.parent / "github.json"
         self.github_file.write_text(json.dumps({
             "branch": branch, "refuses": refuses, "writes": [],
-            "pull": {"head": {"sha": sha,
+            "pull": {"html_url": PULL,
+                     "head": {"sha": sha,
                               "repo": source and {"full_name": source}},
                      "base": {"repo": {"full_name": "example/repo"}}}}))
         self.github(f"held = {str(self.github_file)!r}\n{GITHUB}")
@@ -416,7 +416,6 @@ class TakeBranchTests(LoopFixture):
         self.backlog()
         self.pull_request(self.branch())
         self.assert_refused(SOURCE, PULL, "--close-pr")
-        self.assertEqual(self.writes(), [])
 
     def test_close_pr_refuses_a_pull_request_at_another_commit(self):
         self.backlog()
@@ -424,20 +423,17 @@ class TakeBranchTests(LoopFixture):
         other = self.tip("main")
         self.pull_request(other)
         self.assert_refused(PULL, sha[:12], other[:12], flags=["--close-pr"])
-        self.assertEqual(self.writes(), [])
 
     def test_close_pr_refuses_a_pull_request_from_a_fork(self):
         self.backlog()
         self.pull_request(self.branch(), source="someone/repo")
         self.assert_refused(PULL, "someone/repo", flags=["--close-pr"])
-        self.assertEqual(self.writes(), [])
 
     def test_close_pr_refuses_a_pull_request_whose_fork_is_gone(self):
         self.backlog()
         self.pull_request(self.branch(), source=None)
         self.assert_refused(PULL, "a repository that is gone",
                             flags=["--close-pr"])
-        self.assertEqual(self.writes(), [])
 
     def assert_ready_with_the_pull_request_left_open(self, step, refuses):
         _, worktree = self.backlog()
@@ -463,7 +459,6 @@ class TakeBranchTests(LoopFixture):
         self.backlog(INVALID_BODY)
         self.pull_request(self.branch())
         self.assert_refused("placeholder", flags=["--close-pr"])
-        self.assertEqual(self.writes(), [])
 
     def test_close_pr_takes_a_branch_with_no_open_pull_request(self):
         _, worktree = self.backlog()
