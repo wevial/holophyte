@@ -225,7 +225,7 @@ test("a failed row shows at most 160 characters of its reason, the whole line in
     expect(link.compareDocumentPosition(tip) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(within(row41).getByRole("link", { name: closedLinkName })).toBe(link);
     expect(within(row41).getByRole("generic", { description: long })).toBe(cut);
-    await act(async () => void fireEvent.mouseDown(tip));
+    act(() => void fireEvent.mouseDown(tip));
     expect(tip.getAttribute("tabindex")).toBeNull();
     await click(tip);
     expect(window.location.hash).toBe("#/scouts?project=demo");
