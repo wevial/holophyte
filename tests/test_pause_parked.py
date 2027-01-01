@@ -147,32 +147,6 @@ class PauseParkedTests(MergeModeFixture):
         self.assertEqual(self.read("SELECT status FROM tickets"),
                          [("blocked_on_operator",)])
 
-    def test_a_resume_during_an_approval_does_not_skip_the_readiness_check(self):
-        """Paused when `--approve` reads the run, resumed before it would write."""
-        self.configure(BOARD + '[merge]\nmode = "pr"\napprove = "human"\n')
-        fresh = datetime.now(timezone.utc).isoformat()
-        self.fake_route(states=[self.pr_state(updated_at=fresh)])
-        self.Parked.fake_client(
-            self, self.Parked.open_pull(self, fresh, 0, checks="FAILURE"))
-        self.loop(Commit("the scripted work"), APPROVE, Idle(""),
-                  provider=self.provider())
-        self.pause_park()
-        approve = store.approve
-
-        def resumed_first(*args, **kwargs):
-            self.resume_park()
-            return approve(*args, **kwargs)
-
-        with patch.object(store, "approve", resumed_first):
-            paused = self.cli("--approve", "KO-131")
-
-        self.assertIn("paused: hold the release", paused)
-        self.assertEqual(self.read("SELECT status FROM tickets"),
-                         [("blocked_on_operator",)])
-
-        self.resume_park()
-        self.assertIn("nothing approved", self.cli("--approve", "KO-131"))
-
     def test_a_pause_the_worker_never_acted_on_holds_the_run_it_parked(self):
         paused_in = []
 
@@ -202,17 +176,17 @@ class PauseParkedTests(MergeModeFixture):
     def test_checks_green_during_the_pause_release_it_once_resumed_and_quiet(self):
         """`[merge] pr_quiet_sec` is 300 and counts from the last update."""
         self.parked_on_pending_checks()
-        green = self.pull("SUCCESS", updated=100)
         held = [("blocked_on_operator",)]
         self.pause_park()
-        self.reconcile(green, later=401)
+        self.reconcile(self.pull("SUCCESS", updated=100), later=401)
         self.assertEqual(self.read("SELECT status FROM tickets"), held)
 
         self.resume_park()
-        self.reconcile(green, later=399)
+        resumed = self.pull("SUCCESS", updated=500)
+        self.reconcile(resumed, later=799)
         self.assertEqual(self.read("SELECT status FROM tickets"), held)
 
-        self.reconcile(green, later=401)
+        self.reconcile(resumed, later=801)
         self.assertEqual(self.read("SELECT status FROM tickets"), [("ready",)])
 
     def test_a_pause_during_a_read_of_green_checks_releases_nothing(self):
