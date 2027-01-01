@@ -153,6 +153,8 @@ holo take HOLO-n BRANCH "what is done, and what is left"
 # the same, without the short form
 python3 factory.py PROJECT --take-branch HOLO-n BRANCH \
     --note "what is done, and what is left"
+# BRANCH has a pull request open: take the branch and close that pull request
+holo take HOLO-n BRANCH "what is done, and what is left" --close-pr
 ```
 
 On a native board, `holo take` hands the factory work that was started
@@ -163,6 +165,13 @@ claim merges a moved-on `main` in, continues from those commits and reviews
 the whole result as any other run. `BRANCH` is kept as it was: nothing is
 committed or pushed to it, so delete it yourself once the ticket has merged.
 A branch that only `origin` holds is fetched first.
+
+A branch made elsewhere often has a pull request open already, and the run
+opens its own. `--close-pr` replaces the old one: once the ticket is ready,
+the factory comments on it, naming the ticket and nothing from your note, and
+closes it. Its description, reviews and comments stay there and are not
+copied. If GitHub refuses the comment or the close, the ticket stays ready and
+the command exits 1 naming the pull request and the step: close it by hand.
 
 Do not change the ticket's title between the take and its next claim: the
 branch name comes from the title, so a retitled ticket looks for another
@@ -178,8 +187,10 @@ It refuses, naming what is in the way, and changes nothing:
   pull until both agree;
 - a branch checked out in a worktree with uncommitted changes: commit or
   discard them there first;
-- the head of an open pull request, which it names, or GitHub that cannot
-  be read.
+- the head of an open pull request, which it names, when `--close-pr` is not
+  given; with it, a pull request opened from a fork or whose head is another
+  commit than the branch's;
+- GitHub that cannot be read.
 
 A step that fails later, such as an incomplete ticket refused its move to
 ready, removes the branch, the worktree and the hint again. If undoing it

@@ -184,10 +184,10 @@ def _close_checks(parser, args):
         parser.error("--close requires --landed URL")
     if args.landed is not None and args.close is None:
         parser.error("--landed belongs to --close")
-    if args.close_pr and not args.abort:
-        parser.error("--close-pr belongs to --abort")
-    if args.pr_comment is not None and not args.close_pr:
-        parser.error("--pr-comment belongs to --close-pr")
+    if args.close_pr and not (args.abort or args.take_branch):
+        parser.error("--close-pr belongs to --abort or --take-branch")
+    if args.pr_comment is not None and not (args.abort and args.close_pr):
+        parser.error("--pr-comment belongs to --abort with --close-pr")
 
 
 def _gap_layer_checks(parser, args):
@@ -247,9 +247,12 @@ def build_parser():
                        " ticket; requires --note")
     parser.add_argument("--close-pr", action="store_true",
                         help="with --abort: then close the run's pull request"
-                        " without a comment; the branch is kept")
+                        " without a comment; the branch is kept; with"
+                        " --take-branch: once the ticket is ready, comment on"
+                        " BRANCH's open pull request, naming the ticket, and"
+                        " close it")
     parser.add_argument("--pr-comment", metavar="TEXT",
-                        help="with --close-pr: post TEXT alone on the pull"
+                        help="with --abort --close-pr: post TEXT alone on the pull"
                         " request before closing it")
     modes.add_argument(
         "--report", action="store_true",
@@ -330,8 +333,9 @@ def build_parser():
              "a hint with that commit and --note, and moves the ticket to "
              "ready; BRANCH is never changed; refuses a ticket outside "
              "backlog or with a run or branch of its own, and a BRANCH with "
-             "nothing beyond main, uncommitted changes or an open pull "
-             "request, naming it, and changes nothing then")
+             "nothing beyond main, uncommitted changes or, without "
+             "--close-pr, an open pull request, naming it, and changes "
+             "nothing then")
     modes.add_argument(
         "--gap-layer", nargs=2, metavar=("KEY-n", "LAYER"),
         help="record the correction layer the lesson of the gap the ticket "

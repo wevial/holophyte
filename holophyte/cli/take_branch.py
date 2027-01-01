@@ -8,6 +8,7 @@ from pathlib import Path
 import store
 import store.board
 import store.read
+from holophyte.babysit.thread_text import COMMENT_HEADER
 from holophyte.board.provider import board_for
 from holophyte.cli.operator import (
     _git,
@@ -19,14 +20,15 @@ from holophyte.cli.operator import (
 )
 from holophyte.loop.claim import claimed_run
 from holophyte.loop.gates import InfraFailure
-from holophyte.pr.github import open_pull_request
+from holophyte.pr.github import comment_on_pull, open_pull_request, rest
+from holophyte.pr.pr_status import parse_pr_url
 from store import steer_notes
 
 REFUSALS = (_StepFailed, InfraFailure, ValueError, store.RevisionMoved,
             store.ApproveRefused, sqlite3.Error)
 
 
-def take_branch(target, identifier, branch, note):
+def take_branch(target, identifier, branch, note, *, close_pr=False):
     conn = _operator_store(target)
     try:
         ticket_id = _ticket(target, conn, identifier)
@@ -37,10 +39,7 @@ def take_branch(target, identifier, branch, note):
             own = dataclasses.replace(own, wt=own.wt.absolute())
             _require_free(target.path, own)
             sha = _source_commit(target.path, branch)
-            pull = open_pull_request(target, branch)
-            if pull is not None:
-                raise _StepFailed(f"{branch} is the head of the open pull"
-                                  f" request {pull}")
+            pull = _replaced_pull(target, branch, sha, close_pr)
         except REFUSALS as refused:
             raise SystemExit(f"[holo2] {identifier}: {_reason(refused)};"
                              " nothing changed") from None
@@ -64,6 +63,8 @@ def take_branch(target, identifier, branch, note):
         print(f"[holo2] {identifier} takes {branch} at {sha[:12]}: {own.branch}"
               f" is checked out there in {own.wt}; moved {identifier} to ready"
               f" (revision {moved}); {branch} is kept as it was")
+        if pull is not None:
+            _close_pull(target, identifier, pull)
     finally:
         conn.close()
 
@@ -167,6 +168,48 @@ def _fetch(repo, heads):
                 "--no-recurse-submodules", "--refmap=", "origin", *heads)
     if done.returncode != 0:
         raise _StepFailed(f"git fetch of origin failed: {done.stderr.strip()}")
+
+
+def _replaced_pull(target, branch, sha, close_pr):
+    url = open_pull_request(target, branch)
+    if url is None:
+        return None
+    if not close_pr:
+        raise _StepFailed(f"{branch} is the head of the open pull request"
+                          f" {url}; --close-pr closes it once the ticket has"
+                          " the branch")
+    pull = parse_pr_url(url)
+    answer = rest(target, pull, "GET", f"repos/{pull.repo}/pulls/{pull.number}")
+    head, base = answer.get("head") or {}, answer.get("base") or {}
+    source, own = ((end.get("repo") or {}).get("full_name")
+                   for end in (head, base))
+    if source is None or source != own:
+        raise _StepFailed(f"the open pull request {url} comes from {branch} in"
+                          f" {source or 'a repository that is gone'}, not in"
+                          f" {own or pull.repo}")
+    if head.get("sha") != sha:
+        raise _StepFailed(f"the open pull request {url} is at"
+                          f" {str(head.get('sha'))[:12]}, and {branch} is at"
+                          f" {sha[:12]}")
+    return pull
+
+
+def _close_pull(target, identifier, pull):
+    body = (f"{COMMENT_HEADER.format(model='holophyte')}\n\n{identifier}"
+            " replaces this pull request: the work continues from its commits"
+            " on that ticket's own branch.")
+    step = "comment"
+    try:
+        comment_on_pull(target, pull, body)
+        step = "close"
+        rest(target, pull, "PATCH", f"repos/{pull.repo}/pulls/{pull.number}",
+             {"state": "closed"})
+    except InfraFailure as refused:
+        raise SystemExit(f"[holo2] {identifier}: the {step} of {pull.url}"
+                         f" failed, so it is left open: {refused};"
+                         f" {identifier} keeps the branch and stays ready, so"
+                         " close the pull request by hand") from None
+    print(f"[holo2] {identifier}: commented on {pull.url} and closed it")
 
 
 def _require_committed(repo, branch):
