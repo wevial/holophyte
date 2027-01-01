@@ -43,7 +43,6 @@ interface Daemon {
   answers?: Record<number, object | number>;
   ticketBody?: string;
   sendBack?: { ok: boolean; detail: string };
-  /** Its answer, or a promise that holds it back. */
   markReady?: { ok: boolean; detail: string } | Promise<{ ok: boolean; detail: string }>;
   merge?: { ok: boolean; detail: string };
   /** What `demo` answers once mark-ready is posted; its `/attention` waits on `answer`. */
