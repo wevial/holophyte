@@ -185,12 +185,7 @@ test.each(["What", "Why", "How"].flatMap(name => ["```", "~~~"].map(fence => [na
 });
 
 test("a draft stored with its opening fences on the label lines restores every field", async () => {
-  const body = `+++
-ui_change = "none"
-estimate = 25
-depends_on = []
-+++
-# ${title}
+  const body = `# ${title}
 
 ## Summary
 
@@ -238,10 +233,6 @@ bun --cwd=console test
 
 - Use the existing notes query.
 - Keep the existing ordering.
-
-## Open questions
-
-- None
 `;
   storage.setItem(key, JSON.stringify({ body, priority: 2, savedAt: NOW }));
   await mount();
