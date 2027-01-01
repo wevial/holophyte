@@ -221,23 +221,35 @@ const approvedOn = (mockup: Table) => mockup.approved instanceof HeaderDate ? mo
 const evidenceOf = (header: Table): Evidence[] => (Array.isArray(header.evidence) ? header.evidence : []).filter(isTable)
   .map(entry => ({ file: typeof entry.file === "string" ? entry.file : "", state: typeof entry.state === "string" ? entry.state : "" }));
 
+/** For each row of `value`, the index of the `old` row it was edited from, or
+ *  -1 for a new one: the same row, else one of the same file name whatever its
+ *  number, else of the same state, else, when rows were added, of its place. */
+function evidenceOrigins(old: Evidence[], value: Evidence[]): number[] {
+  const name = (row: Evidence) => row.file.replace(/^\d+-/, "");
+  const alike: ((row: Evidence, each: Evidence, index: number, at: number) => boolean)[] = [
+    (row, each) => row.file === each.file && row.state === each.state,
+    (row, each) => !!name(row) && name(row) === name(each),
+    (row, each) => !!row.state && row.state === each.state,
+    (_row, _each, index, at) => value.length > old.length && index === at,
+  ];
+  const origins = value.map(() => -1);
+  for (const match of alike) value.forEach((row, index) => {
+    if (origins[index] === -1) origins[index] = old.findIndex((each, at) => !origins.includes(at) && match(row, each, index, at));
+  });
+  return origins;
+}
+
 /** The header TOML with its `[[evidence]]` entries set to `value`, an `evidence = …` key dropped:
- *  as many entries as before have only their changed keys rewritten, comments kept; a
- *  changed count keeps each entry still found whole and writes the rest. */
+ *  an entry kept from before has only its changed keys rewritten, comments kept. */
 function withEvidence(written: string, value: Evidence[]): string {
   const source = withKey(written, "", "evidence", undefined);
   const old = evidenceOf(readHeader(source));
-  if (old.length === value.length) {
-    return value.reduce((text, entry, index) => (["file", "state"] as const).filter(key => entry[key] !== old[index]![key])
-      .reduce((each, key) => withEntryKey(each, "evidence", index, key, entry[key]), text), source);
-  }
-  const kept = new Set<number>();
-  return withEntries(source, "evidence", value.map(entry => {
-    const at = old.findIndex((each, index) => !kept.has(index) && each.file === entry.file && each.state === entry.state);
-    if (at < 0) return { file: entry.file, state: entry.state };
-    kept.add(at);
-    return at;
-  }));
+  const inPlace = old.length === value.length;
+  const origins = inPlace ? value.map((_, index) => index) : evidenceOrigins(old, value);
+  const edited = value.reduce((text, entry, index) => (["file", "state"] as const)
+    .filter(key => origins[index]! >= 0 && entry[key] !== old[origins[index]!]![key])
+    .reduce((each, key) => withEntryKey(each, "evidence", origins[index]!, key, entry[key]), text), source);
+  return inPlace ? edited : withEntries(edited, "evidence", value.map(({ file, state }, index) => origins[index]! < 0 ? { file, state } : origins[index]!));
 }
 
 function headerField(source: string, field: HeaderField): Fields[HeaderField] {

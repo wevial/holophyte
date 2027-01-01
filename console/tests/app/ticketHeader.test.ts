@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
-import { composeBody, parseBody, withField } from "../../src/app/ticketForm";
-import { HeaderDate, readHeader, withEntryKey, withKey, type Table } from "../../src/app/ticketHeader";
+import { composeEdit, loadEdit } from "../../src/app/ticketEdit";
+import { composeBody, parseBody, withField, type Evidence } from "../../src/app/ticketForm";
+import { HeaderDate, readHeader, withEntries, withEntryKey, withKey, type Table } from "../../src/app/ticketHeader";
 
 const NOTE_LINE = String.raw`note = "the \"Open preview\" link \\ kept"`;
 const SOURCE = `ui_change = "major" # the preview pane
@@ -151,7 +152,7 @@ test("setting a repeated key to the value already shown leaves the header as wri
   const unread = "estimate = 20\nestimate = 40 # shown\nestimate = 25.0\n";
   expect(readHeader(unread).estimate).toBe(40);
   expect(withKey(unread, "", "estimate", 40)).toBe(unread);
-  expect(withKey(unread, "", "estimate", 60)).toBe("estimate = 60 # shown\n");
+  expect(withKey(unread, "", "estimate", 60)).toBe("estimate = 60\n");
 });
 
 test("a key-like line inside a multi-line string is not a repeat of the key", () => {
@@ -195,5 +196,60 @@ test("editing one evidence row in the form leaves a repeated key of another row 
 test("setting a multi-line array the reader cannot read writes it whole, so the new value reads back", () => {
   const source = 'depends_on = [\n  "HOLO-1",,\n  "HOLO-2",\n] # blockers\nestimate = 30\n';
   expect(readHeader(source)).toEqual({ estimate: 30 });
-  expect(withKey(source, "", "depends_on", ["HOLO-1", "HOLO-2", "HOLO-9"])).toBe('depends_on = ["HOLO-1", "HOLO-2", "HOLO-9"] # blockers\nestimate = 30\n');
+  const written = withKey(source, "", "depends_on", ["HOLO-1", "HOLO-2", "HOLO-9"]);
+  expect(written).toBe('depends_on = ["HOLO-1", "HOLO-2", "HOLO-9"] # blockers\nestimate = 30\n');
+  expect(readHeader(written)).toEqual({ depends_on: ["HOLO-1", "HOLO-2", "HOLO-9"], estimate: 30 });
+});
+
+test("setting a repeated key whose last value the reader cannot read writes on that last line and keeps its comment", () => {
+  const source = 'estimate = 20 # first\nui_change = "none"\nestimate = 0x28 # last\n';
+  expect(withKey(source, "", "estimate", 60)).toBe('ui_change = "none"\nestimate = 60 # last\n');
+  const note = '[mockup]\nnote = "short" # first\nurl = "https://a.example"\nnote = """\nlong\n""" # last\n';
+  expect(withKey(note, "mockup", "note", "new")).toBe('[mockup]\nurl = "https://a.example"\nnote = "new" # last\n');
+  const evidence = '[[evidence]]\nstate = "dawn" # first\nfile = "01.png"\nstate = """\nlong\n""" # last\n';
+  expect(withEntryKey(evidence, "evidence", 0, "state", "dusk")).toBe('[[evidence]]\nfile = "01.png"\nstate = "dusk" # last\n');
+});
+
+test("an edit in a header of mixed line endings keeps every other line's ending and the edited line's own", () => {
+  const body = (estimates: string) => `+++\n${estimates}depends_on = [\r\n  "HOLO-1",\n]\r\n+++\n# Title\n`;
+  const source = body("estimate = 20\r\n# after the spike\nestimate = 40\n");
+  const loaded = loadEdit(source, null);
+  expect(composeEdit(source, loaded, { ...loaded, estimate: "60" })).toBe(body("# after the spike\nestimate = 60\n"));
+  expect(composeEdit(source, loaded, { ...loaded, dependsOn: ["HOLO-1", "HOLO-2"] })).toBe(
+    source.replace('  "HOLO-1",\n', '  "HOLO-1",\n  "HOLO-2",\r\n'));
+});
+
+const COMMENTED = `[[evidence]]
+file = "01-row.png" # the row
+# seen at dawn
+state = "first"
+state = "dawn" # the light
+`;
+const SECOND = '[[evidence]]\nfile = "02-flow.webm" # the flow\nstate = "opening" # slow\n';
+
+test("adding or removing an evidence row in the same save as an edit keeps the comments of the edited row", () => {
+  const edit = (source: string, evidence: Evidence[]) => {
+    const body = `+++\n${source}+++\n# Title\n`;
+    const loaded = loadEdit(body, null);
+    return composeEdit(body, loaded, { ...loaded, evidence }).slice("+++\n".length, -"+++\n# Title\n".length);
+  };
+  const dusk = COMMENTED.replace('state = "first"\n', "").replace('"dawn"', '"dusk"');
+  const added = '\n[[evidence]]\nfile = "02-new.png"\nstate = "new"\n';
+  expect(edit(COMMENTED, [{ file: "01-row.png", state: "dusk" }, { file: "02-new.png", state: "new" }])).toBe(dusk + added);
+  expect(edit(COMMENTED, [{ file: "01-bed.png", state: "dusk" }, { file: "02-new.png", state: "new" }])).toBe(dusk.replace("01-row", "01-bed") + added);
+  expect(edit(`${COMMENTED}\n${SECOND}`, [{ file: "01-flow.webm", state: "closing" }])).toBe(SECOND.replace("02-flow", "01-flow").replace("opening", "closing"));
+});
+
+test("a dotted key after an evidence entry's last plain key stays with that entry when entries are added or removed", () => {
+  const first = '[[evidence]]\nfile = "01.png"\nsize.width = 800\n';
+  const source = `${first}\n${SECOND}`;
+  expect(withEntries(source, "evidence", [1])).toBe(SECOND);
+  expect(withEntries(source, "evidence", [1, 0])).toBe(`${SECOND}\n${first}`);
+});
+
+test("a table whose quoted name holds a dot is not read or edited as a nested table", () => {
+  const other = '[["mockup.boards"]]\nurl = "https://other.example"\n';
+  const source = `[[mockup.boards]]\nurl = "https://a.example"\n\n${other}`;
+  expect(readHeader(source)).toEqual({ mockup: { boards: [{ url: "https://a.example" }] }, "mockup.boards": [{ url: "https://other.example" }] });
+  expect(withEntries(source, "mockup.boards", [])).toBe(other);
 });

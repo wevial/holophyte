@@ -31,7 +31,8 @@ export function headerSpan(text: string): { start: number; end: number; close: n
   return null;
 }
 
-interface Item { kind: "key" | "table" | "array"; path: string; key: string; value?: Scalar | string[]; first: number; last: number; comment?: string }
+/** `names` is the item's table, name by name, and `path` the same as TOML writes it. */
+interface Item { kind: "key" | "table" | "array"; names: string[]; path: string; key: string; value?: Scalar | string[]; first: number; last: number; comment?: string }
 
 class Cursor {
   at = 0;
@@ -129,6 +130,7 @@ function skipUnread(cursor: Cursor): boolean {
 function scan(source: string): Item[] {
   const items: Item[] = [];
   const cursor = new Cursor(source);
+  let names: string[] = [];
   let path = "";
   while (cursor.at < source.length) {
     cursor.skip(true);
@@ -140,19 +142,20 @@ function scan(source: string): Item[] {
     try {
       const open = cursor.take(/\[\[?/);
       if (open) {
-        const names: string[] = [];
+        const opened: string[] = [];
         do {
           cursor.skip();
-          names.push(keyName(cursor) ?? cursor.fail("a table header without a name"));
+          opened.push(keyName(cursor) ?? cursor.fail("a table header without a name"));
           cursor.skip();
         } while (cursor.take(/\./));
         if (cursor.take(/\]\]?/)?.[0].length !== open[0].length) cursor.fail("a table header with unmatched brackets");
-        path = names.join(".");
-        items.push({ kind: open[0] === "[[" ? "array" : "table", path, key: "", first, last: first });
+        names = opened;
+        path = names.map(name => /^[A-Za-z0-9_-]+$/.test(name) ? name : quoted(name)).join(".");
+        items.push({ kind: open[0] === "[[" ? "array" : "table", names, path, key: "", first, last: first });
       } else {
         const key = keyName(cursor);
         if (key === null || !cursor.take(/[ \t]*=[ \t]*/)) return cursor.fail("a line that is not a key, a table or a comment");
-        const item: Item = { kind: "key", path, key, first, last: first };
+        const item: Item = { kind: "key", names, path, key, first, last: first };
         items.push(item);
         start = cursor.at;
         read = value(cursor);
@@ -182,9 +185,9 @@ function scan(source: string): Item[] {
 /** A table with no prototype, so a key like `__proto__` is only its own. */
 const empty = (): Table => Object.create(null) as Table;
 
-function table(root: Table, path: string): Table {
+function table(root: Table, names: string[]): Table {
   let at = root;
-  for (const name of path.split(".")) {
+  for (const name of names) {
     const next = Object.hasOwn(at, name) ? at[name] : undefined;
     if (Array.isArray(next) && next.length && typeof next[0] === "object") at = next[next.length - 1] as Table;
     else if (next && typeof next === "object" && !Array.isArray(next) && !(next instanceof HeaderDate)) at = next;
@@ -197,14 +200,13 @@ function table(root: Table, path: string): Table {
 export function readHeader(source: string): Table {
   const root = empty();
   for (const item of scan(source)) {
-    if (item.kind === "table") table(root, item.path);
+    if (item.kind === "table") table(root, item.names);
     else if (item.kind === "array") {
-      const at = item.path.lastIndexOf(".");
-      const parent = at < 0 ? root : table(root, item.path.slice(0, at));
-      const name = item.path.slice(at + 1);
+      const parent = table(root, item.names.slice(0, -1));
+      const name = item.names.at(-1)!;
       const entries = Object.hasOwn(parent, name) && Array.isArray(parent[name]) ? parent[name] as Table[] : (parent[name] = []);
       entries.push(empty());
-    } else if (item.value !== undefined) (item.path ? table(root, item.path) : root)[item.key] = item.value;
+    } else if (item.value !== undefined) table(root, item.names)[item.key] = item.value;
   }
   return root;
 }
@@ -219,12 +221,10 @@ function formatValue(value: Scalar | string[]): string {
   return typeof value === "number" ? String(value) : quoted(value);
 }
 
-function split(source: string) {
-  const eol = source.includes("\r\n") ? "\r\n" : "\n";
-  const body = source.endsWith(eol) ? source.slice(0, -eol.length) : source;
-  return { eol, rows: source ? body.split(/\r?\n/) : [] };
-}
-const join = (rows: string[], eol: string) => rows.length ? rows.join(eol) + eol : "";
+/** The rows of `source`, each with the line ending it was written with. */
+const split = (source: string) => ({ eol: source.includes("\r\n") ? "\r\n" : "\n", rows: source.match(/[^\n]*\n|[^\n]+$/g) ?? [] as string[] });
+const ended = (row: string, eol: string) => row.endsWith("\n") ? row : row + eol;
+const join = (rows: string[], eol: string) => rows.map(row => ended(row, eol)).join("");
 const blank = (row: string | undefined) => row === undefined || !row.trim();
 const rank = (order: string[], name: string) => order.includes(name) ? order.indexOf(name) : order.length;
 
@@ -255,8 +255,8 @@ interface ArrayRow { items: ArrayItem[]; comment?: string }
 /** Each row of the multi-line array value written in `span`, or null when
  *  it holds other than strings and comments. */
 function arrayRows(span: string[]): ArrayRow[] | null {
-  const cursor = new Cursor(span.join("\n"));
-  const starts = span.map((_, index) => span.slice(0, index).reduce((sum, row) => sum + row.length + 1, 0));
+  const cursor = new Cursor(span.join(""));
+  const starts = span.map((_, index) => span.slice(0, index).reduce((sum, row) => sum + row.length, 0));
   const rows: ArrayRow[] = span.map(() => ({ items: [] }));
   let last: ArrayItem | undefined;
   try {
@@ -336,30 +336,32 @@ function arrayLines(span: string[], key: string, value: string[], comment?: stri
   return lines;
 }
 
-/** The one of a key's `written` items whose value `readHeader` gives: the
- *  last it can read, or the last when it can read none. */
-const shownItem = (written: Item[]) => written.findLast(item => item.value !== undefined) ?? written.at(-1);
+/** The value `readHeader` gives a key with these `written` items. */
+const shownValue = (written: Item[]) => written.findLast(item => item.value !== undefined)?.value;
 
-/** Puts `lines` where `shown` stands and drops the key's other `written` items. */
-function replaceKey(rows: string[], written: Item[], shown: Item, lines: string[]) {
-  for (const item of written.slice().reverse()) rows.splice(item.first, item.last - item.first + 1, ...(item === shown ? lines : []));
+/** Puts `lines` where the last of a key's `written` items stands and drops the others. */
+function replaceKey(rows: string[], written: Item[], eol: string, lines: string[]) {
+  const last = written.at(-1)!;
+  const end = /\r?\n$/.exec(rows[last.last]!)?.[0] ?? eol;
+  for (const item of written.slice().reverse()) rows.splice(item.first, item.last - item.first + 1, ...(item === last ? lines.map(line => ended(line, end)) : []));
 }
 
 /** `source` with `key` of table `path`, "" for the top level, set to
  *  `value`, or removed when it is undefined; a key already holding `value`
  *  keeps its lines as written, a key repeated in one table is left once,
- *  where its shown value stands, and every other line stays. */
+ *  where its last value stands, and every other line stays. */
 export function withKey(source: string, path: string, key: string, value: Scalar | string[] | undefined): string {
   const { eol, rows } = split(source);
   const items = scan(source);
   const written = segments(items, rows.length).map(segment => keysIn(items, segment).filter(item => item.path === path && item.key === key))
     .find(each => each.length) ?? [];
-  const found = shownItem(written);
-  if (found && value !== undefined && JSON.stringify(found.value) === JSON.stringify(value) && (found.value instanceof HeaderDate) === (value instanceof HeaderDate)) return source;
+  const found = written.at(-1);
+  const shown = shownValue(written);
+  if (value !== undefined && JSON.stringify(shown) === JSON.stringify(value) && (shown instanceof HeaderDate) === (value instanceof HeaderDate)) return source;
   const line = `${key} = ${value === undefined ? "" : formatValue(value)}`;
   if (found) {
     const kept = Array.isArray(value) && Array.isArray(found.value) && found.last > found.first ? arrayLines(rows.slice(found.first, found.last + 1), key, value, found.comment) : null;
-    replaceKey(rows, written, found, kept ?? (value === undefined ? [] : [found.comment ? `${line} ${found.comment}` : line]));
+    replaceKey(rows, written, eol, kept ?? (value === undefined ? [] : [found.comment ? `${line} ${found.comment}` : line]));
     return join(rows, eol);
   }
   if (value === undefined) return source;
@@ -386,7 +388,8 @@ export function withEntries(source: string, path: string, entries: (Table | numb
   const { eol, rows } = split(source);
   const items = scan(source);
   const old = segments(items, rows.length).filter(each => each.head?.kind === "array" && each.head.path === path);
-  const ends = old.map(segment => 1 + Math.max(segment.start, ...keysIn(items, segment).map(item => item.last)));
+  const ends = old.map(({ start, end }) => 1 + Math.max(...keysIn(items, { start, end }).map(item => item.last),
+    start + rows.slice(start, end).findLastIndex(row => !blank(row) && !/^\s*#/.test(row))));
   const blocks = old.map((segment, index) => [
     ...(index ? rows.slice(ends[index - 1], old[index - 1]!.end).filter(row => !blank(row)) : []),
     ...rows.slice(segment.start, ends[index]),
@@ -422,10 +425,10 @@ export function withEntryKey(source: string, path: string, index: number, key: s
   if (!segment) return source;
   const keys = keysIn(items, segment);
   const written = keys.filter(item => item.key === key);
-  const found = shownItem(written);
-  if (found && JSON.stringify(found.value) === JSON.stringify(value)) return source;
+  const found = written.at(-1);
+  if (JSON.stringify(shownValue(written)) === JSON.stringify(value)) return source;
   const line = `${key} = ${formatValue(value)}`;
-  if (found) replaceKey(rows, written, found, [found.comment ? `${line} ${found.comment}` : line]);
+  if (found) replaceKey(rows, written, eol, [found.comment ? `${line} ${found.comment}` : line]);
   else {
     const order = KEY_ORDER[path] ?? [];
     const before = keys.filter(item => rank(order, item.key) < rank(order, key)).at(-1);
