@@ -13,7 +13,7 @@ import { useBoards, useReadiness } from "../queries";
 import { PollDepsContext } from "../scope";
 import { pickedBody, pickedSide, priorityPart, sectionParts, type Part, type Pick } from "../sectionPicks";
 import { useTicketPage } from "../ticket";
-import { changedNames, composeEdit, hasHeader, hasMockup, loadEdit, otherText, rawParts, removedOthers, same, type EditFields } from "../ticketEdit";
+import { changedNames, composeEdit, hasHeader, hasMockup, loadEdit, otherText, rawParts, removedOthers, same, shownEvidence, type EditFields } from "../ticketEdit";
 import { clampEstimate } from "../ticketForm";
 import { hostCards } from "../tickets";
 import { NotFound } from "./Placeholder";
@@ -329,7 +329,7 @@ function EditForm({ project, ticketKey, base, loaded, cards, now, handed }: { pr
             </>}
           </div>}
           {read.header && <EvidenceField evidence={fields.evidence} onChange={next => set("evidence", next)} marks={checked}
-            changed={index => !same(fields.evidence[index], origin.fields.evidence[index])} />}
+            changed={index => !same(shownEvidence(fields.evidence)[index], shownEvidence(origin.fields.evidence)[index])} />}
           {drawn("Implementation notes") && input("notes", "Implementation notes", "Files, helpers and constraints the implementer should know.", true)}
           {fields.others.length + removed.length > 0 && <div>
             <details open={read.raw.size > 0 || removed.length > 0} className="group">

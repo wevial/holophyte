@@ -427,6 +427,35 @@ test("a header ticket draws its blast radius and Evidence rows, and a state edit
   expect(saved).toBe(EVIDENCE_BODY.replace('state = "a note\'s author beside it"', 'state = "the author beside each note"'));
 });
 
+test("an Evidence row edited, moved up and followed by an added row keeps its own comment, and the row it passed keeps its own", async () => {
+  const body = EVIDENCE_BODY.replace('two notes"', 'two notes" # the notes').replace('beside it"', 'beside it" # the author');
+  const saved = await saveHeaderEdit(async () => {
+    await type("E2 File", "02-alone.png");
+    await type("E2 State", "the author alone");
+    await act(async () => void fireEvent.click(screen.getByRole("button", { name: "Move E2 up" })));
+    await act(async () => void fireEvent.click(screen.getByRole("button", { name: "+ Add a state" })));
+    await type("E3 State", "a note's author beside it");
+  }, body);
+  expect(saved.match(/^(?:file|state) = .*$/gm)).toEqual([
+    'file = "01-alone.png"', 'state = "the author alone" # the author',
+    'file = "02-notes.png"', 'state = "the run page with two notes" # the notes',
+    'file = "03-"', 'state = "a note\'s author beside it"',
+  ]);
+});
+
+test("an Evidence row removed and typed in again as it was leaves nothing changed to save", async () => {
+  await mount("#/tickets/demo/DEMO-2/edit", { ticket: demo2({ body: EVIDENCE_BODY, current: { ...demo2().current!, body: EVIDENCE_BODY } }) });
+  const marked = () => box("E2 State").closest("[data-changed]") !== null;
+  await act(async () => void fireEvent.click(screen.getByRole("button", { name: "Remove E2" })));
+  await act(async () => void fireEvent.click(screen.getByRole("button", { name: "+ Add a state" })));
+  await type("E2 File", "02-author.png");
+  expect(marked()).toBe(true);
+  expect(saveButton().disabled).toBe(false);
+  await type("E2 State", "a note's author beside it");
+  expect(marked()).toBe(false);
+  expect(saveButton().disabled).toBe(true);
+});
+
 test("a magic-line ticket draws no Blast radius picker and no Evidence list", async () => {
   await mount("#/tickets/demo/DEMO-2/edit");
   expect(box("Title").value).toBe(SERVED.Title);
