@@ -44,7 +44,6 @@ function withoutComments(text: string): string {
 const fenceMark = "(?:\x60{3,}(?![^\\r\\n]*\x60)|~{3,})";
 const proseLabel = "\\*\\*(?:What|Why|How):\\*\\*[ \\t]*";
 const fieldStart = new RegExp(`^(?:${proseLabel}|## )`);
-const blockStart = new RegExp(`^ {0,3}${fenceMark}`);
 const fenceOpening = new RegExp(`^(?: {0,3}|${proseLabel})(${fenceMark})`);
 const blockBelow = new RegExp(`(?:[ \\t]*\\r?\\n)+(?= {0,3}${fenceMark})|[ \\t]*`, "y");
 
@@ -92,7 +91,7 @@ export function labelText(text: string, at: number): number {
  *  closed code block starts on its own line, other text on the label's. */
 export function labelFor(label: string, value: string, eol: string): string {
   const [first, ...rows] = value.split("\n");
-  let fence = blockStart.test(first) ? nextFence("", first) : "";
+  let fence = first.startsWith("**") ? "" : nextFence("", first);
   const block = !!fence && rows.some(row => !(fence = nextFence(fence, row)));
   return block ? label.trimEnd() + eol + eol : label.replace(/\s*\n$/, " ");
 }
