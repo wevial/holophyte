@@ -46,6 +46,11 @@ method, path = sys.argv[given + 1:given + 3]
 with open(held) as file:
     github = json.load(file)
 sent = json.load(sys.stdin) if "--input" in sys.argv else None
+if method in ("POST", "PATCH") and path != "graphql":
+    reader = sqlite3.connect(f"file:{github['store']}?mode=ro", uri=True)
+    github["tickets"] += reader.execute("SELECT boardColumn, status FROM tickets")
+    with open(held, "w") as file:
+        json.dump(github, file)
 if path == "graphql":
     found = sent["variables"]["branch"] == github["branch"]
     nodes = [{"url": github["pull"]["html_url"]}] if found else []
@@ -370,7 +375,7 @@ class TakeBranchTests(LoopFixture):
         bindir = self.target.parent / "bin"
         bindir.mkdir()
         gh = bindir / "gh"
-        gh.write_text(f"#!{sys.executable}\nimport json, sys\n{script}")
+        gh.write_text(f"#!{sys.executable}\nimport json, sqlite3, sys\n{script}")
         gh.chmod(0o755)
         for patcher in (
                 patch.dict(os.environ, {"PATH": f"{bindir}:{os.environ['PATH']}"}),
@@ -383,6 +388,7 @@ class TakeBranchTests(LoopFixture):
         """PULL open on `branch` at `sha`; GitHub refuses the `refuses` method."""
         self.github_file.write_text(json.dumps({
             "branch": branch, "refuses": refuses, "writes": [],
+            "store": str(self.project.store_path), "tickets": [],
             "pull": {"html_url": PULL,
                      "head": {"sha": sha,
                               "repo": source and {"full_name": source}},
@@ -392,6 +398,11 @@ class TakeBranchTests(LoopFixture):
     def writes(self):
         """What GitHub was told to change, in order."""
         return json.loads(self.github_file.read_text())["writes"]
+
+    def assert_ready_at_each_request(self, count):
+        """Another connection saw the ticket ready as each write arrived."""
+        self.assertEqual(json.loads(self.github_file.read_text())["tickets"],
+                         [["ready", "ready"]] * count)
 
     def test_close_pr_readies_the_ticket_then_comments_and_closes(self):
         _, worktree = self.backlog()
@@ -403,6 +414,7 @@ class TakeBranchTests(LoopFixture):
         self.assertEqual(code, 0, said)
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=worktree).strip(), sha)
         self.assertEqual(self.ticket(), ("ready", "ready"))
+        self.assert_ready_at_each_request(2)
         (commented, comment), closed = self.writes()
         self.assertEqual(commented, "repos/example/repo/issues/7/comments")
         self.assertTrue(comment["body"].startswith(
@@ -448,10 +460,12 @@ class TakeBranchTests(LoopFixture):
 
     def test_a_refused_comment_leaves_the_ticket_ready_and_closes_nothing(self):
         self.assert_ready_with_the_pull_request_left_open("comment", "POST")
+        self.assert_ready_at_each_request(1)
         self.assertEqual(self.writes(), [])
 
     def test_a_refused_close_leaves_the_ticket_ready(self):
         self.assert_ready_with_the_pull_request_left_open("close", "PATCH")
+        self.assert_ready_at_each_request(2)
         self.assertEqual([path for path, _ in self.writes()],
                          ["repos/example/repo/issues/7/comments"])
 
@@ -470,7 +484,14 @@ class TakeBranchTests(LoopFixture):
         self.assertEqual(self.ticket(), ("ready", "ready"))
         self.assertEqual(self.writes(), [])
 
-    def test_pr_comment_is_refused_as_an_option_of_abort(self):
+        first = Started("finish the thing")
+        fake, out = self.run_loop(first, APPROVE)
+
+        self.assertEqual(first.at, sha, out)
+        for text in (SOURCE, sha, NOTE):
+            self.assertIn(text, fake.turns[0].goal)
+
+    def test_take_branch_with_close_pr_refuses_pr_comment(self):
         self.backlog()
         self.branch()
         before = self.everything()
