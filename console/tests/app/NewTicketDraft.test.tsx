@@ -169,6 +169,86 @@ test("Save draft preserves paragraphs and fenced field labels across repeated sa
   }
 });
 
+test.each(["What", "Why", "How"].flatMap(name => ["```", "~~~"].map(fence => [name, fence] as const)))("Save draft restores every field when %s starts with a %s code block", async (name, fence) => {
+  const typed = { ...values, AC1: "Each note shows.", [name]: `${fence}sh\n## list the notes\nholo notes\n${fence}\nRun it once.\n\nThen read the output.` };
+  await mount();
+  await fill();
+  for (const field of ["AC1", name] as const) {
+    await act(async () => void fireEvent.change(screen.getByRole("textbox", { name: field }), { target: { value: typed[field as keyof typeof typed] } }));
+  }
+  for (let save = 0; save < 2; save += 1) {
+    await press("Save draft");
+    cleanup();
+    await mount();
+    for (const [field, value] of Object.entries(typed)) expect((screen.getByRole("textbox", { name: field }) as HTMLInputElement).value).toBe(value);
+  }
+});
+
+test("a draft stored with its opening fences on the label lines restores every field", async () => {
+  const body = `+++
+ui_change = "none"
+estimate = 25
+depends_on = []
++++
+# ${title}
+
+## Summary
+
+The run page lists each steer note.
+
+## What / Why / How
+
+**What:** \`\`\`sh
+## list the notes
+holo notes
+\`\`\`
+Show them.
+
+**Why:** ~~~
+lost note
+~~~
+
+**How:** \`\`\`ts
+read();
+\`\`\`
+
+Then render.
+
+## In scope
+
+- The run card
+- Its styles
+
+## Out of scope
+
+- Editing notes
+
+## Acceptance criteria
+
+- [ ] Each note shows.
+
+## Verify command(s)
+
+\`\`\`
+ruff check .
+bun --cwd=console test
+\`\`\`
+
+## Implementation notes
+
+- Use the existing notes query.
+- Keep the existing ordering.
+
+## Open questions
+
+- None
+`;
+  storage.setItem(key, JSON.stringify({ body, priority: 2, savedAt: NOW }));
+  await mount();
+  const typed = { ...values, What: "```sh\n## list the notes\nholo notes\n```\nShow them.", Why: "~~~\nlost note\n~~~", How: "```ts\nread();\n```\n\nThen render.", AC1: "Each note shows." };
+  for (const [field, value] of Object.entries(typed)) expect((screen.getByRole("textbox", { name: field }) as HTMLInputElement).value).toBe(value);
+});
+
 test("Save draft preserves Markdown headings in prose across repeated saves", async () => {
   const prose = {
     What: "Plan\n\n## Details\nKeep this",

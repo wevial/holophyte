@@ -13,7 +13,7 @@ import { useToast } from "../components/Toast";
 import { switcherRows } from "../projects";
 import { useBoards, useReadiness } from "../queries";
 import { PollDepsContext, useConsolePeers } from "../scope";
-import { blankForm, clampEstimate, composeBody, fieldOf, parseBody, withField, type Evidence } from "../ticketForm";
+import { blankForm, clampEstimate, composeBody, fenceAfter, fieldOf, labelText, parseBody, withField, type Evidence } from "../ticketForm";
 import { hostCards } from "../tickets";
 import { CRUMB_LINK, FORM_CARD, GHOST, SAVE_CARD } from "./runShared";
 
@@ -73,18 +73,14 @@ function restoreProse(prose: string, values: Record<TextField, string>) {
     if (field) values[field] = prose.slice(start, end).trimEnd();
   };
   for (const line of prose.matchAll(/[^\n]+|\n/g)) {
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line[0]);
-    if (marker) {
-      if (!fence) fence = marker[1];
-      else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = "";
-      continue;
-    }
-    if (fence) continue;
+    const fenced = !!fence;
+    fence = fenceAfter(fence, prose, line.index);
+    if (fenced) continue;
     const label = /^\*\*(What|Why|How|UI change|Blast radius):\*\*[ \t]*/.exec(line[0]);
     if (!label) continue;
     finish(line.index);
     field = label[1] === "What" ? "what" : label[1] === "Why" ? "why" : label[1] === "How" ? "how" : null;
-    start = line.index + label[0].length;
+    start = labelText(prose, line.index + label[0].length);
   }
   finish(prose.length);
 }

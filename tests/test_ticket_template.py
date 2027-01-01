@@ -177,6 +177,29 @@ class ValidateTests(unittest.TestCase):
     def test_filled_ticket_with_blockquote_is_valid(self):
         self.assertEqual(tt.validate(tt.parse(FILLED_WITH_BLOCKQUOTE)), [])
 
+    def test_label_with_its_text_below_is_not_missing(self):
+        for label in ("What", "Why", "How"):
+            for text in ("```sh\nholo notes\n```", "Read the notes."):
+                with self.subTest(label=label, text=text):
+                    t = tt.parse(FILLED.replace(f"**{label}:** ",
+                                                f"**{label}:**\n\n{text}\n\n"))
+                    self.assertEqual(getattr(t, label.lower()),
+                                     text.splitlines()[0])
+                    self.assertEqual(tt.validate(t), [])
+
+    def test_label_with_nothing_before_the_next_label_or_section_is_missing(self):
+        what, how = (next(line for line in FILLED.splitlines()
+                          if line.startswith(f"**{label}:**"))
+                     for label in ("What", "How"))
+        self.assert_problems_contain(FILLED.replace(what, "**What:**"),
+                                     "'**What:**' line missing")
+        for empty in ("**How:**", "**How:**\n\n<!-- the direction\ngoes here -->"):
+            self.assert_problems_contain(FILLED.replace(how, empty),
+                                         "'**How:**' line missing")
+        self.assertEqual(tt.parse(FILLED.replace(
+            "**Why:** Ops needs orders in spreadsheets without database access.",
+            "**Why:**")).why, "")
+
     def test_ticket_with_contract_checks_is_valid(self):
         self.assertEqual(tt.validate(tt.parse(FILLED_WITH_CONTRACTS)), [])
 

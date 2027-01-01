@@ -41,27 +41,80 @@ function withoutComments(text: string): string {
   return text.replace(commentPattern, "");
 }
 
+const fenceMark = "(?:\x60{3,}(?![^\\r\\n]*\x60)|~{3,})";
+const proseLabel = "\\*\\*(?:What|Why|How):\\*\\*[ \\t]*";
+const fieldStart = new RegExp(`^(?:${proseLabel}|## )`);
+const blockStart = new RegExp(`^ {0,3}${fenceMark}`);
+const fenceOpening = new RegExp(`^(?: {0,3}|${proseLabel})(${fenceMark})`);
+const blockBelow = new RegExp(`(?:[ \\t]*\\r?\\n)+(?= {0,3}${fenceMark})|[ \\t]*`, "y");
+
+function nextFence(fence: string, line: string): string {
+  if (!fence) return fenceOpening.exec(line)?.[1] ?? "";
+  const closing = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line)?.[1];
+  return closing && closing[0] === fence[0] && closing.length >= fence.length ? "" : fence;
+}
+
+/** Whether `text` closes `fence`. An opening fence inside an open block, past
+ *  a label or heading, starts another field's block: `fence` was never closed. */
+function closes(fence: string, text: string): boolean {
+  let open = fence;
+  let crossed = false;
+  for (const row of text.split("\n")) {
+    const next = nextFence(open, row);
+    const opening = nextFence("", row);
+    crossed = next === open && (crossed || fieldStart.test(row));
+    if (open && crossed && opening[0] === open[0] && opening.length >= open.length) return false;
+    open = next;
+  }
+  return !open;
+}
+
+/** The fence open after the line of `text` at `start`, given the one open
+ *  before it. A fence on a What, Why or How label's own line opens only when
+ *  its section closes it. */
+export function fenceAfter(fence: string, text: string, start: number): string {
+  const eol = text.indexOf("\n", start);
+  const end = eol < 0 ? text.length : eol;
+  const line = text.slice(start, end);
+  const next = nextFence(fence, line);
+  if (fence || !next || !line.startsWith("**")) return next;
+  return closes(next, text.slice(end + 1).split(sectionStart)[0]) ? next : "";
+}
+
+/** Where a label's text starts, `at` being just past the label: at the code
+ *  block below it, or else on the label's line. */
+export function labelText(text: string, at: number): number {
+  blockBelow.lastIndex = at;
+  return at + blockBelow.exec(text)![0].length;
+}
+
+/** `label`, everything up to where its text starts, as `value` needs it: a
+ *  closed code block starts on its own line, other text on the label's. */
+export function labelFor(label: string, value: string, eol: string): string {
+  const [first, ...rows] = value.split("\n");
+  let fence = blockStart.test(first) ? nextFence("", first) : "";
+  const block = !!fence && rows.some(row => !(fence = nextFence(fence, row)));
+  return block ? label.trimEnd() + eol + eol : label.replace(/\s*\n$/, " ");
+}
+
 function visibleSource(text: string) {
   let visible = "";
   const offsets: number[] = [];
   const comments: string[] = [];
   let start = 0;
   let fence = "";
-  const markers = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)/gm;
-  const tokens = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)|<!--[\s\S]*?-->/gm;
+  const markers = /^ {0,3}(?:`{3,}|~{3,})[^\r\n]*/gm;
+  const tokens = new RegExp(`${fenceOpening.source}[^\\r\\n]*|${commentPattern.source}`, "gm");
   while (start < text.length) {
     const pattern = fence ? markers : tokens;
     pattern.lastIndex = start;
     const match = pattern.exec(text);
-    const comment = match && !match[1];
+    const comment = match && match[0].startsWith("<!--");
     if (comment) comments.push(match[0]);
     const end = match ? match.index + (comment ? 0 : match[0].length) : text.length;
     visible += text.slice(start, end);
     for (let i = start; i < end; i++) offsets.push(i);
-    if (match?.[1]) {
-      if (!fence) fence = match[1];
-      else if (match[1][0] === fence[0] && match[1].length >= fence.length && !match[2].trim()) fence = "";
-    }
+    if (match && !comment) fence = fenceAfter(fence, text, match.index);
     start = match ? match.index + match[0].length : text.length;
   }
   offsets.push(text.length);
@@ -81,12 +134,8 @@ function lines(text: string): Line[] {
     const contentEnd = value ? offsets[match.index + value.length - 1] + 1 : start;
     const eolStart = offsets[match.index + content.length];
     const end = raw.endsWith("\n") ? offsets[match.index + raw.length - 1] + 1 : text.length;
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(value);
     const fenced = !!fence;
-    if (marker) {
-      if (!fence) fence = marker[1];
-      else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = "";
-    }
+    fence = fenceAfter(fence, visible, match.index);
     result.push({ start, end, contentEnd, text: value, suffix: text.slice(contentEnd, eolStart), eol: raw.slice(content.length), fenced });
   }
   return result;
@@ -127,6 +176,7 @@ const order = [
   "Summary", "What / Why / How", "Reproduce", "Mock-up", "In scope", "Out of scope", "Acceptance criteria",
   "Verify command(s)", "Contract checks", "Evidence", "Implementation notes", "Story", "Estimate & dependencies", "Open questions",
 ];
+const sectionStart = new RegExp(`^## (?:${order.map(name => name.replace(/[()]/g, "\\$&")).join("|")})[ \\t]*\\r?$`, "m");
 const labels = { what: "What", why: "Why", how: "How" };
 const scopePattern = /^- (.*)$/;
 const mockupLinkPattern = /^https?:\/\/\S+[ \t]*$/;
@@ -145,15 +195,17 @@ function paragraph(text: string, field: keyof typeof labels): Span | undefined {
   const first = rows[index];
   const source = visibleSource(text.slice(first.start, first.end - first.eol.length));
   const prefix = new RegExp(`^\\*\\*${labels[field]}:\\*\\*[ \\t]*`).exec(source.visible)![0];
-  let last = first;
-  for (const line of rows.slice(index + 1)) {
+  const start = labelText(text, first.start + source.offsets[prefix.length]);
+  let at = rows.findLastIndex(line => line.start <= start);
+  while (rows[at + 1]?.fenced) at++;
+  let last = rows[at];
+  for (const line of rows.slice(at + 1)) {
     if (htmlParagraphBoundary.test(line.text)) break;
     if (!line.text.trim() || /^(\*\*[^*\r\n]+:\*\*| {0,3}(?:>|#{1,6}(?:[ \t]|$)|[-+*][ \t]+|1[.)][ \t]+|(?:-[ \t]*){3,}$|(?:\*[ \t]*){3,}$|(?:_[ \t]*){3,}$|`{3,}|~{3,}))/.test(line.text)) break;
     last = line;
   }
-  const start = first.start + source.offsets[prefix.length];
   const end = Math.max(start, last.contentEnd);
-  return { start, end, after: last.end - last.eol.length, value: withoutComments(text.slice(start, end)).trimEnd() };
+  return { start, end, after: last.end - last.eol.length, value: visibleSource(text.slice(start, end)).visible.trimEnd() };
 }
 
 function matching(text: string, pattern: RegExp): Line[] {
@@ -320,7 +372,9 @@ function editText(text: string, field: SectionField, value: Fields[Field], eol: 
   }
   if (field === "what" || field === "why" || field === "how") {
     const span = paragraph(text, field);
-    return span ? splice(text, span.start, span.end, String(value)) : append(text, `**${labels[field]}:** ${value}`, eol);
+    if (!span) return append(text, labelFor(`**${labels[field]}:** `, String(value), eol) + value, eol);
+    const head = labelFor(text.slice(0, span.start), String(value), eol);
+    return splice(head + text.slice(span.start), head.length, head.length + span.end - span.start, String(value));
   }
   if (field === "uiChange") {
     const pattern = /^\*\*UI change:\*\*.*$/;
