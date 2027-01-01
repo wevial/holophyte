@@ -118,6 +118,14 @@ class ParkFacts:
     pr_url: str | None
     candidate_sha: str | None
     approved_sha: str | None
+    pause_note: str | None
+
+
+_PAUSE_SQL = ("(SELECT i.{} FROM interventions i"
+              " WHERE i.id = r.stopRequested AND i.\"action\" = 'pause'"
+              " AND r.endedAt IS NULL)")
+PAUSE_NOTE_SQL = _PAUSE_SQL.format("guidance")
+PAUSE_AT_SQL = _PAUSE_SQL.format("at")
 
 
 def park_facts(conn, run_id):
@@ -125,7 +133,8 @@ def park_facts(conn, run_id):
         "SELECT r.id, r.ticketId, t.linearIdentifier, t.status, t.activeRunId,"
         " t.lastRunId = r.id AND NOT EXISTS (SELECT 1 FROM runs o"
         " WHERE o.ticketId = r.ticketId AND o.id > r.id),"
-        " r.phase, r.branch, r.prUrl, r.candidateSha, r.approvedSha"
+        " r.phase, r.branch, r.prUrl, r.candidateSha, r.approvedSha,"
+        f" {PAUSE_NOTE_SQL}"
         " FROM runs r JOIN tickets t ON t.id = r.ticketId WHERE r.id = ?",
         (run_id,)).fetchone()
     if row is None:

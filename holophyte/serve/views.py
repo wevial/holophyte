@@ -182,7 +182,7 @@ def supervisor_view(project, beat, now, knobs, stale_ms=None):
 
 
 def parked_item(ticket):
-    if ticket.outcome == "paused":
+    if ticket.outcome == "paused" or ticket.pauseNote is not None:
         return paused_item(ticket)
     question = ticket.blockedQuestion or ""
     if store.read.parked_on_pull_request(ticket.outcome, ticket.prUrl,

@@ -1536,7 +1536,8 @@ with no run behind it). Its `park_kind` is the recorded `ticket.parkKind`
 from the reader (stored in `runs.parkKind`), null when unrecorded. Its `pr`
 has the same `number`, `checks`, `review`, `threads`, `open_threads` and
 `title` facts described for `pr_open` below, and is null when `pr_url`
-is absent. The `question` text is unchanged. A `pr_open` item is a `blocked_on_operator`
+is absent. The `question` text is unchanged. On the `paused` item of a run
+held where it is parked, `asked_ms` is when the pause was recorded. A `pr_open` item is a `blocked_on_operator`
 ticket whose parked run has a `pr_url` and whose recorded park kind
 (`runs.parkKind`, one of `store/enums.py` `ParkKind`) is `pull_request`,
 as a park under `[merge] mode = "pr"` records it, `ci`, as a babysit

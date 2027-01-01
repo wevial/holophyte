@@ -217,7 +217,7 @@ def _reconcile_pull_requests(target, conn, project, provider,
         elif status.closed:
             _note_closed_pr(target, conn, provider, ticket, pull, status)
         # A babysit round is many reads and writes: not on a budget already low.
-        elif not low:
+        elif not low and ticket.pauseNote is None:
             kind, reason = _wake_reason(target, conn, ticket, pull, status)
             issue = None if reason is ci_wake.EXPIRED else _rebabysit(
                 conn, ticket, pull, status, poll_ms, reason, kind, target)
