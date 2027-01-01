@@ -65,7 +65,6 @@ function MarkReady({ base, run, label }: { base: string; run: number; label: str
   const [open, setOpen] = useState(false);
   const opener = useRef<HTMLButtonElement>(null);
   const confirm = async () => {
-    if (waiting) return;
     const result = await action.mutateAsync({ label: "Mark ready for review", base, route: MARK_READY_ROUTE, body: { run }, said: `Marked ${label} ready for review.`, patch: { run, change: onCi } });
     if (result.ok) setOpen(false);
   };
