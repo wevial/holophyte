@@ -43,7 +43,8 @@ interface Daemon {
   answers?: Record<number, object | number>;
   ticketBody?: string;
   sendBack?: { ok: boolean; detail: string };
-  markReady?: { ok: boolean; detail: string };
+  /** Its answer, or a promise that holds it back. */
+  markReady?: { ok: boolean; detail: string } | Promise<{ ok: boolean; detail: string }>;
   merge?: { ok: boolean; detail: string };
   /** What `demo` answers once mark-ready is posted; its `/attention` waits on `answer`. */
   woken?: { items: Item[]; queued: Status["queued"]; answer: Promise<void> };
@@ -106,7 +107,7 @@ async function mount({ items, runs = [], actions = false, readyRuns = [9], answe
     if (url.endsWith("/actions/mark-ready")) {
       await fetchImpl(url, init);
       posted = true;
-      return Response.json(markReady);
+      return Response.json(await markReady);
     }
     return fleet(url, init);
   };
@@ -302,6 +303,28 @@ test("an ok Mark ready turns #45's Waiting row On CI at once, and the read after
   expect(readsAfterPost).toBe(1);
   expect(rows()).toEqual([]);
   expect(screen.getByRole("img", { name: "1 queued" })).toBeTruthy();
+});
+
+test("a waiting Mark ready whose confirm is closed holds its row's button, through a close and reopen of the row, and sends once", async () => {
+  const seen = await mount({ items: [draftPark], actions: true, readyRuns: [], markReady: new Promise(() => {}) });
+  const click = async (button: HTMLElement) => {
+    await act(async () => {
+      fireEvent.click(button);
+      await settle();
+    });
+  };
+  await openRow(12);
+  await click(detailButton("Mark ready for review")!);
+  await click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Mark ready for review" }));
+  await click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Cancel" }));
+  await click(detailButton("Marking…")!);
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  await openRow(12);
+  expect(rows()[0]!.querySelector("[data-pr-detail]")).toBeNull();
+  await openRow(12);
+  await click(detailButton("Marking…")!);
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  expect(seen.filter((request) => request.method === "POST").map(({ url, body }) => ({ url, body }))).toEqual([{ url: `${DEMO}/actions/mark-ready`, body: { run: 12 } }]);
 });
 
 test("Mark ready for review is absent on a ready pull request and on a daemon without actions", async () => {

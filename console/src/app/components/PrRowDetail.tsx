@@ -5,7 +5,7 @@ import type { PrOpenItem, PullRequestFacts } from "../../lib/contract.gen";
 import type { HostRecord } from "../../lib/hosts";
 import { prLabel } from "../../lib/shipped";
 import type { AttentionItem } from "../../lib/types";
-import { useAction } from "../actions";
+import { useAction, useInFlight } from "../actions";
 import type { ContractBodies } from "../fleet";
 import { useTicket } from "../queries";
 import { runPage } from "../run";
@@ -56,18 +56,22 @@ function SendBackBox({ base, run, label, onClose }: { base: string; run: number;
 
 const onCi = (item: PrOpenItem): PrOpenItem => ({ ...item, park_kind: "ci", pr: { ...item.pr, state: "ready", checks: "pending" } });
 
+const MARKING = "Marking…";
+const MARK_READY_ROUTE = "/actions/mark-ready";
+
 function MarkReady({ base, run, label }: { base: string; run: number; label: string }) {
   const action = useAction();
+  const waiting = useInFlight(base, MARK_READY_ROUTE, { run });
   const [open, setOpen] = useState(false);
   const opener = useRef<HTMLButtonElement>(null);
   const confirm = async () => {
-    if (action.isPending) return;
-    const result = await action.mutateAsync({ label: "Mark ready for review", base, route: "/actions/mark-ready", body: { run }, said: `Marked ${label} ready for review.`, patch: { run, change: onCi } });
+    if (waiting) return;
+    const result = await action.mutateAsync({ label: "Mark ready for review", base, route: MARK_READY_ROUTE, body: { run }, said: `Marked ${label} ready for review.`, patch: { run, change: onCi } });
     if (result.ok) setOpen(false);
   };
   return (
     <>
-      <Btn ref={opener} onClick={() => { action.reset(); setOpen(true); }}>
+      <Btn ref={opener} busy={waiting} busyLabel={MARKING} onClick={() => { action.reset(); setOpen(true); }}>
         Mark ready for review
       </Btn>
       {open && (
@@ -75,8 +79,8 @@ function MarkReady({ base, run, label }: { base: string; run: number; label: str
           label="Mark ready for review"
           heading={`Mark ${label} ready for review?`}
           confirm="Mark ready for review"
-          busyLabel="Marking…"
-          busy={action.isPending}
+          busyLabel={MARKING}
+          busy={waiting}
           onCancel={() => { setOpen(false); opener.current?.focus(); }}
           onConfirm={() => void confirm()}
           refusal={action.data && !action.data.ok && <p role="alert" data-action-detail className="mt-3 break-words font-mono text-[12px] text-bad">{action.data.detail}</p>}

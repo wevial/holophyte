@@ -1,6 +1,6 @@
 import { Fragment, useState, type ReactNode } from "react";
 import type { MergeQueue, MergeQueueEntry } from "../../lib/contract.gen";
-import { useAction } from "../actions";
+import { useAction, useInFlight } from "../actions";
 import { jumpCost } from "../mergeQueue";
 import { Btn } from "./Btn";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -10,6 +10,8 @@ import { TitleText } from "./TitleText";
 import { useToast } from "./Toast";
 
 const JUMP = "Jump to front";
+const JUMPING = "Jumping…";
+const JUMP_ROUTE = "/actions/queue-jump";
 const REMOVE = "Remove from queue";
 
 export interface QueueDaemon {
@@ -76,14 +78,15 @@ export function JumpToFront({ queue, entry, daemon }: { queue: MergeQueue; entry
   const action = useAction();
   const [open, setOpen] = useState(false);
   const number = entry.pr.number;
+  const waiting = useInFlight(daemon.base, JUMP_ROUTE, { pr: number });
   const refused = action.data != null && !action.data.ok ? action.data.detail : null;
   const confirm = async () => {
-    const result = await action.mutateAsync({ label: JUMP, base: daemon.base, route: "/actions/queue-jump", body: { pr: number }, said: `#${number} jumped to the front` });
+    const result = await action.mutateAsync({ label: JUMP, base: daemon.base, route: JUMP_ROUTE, body: { pr: number }, said: `#${number} jumped to the front` });
     if (result.ok) setOpen(false);
   };
   return (
     <>
-      <Btn onClick={() => { action.reset(); setOpen(true); }}>
+      <Btn busy={waiting} busyLabel={JUMPING} onClick={() => { action.reset(); setOpen(true); }}>
         <JumpIcon />
         {JUMP}
       </Btn>
@@ -92,8 +95,8 @@ export function JumpToFront({ queue, entry, daemon }: { queue: MergeQueue; entry
           label={`Jump · ${daemon.project}`}
           heading={`Jump #${number} to the front?`}
           confirm={JUMP}
-          busyLabel="Jumping…"
-          busy={action.isPending}
+          busyLabel={JUMPING}
+          busy={waiting}
           onConfirm={() => void confirm()}
           onCancel={() => setOpen(false)}
           refusal={refused != null && <p role="alert" data-jump-refusal className={`mt-3 text-bad ${detailLine}`}>{refused}</p>}
