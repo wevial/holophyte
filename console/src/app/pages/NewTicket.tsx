@@ -21,30 +21,31 @@ import { CRUMB_LINK, FORM_CARD, GHOST, SAVE_CARD } from "./runShared";
 const FIELDS = ["title", "summary", "what", "why", "how", "inScope", "outOfScope", "verify", "notes"] as const;
 type TextField = typeof FIELDS[number];
 
-/** Whether a date input can hold `value`: empty, or a calendar day from year 1
- *  to the last one a `Date` reaches, its year in four digits or more. */
-function isDateInput(value: string) {
-  const [, year, month, day] = /^(\d{4,6})-(\d{2})-(\d{2})$/.exec(value) ?? [];
-  if (!year) return value === "";
-  return Number(year) > 0 && new Date(`+${year.padStart(6, "0")}-${month}-${day}T00:00:00Z`).getUTCDate() === Number(day);
-}
-
 const enteredSchema = z.object({
   values: z.record(z.enum(FIELDS), z.string()),
-  criteria: z.array(z.string()).min(1),
-  estimate: z.string().regex(/^(?:-?\d*\.?\d+(?:[eE][-+]?\d+)?)?$/).refine(draft => Number.isFinite(Number(draft))),
+  criteria: z.array(z.string()),
+  estimate: z.string(),
   dependsOn: z.array(z.string()),
   dependency: z.string(),
   uiChange: z.string().nullable(),
   blastRadius: z.string().nullable(),
   mockupLink: z.string(),
   mockupBoards: z.string(),
-  approved: z.string().refine(isDateInput),
+  approved: z.string(),
   approvedEntered: z.boolean(),
   approvedNote: z.string(),
   evidence: z.array(z.object({ file: z.string(), state: z.string() })),
 });
 type Entered = z.infer<typeof enteredSchema>;
+
+/** A checksum of a draft's stored values. The boxes differ by browser in what
+ *  they let be entered, so values are trusted for being the ones Save draft
+ *  wrote, not for how they look. */
+function sealOf(entered: Entered) {
+  let seal = 5381;
+  for (const unit of JSON.stringify(entered).split("")) seal = Math.imul(seal, 33) ^ unit.charCodeAt(0);
+  return seal >>> 0;
+}
 
 const emptyValues = () => Object.fromEntries(FIELDS.map(field => [field, ""])) as Record<TextField, string>;
 const draftKey = (project: string) => `holo.newTicket.${project}`;
@@ -63,7 +64,7 @@ function readDraft(project: string) {
       !Number.isFinite(new Date(draft.savedAt).getTime()) ||
       !(draft.priority === null || (Number.isInteger(draft.priority) && draft.priority >= 0 && draft.priority <= 4))) return null;
     const entered = enteredSchema.safeParse(draft.entered);
-    return { entered: entered.success ? entered.data : enteredIn(draft.body), priority: draft.priority as number | null, savedAt: draft.savedAt as number | null };
+    return { entered: entered.success && sealOf(draft.entered) === draft.seal ? entered.data : enteredIn(draft.body), priority: draft.priority as number | null, savedAt: draft.savedAt as number | null };
   } catch {
     return null;
   }
@@ -229,7 +230,7 @@ export function NewTicket() {
       mockupLink, mockupBoards, approved, approvedEntered, approvedNote, evidence,
     };
     try {
-      localStorage.setItem(draftKey(project), JSON.stringify({ body, entered, priority, savedAt: Date.now() }));
+      localStorage.setItem(draftKey(project), JSON.stringify({ body, entered, seal: sealOf(entered), priority, savedAt: Date.now() }));
       setStoredApart(false);
       if (handed != null) void navigate({ to: "/tickets/$project/new", params: { project }, search: {}, replace: true });
       toast("Draft kept in this browser.");

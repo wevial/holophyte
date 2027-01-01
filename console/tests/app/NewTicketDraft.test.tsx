@@ -436,40 +436,64 @@ test("an approval date entered on the day of saving is kept when the change is m
   expect(approvedOn().value).toBe("2026-10-19");
 });
 
-test.each(["10000-10-19", "275760-09-13", "0001-01-01", "2028-02-29"])("a stored approval date of %s, which a browser's date box can hold, keeps every stored value", async date => {
+test("an estimate typed in exponent form reopens as typed and files the same body", async () => {
   const typed = { ...values, AC1: "Each note shows.", Summary: unclosed };
   const answer = fakeFetch(() => Response.json({ problems: ["Complete the ticket"] }, { status: 422 }));
-  await mount();
-  await fillEveryField(typed);
+  await mount("demo", fleet(answer.fetchImpl));
+  await fillEveryField(typed, "4.e1");
+  await press("File ticket");
   await press("Save draft");
   cleanup();
-  const draft = JSON.parse(storage.getItem(key)!) as { entered: object };
-  // happy-dom's date box holds four-digit years only, so the date is stored directly and read from the filed body.
-  storage.setItem(key, JSON.stringify({ ...draft, entered: { ...draft.entered, approved: date } }));
   await mount("demo", fleet(answer.fetchImpl));
-  for (const [name, value] of Object.entries({ ...extras, ...typed })) expect((screen.getByRole("textbox", { name }) as HTMLInputElement).value).toBe(value);
+  expectEveryField(typed, "4.e1");
   await press("File ticket");
-  expect((answer.seen[0]!.body as { body: string }).body).toMatch(new RegExp(`^approved = "?${date}"?$`, "m"));
+  const [composed, reopened] = answer.seen.map(each => (each.body as { body: string }).body);
+  expect(composed).toContain("estimate = 40\n");
+  expect(reopened).toBe(composed!);
+});
+
+test.each(["TBD", "0000001-01-01", "10000-10-19"])("edits to a body-only draft approved %s survive saving it again", async approved => {
+  const body = `+++\nui_change = "major"\nestimate = 30\ndepends_on = []\n\n[mockup]\nurl = "https://claude.ai/artifact/abc123"\napproved = "${approved}"\n+++\n# ${title}\n\n## Summary\n\nThe run page lists each steer note.\n\n## What / Why / How\n\n**What:** Show the notes.\n\n## In scope\n\n- The run card\n`;
+  storage.setItem(key, JSON.stringify({ body, priority: 2, savedAt: NOW }));
+  await mount();
+  await type("Summary", scoped);
+  await type("Depends on", "demo-1");
+  await press("Save draft");
+  cleanup();
+  const answer = fakeFetch(() => Response.json({ problems: ["Complete the ticket"] }, { status: 422 }));
+  await mount("demo", fleet(answer.fetchImpl));
+  for (const [name, value] of Object.entries({ Title: title, Summary: scoped, "In scope": "The run card", "Depends on": "demo-1" })) {
+    expect((screen.getByRole("textbox", { name }) as HTMLInputElement).value).toBe(value);
+  }
+  await press("File ticket");
+  expect((answer.seen[0]!.body as { body: string }).body).toContain(`approved = "${approved}"\n`);
 });
 
 test("a draft whose stored values are missing or malformed is read from its body", async () => {
   const typed = { ...values, AC1: "Each note shows." };
   await mount();
   await fillEveryField(typed);
+  await type("Depends on", "demo-1");
   await press("Save draft");
   const { entered, ...draft } = JSON.parse(storage.getItem(key)!) as { entered: { values: Record<string, string> } };
-  const reopen = async (stored: unknown) => {
+  // The body holds no text left in the Depends on box, so the box tells which of the two was read.
+  const expectRead = async (stored: unknown, dependency: string) => {
     cleanup();
     storage.setItem(key, JSON.stringify({ ...draft, entered: stored }));
     await mount();
-  };
-  const other = { ...entered, values: { ...entered.values, title: "Held beside the body" } };
-  await reopen(other);
-  expectEveryField({ ...typed, Title: "Held beside the body" });
-  for (const stored of [undefined, null, "text", { ...other, values: { ...other.values, how: undefined } }, { ...other, criteria: [] }, { ...other, estimate: "soon" }, { ...other, estimate: "Infinity" }, ...["2026-02-30", "2026-13-01", "0000-01-01", "275760-09-14", "soon"].map(approved => ({ ...other, approved })), { ...other, evidence: [{ file: 1, state: "" }] }]) {
-    await reopen(stored);
     expectEveryField(typed);
-  }
+    expect((screen.getByRole("textbox", { name: "Depends on" }) as HTMLInputElement).value).toBe(dependency);
+  };
+  await expectRead(entered, "demo-1");
+  for (const stored of [
+    undefined, null, "text",
+    { ...entered, values: { ...entered.values, how: undefined } },
+    { ...entered, values: { ...entered.values, title: "Bad\nTitle" } },
+    { ...entered, criteria: [] },
+    { ...entered, evidence: [{ file: 1, state: "" }] },
+    ...["soon", "Infinity"].map(estimate => ({ ...entered, estimate })),
+    ...["2026-02-30", "0000-01-01"].map(approved => ({ ...entered, approved })),
+  ]) await expectRead(stored, "");
 });
 
 test("Save draft preserves Markdown headings in prose across repeated saves", async () => {
