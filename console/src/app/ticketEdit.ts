@@ -1,4 +1,4 @@
-import { clampEstimate, commented, composeBody, criterionDetails, fieldOf, labelFor, parseBody, segments, withCriteria, withCriterion, withField, type Evidence, type Segment, type TicketForm } from "./ticketForm";
+import { clampEstimate, composeBody, criterionDetails, fenceAfter, fieldOf, labelFor, labelText, parseBody, withCriteria, withCriterion, withField, type Evidence, type TicketForm } from "./ticketForm";
 import { headerSpan, readHeader } from "./ticketHeader";
 
 const TITLE = "Title";
@@ -11,8 +11,7 @@ const titleStart = (preamble: string) => headerSpan(preamble)?.close ?? 0;
 
 /** The sections the edit form draws as fields, each with the shape its
  *  fields hold whole; a section of another shape, or holding a comment, is
- *  edited as plain text under "Other sections" like every undrawn one. What,
- *  Why and How hold a comment shown as code. */
+ *  edited as plain text under "Other sections" like every undrawn one. */
 const SHAPES: Record<string, (text: string) => boolean> = {
   "Summary": () => true,
   "What / Why / How": () => true,
@@ -40,8 +39,7 @@ export function rawParts(body: string): Set<string> {
   if (title.includes("<!--") || preamble.length > 1 || (preamble.length === 1 && !/^# /.test(preamble[0]!))) raw.add(TITLE);
   for (const name of Object.keys(SHAPES)) {
     const section = form.sections.find(each => each.name === name);
-    const comment = name === PROSE_SECTION ? commented : (text: string) => text.includes("<!--");
-    if (section && (comment(section.text) || !SHAPES[name]!(section.text))) raw.add(name);
+    if (section && (section.text.includes("<!--") || !SHAPES[name]!(section.text))) raw.add(name);
   }
   if (raw.has("What / Why / How") && form.sections.some(section => section.name === "Mock-up")) raw.add("Mock-up");
   return raw;
@@ -85,7 +83,24 @@ const FIELD_NAMES: [keyof Omit<EditFields, "others" | "criteriaFrom" | "criteria
 ];
 
 const PROSE_SECTION = "What / Why / How";
+const LABEL = /^\*\*(What|Why|How|UI change|Blast radius):\*\*[ \t]*/;
 const LABELLED = { What: "what", Why: "why", How: "how" } as const;
+type Segment = { label: string | null; start: number; value: number; end: number };
+
+/** What / Why / How's `text` cut at each label line outside a fence: a
+ *  label's text runs to the next label, so it may hold several paragraphs. */
+function segments(text: string): Segment[] {
+  const found: Segment[] = [{ label: null, start: 0, value: 0, end: text.length }];
+  let fence = "";
+  for (const line of text.matchAll(/[^\n]+|\n/g)) {
+    const label = fence ? null : LABEL.exec(line[0]);
+    fence = fenceAfter(fence, text, line.index);
+    if (!label) continue;
+    found[found.length - 1]!.end = line.index;
+    found.push({ label: label[1]!, start: line.index, value: labelText(text, line.index + label[0].length), end: text.length });
+  }
+  return found;
+}
 
 /** The segment each of What, Why and How is read from: its label's first. */
 function owners(found: Segment[]): Map<Segment, "what" | "why" | "how"> {

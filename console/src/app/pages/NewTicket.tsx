@@ -13,7 +13,7 @@ import { useToast } from "../components/Toast";
 import { switcherRows } from "../projects";
 import { useBoards, useReadiness } from "../queries";
 import { PollDepsContext, useConsolePeers } from "../scope";
-import { blankForm, clampEstimate, composeBody, fieldOf, parseBody, segments, withField, type Evidence } from "../ticketForm";
+import { blankForm, clampEstimate, composeBody, fenceAfter, fieldOf, labelText, parseBody, withField, type Evidence } from "../ticketForm";
 import { hostCards } from "../tickets";
 import { CRUMB_LINK, FORM_CARD, GHOST, SAVE_CARD } from "./runShared";
 
@@ -65,18 +65,22 @@ function handedDraft(body: string) {
   }
 }
 
-/** Each of What, Why and How as typed, up to the blank line the draft's body
- *  puts after it; one whose label stands twice is read from the last. */
 function restoreProse(prose: string, values: Record<TextField, string>) {
-  const found = segments(prose);
-  for (const [label, field] of [["What", "what"], ["Why", "why"], ["How", "how"]] as const) {
-    const own = found.filter(segment => segment.label === label);
-    const last = own[own.length - 1];
-    if (!last) continue;
-    const text = prose.slice(last.value, last.end);
-    const typed = text.replace(/\r?\n\r?\n$/, "");
-    values[field] = own.length > 1 || typed === text ? text.trimEnd() : typed;
+  let fence = "";
+  let field: "what" | "why" | "how" | null = null;
+  let start = 0;
+  const finish = (end: number) => {
+    if (field) values[field] = prose.slice(start, end).trimEnd();
+  };
+  for (const line of prose.matchAll(/[^\n]+|\n/g)) {
+    const label = fence ? null : /^\*\*(What|Why|How|UI change|Blast radius):\*\*[ \t]*/.exec(line[0]);
+    fence = fenceAfter(fence, prose, line.index);
+    if (!label) continue;
+    finish(line.index);
+    field = label[1] === "What" ? "what" : label[1] === "Why" ? "why" : label[1] === "How" ? "how" : null;
+    start = labelText(prose, line.index + label[0].length);
   }
+  finish(prose.length);
 }
 
 function clearDraft(project: string) {

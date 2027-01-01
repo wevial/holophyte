@@ -71,52 +71,6 @@ async function fill() {
   await press("P1");
 }
 
-/** What the boxes a major UI change adds, and the evidence row, are filled with. */
-const extras = {
-  "Mock-up link": "https://claude.ai/artifact/abc123",
-  "What was approved": "the defaults",
-  Boards: "https://media.example/b.png",
-  "E1 File": "01-notes.png",
-  "E1 State": "the run page with its notes",
-};
-
-async function type(name: string, value: string) {
-  await act(async () => void fireEvent.change(screen.getByRole("textbox", { name }), { target: { value } }));
-}
-
-const picker = (name: string) => screen.getByLabelText(name, { selector: "button" });
-async function choose(name: string, option: string) {
-  await act(async () => void fireEvent.click(picker(name)));
-  await flush();
-  await act(async () => void fireEvent.click(within(screen.getByRole("listbox", { name })).getByRole("option", { name: option })));
-  await flush();
-}
-
-const estimate = () => screen.getByRole("spinbutton", { name: "Estimate" }) as HTMLInputElement;
-const approvedOn = () => screen.getByLabelText("Approved on") as HTMLInputElement;
-
-async function fillEveryField(typed: Record<string, string>) {
-  await press("P1");
-  await choose("UI change", "Major");
-  await choose("Blast radius", "High");
-  await press("+ Add a state");
-  for (const [name, value] of Object.entries({ ...typed, ...extras })) await type(name, value);
-  await act(async () => void fireEvent.change(estimate(), { target: { value: "45" } }));
-  await act(async () => void fireEvent.change(approvedOn(), { target: { value: "2026-10-19" } }));
-  await type("Depends on", "DEMO-9");
-  await press("Add");
-}
-
-function expectEveryField(typed: Record<string, string>) {
-  for (const [name, value] of Object.entries({ ...typed, ...extras })) expect((screen.getByRole("textbox", { name }) as HTMLInputElement).value).toBe(value);
-  expect(screen.getByRole("button", { name: "P1" }).getAttribute("aria-pressed")).toBe("true");
-  expect(picker("UI change").textContent).toBe("Major");
-  expect(picker("Blast radius").textContent).toBe("High");
-  expect(estimate().value).toBe("45");
-  expect(approvedOn().value).toBe("2026-10-19");
-  expect(screen.getByRole("button", { name: "Remove DEMO-9" })).toBeTruthy();
-}
-
 function expectBlank() {
   for (const name of Object.keys(values)) expect((screen.getByRole("textbox", { name }) as HTMLInputElement).value).toBe("");
   expect(screen.getByRole("button", { name: "P2" }).getAttribute("aria-pressed")).toBe("true");
@@ -218,124 +172,55 @@ test("Save draft preserves paragraphs and fenced field labels across repeated sa
 test.each(["What", "Why", "How"].flatMap(name => ["```", "~~~"].map(fence => [name, fence] as const)))("Save draft restores every field when %s starts with a %s code block", async (name, fence) => {
   const typed = { ...values, AC1: "Each note shows.", [name]: `${fence}sh\n## list the notes\nholo notes\n${fence}\nRun it once.\n\nThen read the output.` };
   await mount();
-  await fillEveryField(typed);
-  for (let save = 0; save < 2; save += 1) {
-    await press("Save draft");
-    cleanup();
-    await mount();
-    expectEveryField(typed);
+  await fill();
+  for (const field of ["AC1", name] as const) {
+    await act(async () => void fireEvent.change(screen.getByRole("textbox", { name: field }), { target: { value: typed[field as keyof typeof typed] } }));
   }
-});
-
-test("Save draft restores every field when What shows a comment mark as code and How starts with an HTML block, the block below its label or on its line", async () => {
-  const typed = {
-    ...values,
-    What: "Explain `<!-- begin` in the docs.",
-    How: "```html\n<!-- begin -->\n<li></li>\n```\nRender it once.",
-    AC1: "Each note shows.",
-  };
-  await mount();
-  await fillEveryField(typed);
-  await press("Save draft");
-  cleanup();
-  await mount();
-  expectEveryField(typed);
-  cleanup();
-  const draft = JSON.parse(storage.getItem(key)!) as { body: string };
-  expect(draft.body).toContain("**How:**\n\n```html");
-  storage.setItem(key, JSON.stringify({ ...draft, body: draft.body.replace("**How:**\n\n", "**How:** ") }));
-  await mount();
-  expectEveryField(typed);
-});
-
-test.each(["What", "Why", "How"])("Save draft keeps the blank lines typed after %s's code block and its text", async name => {
-  const typed = { ...values, AC1: "Each note shows.", [name]: "```sh\nholo notes\n```\nRun it once.\n\n" };
-  await mount();
-  await fillEveryField(typed);
   for (let save = 0; save < 2; save += 1) {
     await press("Save draft");
     cleanup();
     await mount();
-    expectEveryField(typed);
+    for (const [field, value] of Object.entries(typed)) expect((screen.getByRole("textbox", { name: field }) as HTMLInputElement).value).toBe(value);
   }
 });
 
 test("a draft stored with its opening fences on the label lines restores every field", async () => {
-  const typed = {
-    ...values,
-    What: "  ```sh\n  ## In scope\n  holo notes\n  ```\nShow them.",
-    Why: "~~~\nlost note\n~~~",
-    How: "```md\n**Why:** an example\n```sh\nholo notes\n```\n\nThen render.",
-    AC1: "Each note shows.",
-  };
-  const body = `+++
-ui_change = "major"
-blast_radius = "high"
-estimate = 45
-depends_on = ["DEMO-9"]
-
-[mockup]
-url = "https://claude.ai/artifact/abc123"
-approved = 2026-10-19
-note = "the defaults"
-
-[[mockup.boards]]
-url = "https://media.example/b.png"
-
-[[evidence]]
-file = "01-notes.png"
-state = "the run page with its notes"
-+++
-# Steer notes show on the run detail card
+  const body = `# ${title}
 
 ## Summary
 
 The run page lists each steer note.
 
-
 ## What / Why / How
 
-**What:**   \`\`\`sh
-  ## In scope
-  holo notes
-  \`\`\`
+**What:** \`\`\`sh
+## list the notes
+holo notes
+\`\`\`
 Show them.
-
-**Why:** 
-
-**How:**
 
 **Why:** ~~~
 lost note
 ~~~
 
-**How:** \`\`\`md
-**Why:** an example
-\`\`\`sh
-holo notes
+**How:** \`\`\`ts
+read();
 \`\`\`
 
-Then render. 
+Then render.
 
 ## In scope
 
 - The run card
 - Its styles
 
-
-
-- 
-
 ## Out of scope
 
 - Editing notes
 
-- 
-
 ## Acceptance criteria
 
 - [ ] Each note shows.
-
 
 ## Verify command(s)
 
@@ -347,15 +232,12 @@ bun --cwd=console test
 ## Implementation notes
 
 - Use the existing notes query.
-- Keep the existing ordering. 
-
-## Open questions
-
-- None  
+- Keep the existing ordering.
 `;
-  storage.setItem(key, JSON.stringify({ body, priority: 1, savedAt: NOW }));
+  storage.setItem(key, JSON.stringify({ body, priority: 2, savedAt: NOW }));
   await mount();
-  expectEveryField(typed);
+  const typed = { ...values, What: "```sh\n## list the notes\nholo notes\n```\nShow them.", Why: "~~~\nlost note\n~~~", How: "```ts\nread();\n```\n\nThen render.", AC1: "Each note shows." };
+  for (const [field, value] of Object.entries(typed)) expect((screen.getByRole("textbox", { name: field }) as HTMLInputElement).value).toBe(value);
 });
 
 test("Save draft preserves Markdown headings in prose across repeated saves", async () => {

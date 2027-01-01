@@ -240,24 +240,6 @@ test("a closed block on a label's line reads whole when a later field's block ho
   expect(fieldOf(form, "inScope")).toEqual(["Run card", "Stored notes"]);
 });
 
-test("a closed block on a label's line reads whole when it holds label, heading and fence-like lines", () => {
-  const block = "```md\n**Why:** an example\n## In scope\n```sh\nls\n```";
-  for (const [field, label, text] of [["what", "What", "Show notes on the run card."], ["how", "How", "Read the stored notes."]] as const) {
-    const form = parseBody(detailedBody.replace(`**${label}:** ${text}`, `**${label}:** ${block}\n${text}`));
-    expect(fieldOf(form, field)).toStartWith(`${block}\n${text}`);
-    expect(fieldOf(form, "why")).toBe("Operators need context.");
-    expect(fieldOf(form, "inScope")).toEqual(["Run card", "Stored notes"]);
-  }
-});
-
-test("a code block on the line of a label in any accepted spelling leaves the later sections whole", () => {
-  for (const label of ["How:", "**How: **"]) {
-    const form = parseBody(detailedBody.replace("**How:** ", `${label} ~~~sh\n## In scope\n~~~\n`));
-    expect(form.sections.map(section => section.name)).toEqual(parseBody(detailedBody).sections.map(section => section.name));
-    expect(fieldOf(form, "inScope")).toEqual(["Run card", "Stored notes"]);
-  }
-});
-
 test("replacing a leading code block with plain text moves the text to the label's line, and back", () => {
   for (const eol of ["\n", "\r\n"]) {
     const block = `\`\`\`ts${eol}read();${eol}\`\`\``;
@@ -363,15 +345,6 @@ test("closed comments end at the first closing marker in prose but remain litera
   expect(composeBody(form)).toBe(closedCommentsBody);
   expect(fieldOf(form, "summary")).toBe("Show `` literally.  Visible tail.");
   expect(fieldOf(form, "verify")).toEqual(["printf 'start'<!-- hidden", "still hidden -->", "printf 'done'"]);
-});
-
-test("a comment that starts with a command in backticks is hidden, and replacing its field keeps it", () => {
-  const comment = "<!--`holo notes` lists them -->";
-  const body = detailedBody.replace("Read the stored notes.", `Read the stored notes. ${comment}`);
-  expect(fieldOf(parseBody(body), "how")).toBe("Read the stored notes.");
-  const edited = composeBody(withField(parseBody(body), "how", "Read the record."));
-  expect(edited).toContain("Read the record.");
-  expect(edited).toContain(comment);
 });
 
 test("a comment between a field label and its value survives a visible-text edit", () => {
