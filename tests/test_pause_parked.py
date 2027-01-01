@@ -18,7 +18,7 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 import test_pullrequest_parked  # noqa: E402
 from fake_agent import APPROVE, Commit, Idle  # noqa: E402
-from loop_fixture import MergeModeFixture, StubProvider  # noqa: E402
+from loop_fixture import MergeModeFixture, StubProvider, a_task  # noqa: E402
 
 import holophyte.cli.entry  # noqa: E402
 import holophyte.host.reconcile  # noqa: E402
@@ -26,6 +26,20 @@ import store  # noqa: E402
 from holophyte.serve.views import attention  # noqa: E402
 
 BOARD = '[board]\nproject_id = "p-1"\nteam = "T"\n'
+
+
+class PausedWhileParking(StubProvider):
+    """A board the operator pauses from as the ticket leaves In Progress:
+    after the worker's last stop check, before the run is parked."""
+
+    def __init__(self, pause):
+        super().__init__(a_task())
+        self.pause = pause
+
+    def set_state(self, issue_id, state):
+        super().set_state(issue_id, state)
+        if state == "Todo":
+            self.pause()
 
 
 class PauseParkedTests(MergeModeFixture):
@@ -93,6 +107,32 @@ class PauseParkedTests(MergeModeFixture):
         self.assertIn("the scripted work", self.subjects())
         self.assertEqual(self.read("SELECT outcome FROM runs ORDER BY id"),
                          [("abandoned",), ("merged",)])
+
+    def test_a_pause_the_worker_never_acted_on_holds_the_run_it_parked(self):
+        paused_in = []
+
+        def pause():
+            paused_in.extend(self.read("SELECT phase FROM runs"))
+            self.cli("--pause", "KO-131", "--note", "hold the release")
+
+        self.configure(BOARD + '[merge]\napprove = "human"\n')
+        self.loop(Commit("the scripted work"), APPROVE,
+                  provider=PausedWhileParking(pause))
+        self.assertEqual(len(paused_in), 1)
+        self.assertNotIn(paused_in[0][0], store.PARKED_PHASES)
+        self.assertEqual(self.read("SELECT phase, endedAt FROM runs"),
+                         [("awaiting_merge_approval", None)])
+
+        refusal = self.cli("--approve", "KO-131")
+
+        self.assertIn("paused: hold the release", refusal)
+        self.assertEqual(self.read("SELECT status FROM tickets"),
+                         [("blocked_on_operator",)])
+
+        self.cli("--resume", "KO-131", "--note", "release is out")
+        self.cli("--approve", "KO-131")
+
+        self.assertEqual(self.read("SELECT status FROM tickets"), [("ready",)])
 
     def test_green_checks_release_a_paused_run_only_after_its_resume(self):
         self.parked_on_quiet_checks()
