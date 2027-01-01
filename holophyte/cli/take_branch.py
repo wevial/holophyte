@@ -97,7 +97,17 @@ def take_branch(target, identifier, branch, note):
               f" (revision {moved}); {branch} is kept as it was")
     finally:
         conn.close()
-    adopt_legacy_state(target.path, target.holo_dir)
+    _adopt(target, identifier)
+
+
+def _adopt(target, identifier):
+    try:
+        adopt_legacy_state(target.path, target.holo_dir)
+    except (OSError, SystemExit) as failed:
+        print(f"[holo2] {identifier}: the take is done, but adopting the older"
+              f" state layout into {target.holo_dir} failed: {failed}; fix that"
+              " before the next factory command, which adopts what is left",
+              file=sys.stderr)
 
 
 def _ticket(target, conn, identifier, board_team):
@@ -140,8 +150,9 @@ def _waiting(conn, ticket_id, board_team):
 
 
 def _open_pull(target, branch):
-    pushed = _git(target.path, "remote", "get-url", "--push", "--all", "origin")
-    addresses = [github.origin_url(target) or "", *pushed.stdout.splitlines()]
+    addresses = [address for which in ((), ("--push", "--all"))
+                 for address in _git(target.path, "remote", "get-url", *which,
+                                     "origin").stdout.splitlines()]
     for address in dict.fromkeys(addresses):
         repository = _github_repository(target, address)
         pull = repository and _pull_headed_by(target, repository, branch)

@@ -32,6 +32,7 @@ import store  # noqa: E402
 import store.board  # noqa: E402
 import store.tickets  # noqa: E402
 from holophyte.board.provider import board_for  # noqa: E402
+from holophyte.config.project import Project  # noqa: E402
 from holophyte.loop.claim import claimed_run  # noqa: E402
 from holophyte.loop.runs import open_store  # noqa: E402
 from holophyte.review.freshness import park_stale  # noqa: E402
@@ -81,6 +82,8 @@ class TakeBranchTests(LoopFixture):
 
     def origin(self):
         origin = self.target.parent / "origin.git"
+        if origin.exists():
+            return
         self.git("init", "-q", "--bare", "-b", "main", str(origin))
         self.git("remote", "add", "origin", str(origin))
         self.git("push", "-q", "origin", "main")
@@ -209,6 +212,25 @@ class TakeBranchTests(LoopFixture):
         self.assertEqual(code, 0, said)
         self.assertFalse(legacy.exists())
         self.conn = open_store(self.project)
+        self.addCleanup(self.conn.close)
+        self.assertEqual(self.ticket(), ("ready", "ready"))
+
+    def test_a_take_whose_adoption_fails_is_reported_as_done(self):
+        _, worktree = self.backlog()
+        sha = self.branch()
+        self.conn.close()
+        legacy = self.target.parent / f"{self.target.name}.holophyte"
+        self.project.holo_dir.rename(legacy)
+        self.project.holo_dir.symlink_to(self.target.parent / "no-such-directory")
+
+        code, said = self.take()
+
+        self.assertEqual(code, 0, said)
+        self.assertIn("the take is done", said)
+        self.assertIn(str(self.project.holo_dir), said)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=worktree).strip(), sha)
+        self.project.holo_dir.unlink()
+        self.conn = open_store(Project.locate(self.target))
         self.addCleanup(self.conn.close)
         self.assertEqual(self.ticket(), ("ready", "ready"))
 
@@ -478,10 +500,16 @@ class TakeBranchTests(LoopFixture):
         worktree.mkdir(parents=True)
         self.assert_refused(str(worktree), "already exists")
 
+    def origin_pushes_to(self, address):
+        """A local `origin` that fetches for real and pushes to `address`."""
+        self.origin()
+        self.git("config", "remote.origin.pushurl", address)
+
     def github(self, answer, origin="https://github.com/example/repo",
                host="github.com"):
         """A `gh` on PATH, logged in to git.corp.example, that runs `answer`
         with the query's variables in $asked when the query is for `host`."""
+        self.origin_pushes_to(origin)
         bindir = self.target.parent / "bin"
         bindir.mkdir(exist_ok=True)
         gh = bindir / "gh"
@@ -492,13 +520,11 @@ class TakeBranchTests(LoopFixture):
                       f"assert {host!r} in sys.argv, sys.argv\n"
                       "asked = json.load(sys.stdin)['variables']\n" + answer)
         gh.chmod(0o755)
-        for patcher in (
-                patch.dict(os.environ, {"PATH": f"{bindir}:{os.environ['PATH']}",
-                                        "GH_ENTERPRISE_TOKEN": "dummy"}),
-                patch.object(holophyte.pr.github, "origin_url",
-                             return_value=origin)):
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = patch.dict(os.environ, {
+            "PATH": f"{bindir}:{os.environ['PATH']}",
+            "GH_ENTERPRISE_TOKEN": "dummy"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def pulls(self, head=(), named=(), **kwargs):
         """GitHub's answer for example/repo's SOURCE: the open pull requests
@@ -566,17 +592,33 @@ class TakeBranchTests(LoopFixture):
         self.git("config", "core.sshCommand", str(configured))
         self.assert_refused(SOURCE, url)
 
-    def test_the_head_of_a_pull_request_from_origins_push_repository_is_refused(self):
+    def test_origins_fetch_and_push_repositories_are_both_asked(self):
         self.backlog()
         self.branch()
-        self.origin()
-        self.git("config", "remote.origin.pushurl",
-                 "https://github.com/fork/repo.git")
-        url = "https://github.com/example/repo/pull/7"
-        self.github("pulls = [{'url': %r}] if asked['owner'] == 'fork' else []\n"
+        self.github("pulls = [{'url': os.environ['PULL']}]"
+                    " if asked['owner'] == os.environ['OWNER'] else []\n"
                     "print(json.dumps({'data': {'repository': {'ref':"
-                    " {'associatedPullRequests': {'nodes': pulls}}}}}))\n" % url)
-        self.assert_refused(SOURCE, url)
+                    " {'associatedPullRequests': {'nodes': pulls}}}}}))\n",
+                    origin="https://github.com/fork/repo.git")
+        origin, other = (self.target.parent / name
+                         for name in ("origin.git", "another.git"))
+        ssh = self.target.parent / "bin" / "ssh"
+        ssh.write_text(f"#!/bin/sh\nexec git-upload-pack '{origin}'\n")
+        ssh.chmod(0o755)
+        self.git("config", "remote.origin.url", "git@github.com:example/repo.git")
+        self.git("init", "-q", "--bare", str(other))
+        self.git("remote", "add", "origin", "https://gitlab.com/another/repo",
+                 cwd=other)
+        before = self.everything()
+        for owner in ("example", "fork"):
+            for selected in ({}, {"GIT_DIR": str(other)}):
+                url = f"https://github.com/{owner}/repo/pull/7"
+                with self.subTest(owner=owner, selected=selected):
+                    with patch.dict(os.environ, selected, OWNER=owner, PULL=url):
+                        code, said = self.take()
+                    self.assertEqual(code, 1, said)
+                    self.assertIn(url, said)
+                    self.assertEqual(self.everything(), before)
 
     def test_without_gh_each_host_is_sent_only_its_own_token(self):
         self.backlog()
@@ -596,11 +638,10 @@ class TakeBranchTests(LoopFixture):
                 ("git.corp.example", tokens | {"GH_ENTERPRISE_TOKEN": ""}, [],
                  "GH_ENTERPRISE_TOKEN")):
             sent.clear()
+            self.origin_pushes_to(f"https://{host}/example/repo")
             with self.subTest(host=host, expected=expected), \
                     patch.dict(os.environ, environ), \
                     patch.object(holophyte.pr.github, "GH", "no-such-gh"), \
-                    patch.object(holophyte.pr.github, "origin_url",
-                                 return_value=f"https://{host}/example/repo"), \
                     patch("urllib.request.OpenerDirector.open", answer):
                 self.assert_refused(said)
                 self.assertEqual(sent, expected)
@@ -628,11 +669,10 @@ class TakeBranchTests(LoopFixture):
     def test_an_origin_on_another_forge_is_never_sent_the_github_token(self):
         self.backlog()
         self.branch()
+        self.origin_pushes_to("https://gitlab.com/example/repo")
         sent = []
         with patch.dict(os.environ, {"GH_TOKEN": "dummy"}), \
                 patch.object(holophyte.pr.github, "GH", "no-such-gh"), \
-                patch.object(holophyte.pr.github, "origin_url",
-                             return_value="https://gitlab.com/example/repo"), \
                 patch("urllib.request.OpenerDirector.open",
                       side_effect=lambda request, *_, **__: sent.append(request)):
             code, said = self.take()
