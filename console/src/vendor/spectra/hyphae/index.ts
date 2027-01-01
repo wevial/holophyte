@@ -1,4 +1,4 @@
-// Vendored from wevial/spectra@4d4c754 backgrounds/hyphae/src/index.ts (MIT, see ../LICENSE), given a motion option and a held regrowth that keeps its last frame.
+// Vendored from kokovial/spectra@4d4c754 backgrounds/hyphae/src/index.ts (MIT, see ../LICENSE), given a motion option and a held regrowth that keeps its last frame.
 // Hyphae background — the mycelium network without the cursor. A glowing
 // fungal web on near-black grows toward invisible nutrient patches that
 // drift, swell and fade on their own: veins reach and thicken where there's

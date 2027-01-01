@@ -1,4 +1,4 @@
-// Vendored from wevial/spectra@4d4c754 packages/core/src/glsl.ts (MIT, see ../LICENSE).
+// Vendored from kokovial/spectra@4d4c754 packages/core/src/glsl.ts (MIT, see ../LICENSE).
 // GLSL chunks shared by effects. Interpolate into a shader source with ${...}.
 
 /** hash12, hash32, value noise, and 4-octave fbm. */

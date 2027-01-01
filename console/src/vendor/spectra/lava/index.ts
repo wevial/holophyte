@@ -1,4 +1,4 @@
-// Vendored from wevial/spectra@4d4c754 backgrounds/lava/src/index.ts (MIT, see ../LICENSE), given a motion option and a warm-up spread over frames.
+// Vendored from kokovial/spectra@4d4c754 backgrounds/lava/src/index.ts (MIT, see ../LICENSE), given a motion option and a warm-up spread over frames.
 // Lava background — a lava lamp, simulated as two fluids. The bulb warms
 // the wax pooled on it; warm wax rises through the liquid in plumes that
 // neck and pinch off, splats against the top, cools, drips and sinks back,

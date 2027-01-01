@@ -1,4 +1,4 @@
-// Vendored from wevial/spectra@4d4c754 packages/core/src/stage.ts (MIT, see ../LICENSE), given a held option that keeps adaptive resolution off a still frame and destroyStages for a mount that threw.
+// Vendored from kokovial/spectra@4d4c754 packages/core/src/stage.ts (MIT, see ../LICENSE), given a held option that keeps adaptive resolution off a still frame and destroyStages for a mount that threw.
 // Host plumbing every effect needs: a canvas filling its container, a WebGL2
 // context, DPR-capped sizing, mouse tracking in GL uv space, and a render loop
 // that pauses while the tab is hidden or the canvas is scrolled out of view.

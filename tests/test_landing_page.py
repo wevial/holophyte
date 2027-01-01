@@ -7,7 +7,7 @@ from pathlib import Path
 
 PAGE = Path(__file__).resolve().parent.parent / "landing" / "public" / "index.html"
 DOCS = "https://docs.holophyte.ai/"
-REPO = "https://github.com/wevial/holophyte"
+REPO = "https://github.com/kokovial/holophyte"
 MEDIA = re.compile(r"https://media\.holophyte\.ai/demo/[A-Za-z0-9._-]+")
 
 # The upload script derives its file list from the page, so the page keeps

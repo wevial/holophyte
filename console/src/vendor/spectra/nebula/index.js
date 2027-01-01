@@ -1,4 +1,4 @@
-// Vendored from wevial/spectra@4d4c754 cursors/nebula/src/index.js (MIT, see ../LICENSE), given a motion option that also holds one frame, and advance().
+// Vendored from kokovial/spectra@4d4c754 cursors/nebula/src/index.js (MIT, see ../LICENSE), given a motion option that also holds one frame, and advance().
 // Nebula cursor — a WebGL2 nebula you can part with the mouse.
 // The pointer bends a displacement field (a local radial shove plus a soft
 // drag wake through a fluid sim); the cloud always heals back to its untouched

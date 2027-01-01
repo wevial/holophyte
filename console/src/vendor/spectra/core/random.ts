@@ -1,4 +1,4 @@
-// Vendored from wevial/spectra@4d4c754 packages/core/src/random.ts (MIT, see ../LICENSE).
+// Vendored from kokovial/spectra@4d4c754 packages/core/src/random.ts (MIT, see ../LICENSE).
 // The randomness effects draw on: Math.random by default, a seeded generator
 // when a capture needs every run to come out the same.
 

@@ -1,4 +1,4 @@
-// Vendored from wevial/spectra@4d4c754 cursors/nebula/src/shaders.js (MIT, see ../LICENSE).
+// Vendored from kokovial/spectra@4d4c754 cursors/nebula/src/shaders.js (MIT, see ../LICENSE).
 import { COLOR, GRAIN, RAINBOW } from '../core/glsl';
 
 // All GLSL lives here as template literals so the app runs without a bundler or fetch.
