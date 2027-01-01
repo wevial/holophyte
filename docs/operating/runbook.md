@@ -174,9 +174,12 @@ It refuses, naming what is in the way, and changes nothing:
   history with it, or differs between the checkout and `origin`: push or
   pull until both agree;
 - a branch checked out in a worktree with uncommitted changes, in
-  a submodule included: commit or discard them there first;
+  a submodule or hidden by `git update-index --assume-unchanged` or
+  `--skip-worktree` included: commit or discard them there first;
 - the head of an open pull request, which it names, or GitHub that cannot
-  be read.
+  be read. For an `origin` on your own GitHub Enterprise Server, log `gh` in
+  to its host or set `GH_HOST` first: otherwise its pull requests are not
+  checked, or the take is refused when the host has `github` in its name.
 
 A step that fails later, such as an incomplete ticket refused its move to
 ready, removes the branch, the worktree and the hint again. If undoing it

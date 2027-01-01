@@ -271,6 +271,51 @@ class TakeBranchTests(LoopFixture):
         code, said = self.take()
         self.assertEqual(code, 0, said)
 
+    def test_changes_hidden_by_index_flags_are_refused(self):
+        self.backlog()
+        self.branch()
+        checkout = self.target.parent / "a"
+        self.git("worktree", "add", "-q", str(checkout), SOURCE)
+        spike = checkout / "spike.txt"
+        committed = spike.read_text()
+        for flag in ("assume-unchanged", "skip-worktree"):
+            self.git("update-index", f"--{flag}", "spike.txt", cwd=checkout)
+            for hide in (lambda: spike.write_text("not committed\n"), spike.unlink):
+                with self.subTest(flag=flag):
+                    hide()
+                    self.assertEqual(self.git("status", "--short", cwd=checkout), "")
+                    self.assert_refused(str(checkout), "uncommitted")
+                    spike.write_text(committed)
+            self.git("update-index", f"--no-{flag}", "spike.txt", cwd=checkout)
+
+    def test_a_hidden_change_of_the_same_size_and_time_is_refused(self):
+        self.backlog()
+        self.branch()
+        checkout = self.target.parent / "a"
+        self.git("worktree", "add", "-q", str(checkout), SOURCE)
+        self.git("config", "core.trustctime", "false")
+        spike, then = checkout / "spike.txt", (1_700_000_000, 1_700_000_000)
+        os.utime(spike, then)
+        self.git("update-index", "--refresh", cwd=checkout)
+        self.git("update-index", "--assume-unchanged", "spike.txt", cwd=checkout)
+        spike.write_text(spike.read_text().swapcase())
+        os.utime(spike, then)
+        index = self.git("rev-parse", "--path-format=absolute", "--git-path",
+                         "index", cwd=checkout).strip()
+        os.utime(index, then)
+        self.assert_refused(str(checkout), "uncommitted")
+
+    def test_files_a_sparse_checkout_leaves_out_are_not_changes(self):
+        self.backlog()
+        self.branch()
+        checkout = self.target.parent / "a"
+        self.git("worktree", "add", "-q", str(checkout), SOURCE)
+        self.git("sparse-checkout", "set", "--no-cone", "/*", "!/spike.txt",
+                 cwd=checkout)
+        self.assertFalse((checkout / "spike.txt").exists())
+        code, said = self.take()
+        self.assertEqual(code, 0, said)
+
     def test_a_ticket_outside_the_configured_boards_team_is_refused(self):
         self.backlog()
         self.branch()
@@ -347,17 +392,23 @@ class TakeBranchTests(LoopFixture):
         worktree.mkdir(parents=True)
         self.assert_refused(str(worktree), "already exists")
 
-    def github(self, answer, origin="https://github.com/example/repo"):
-        """A `gh` on PATH that runs `answer` with the query's variables in $asked."""
+    def github(self, answer, origin="https://github.com/example/repo",
+               host="github.com"):
+        """A `gh` on PATH, logged in to git.corp.example, that runs `answer`
+        with the query's variables in $asked when the query is for `host`."""
         bindir = self.target.parent / "bin"
         bindir.mkdir(exist_ok=True)
         gh = bindir / "gh"
-        gh.write_text(f"#!{sys.executable}\nimport json, sys\n"
-                      "assert 'github.com' in sys.argv, sys.argv\n"
+        gh.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
+                      "if sys.argv[1] == 'auth':\n"
+                      "    sys.exit('GH_ENTERPRISE_TOKEN' not in os.environ"
+                      " and sys.argv[-1] != 'git.corp.example')\n"
+                      f"assert {host!r} in sys.argv, sys.argv\n"
                       "asked = json.load(sys.stdin)['variables']\n" + answer)
         gh.chmod(0o755)
         for patcher in (
-                patch.dict(os.environ, {"PATH": f"{bindir}:{os.environ['PATH']}"}),
+                patch.dict(os.environ, {"PATH": f"{bindir}:{os.environ['PATH']}",
+                                        "GH_ENTERPRISE_TOKEN": "dummy"}),
                 patch.object(holophyte.pr.github, "origin_url",
                              return_value=origin)):
             patcher.start()
@@ -365,7 +416,7 @@ class TakeBranchTests(LoopFixture):
 
     def pulls(self, head=(), named=(), **kwargs):
         """GitHub's answer for example/repo's SOURCE: the open pull requests
-        whose head it is, and those opened in example/repo from that name."""
+        whose head it is, and those opened in example/repo under its name."""
         answer = json.dumps({"data": {"repository": {
             "ref": {"associatedPullRequests": {"nodes": head}} if head else None,
             "pullRequests": {"nodes": named}}}})
@@ -380,24 +431,57 @@ class TakeBranchTests(LoopFixture):
                 ("https://github.com/example/repo", "example/repo"),
                 ("https://github.com/example/repo", "upstream/repo"),
                 ("ssh://git@ssh.github.com:443/example/repo.git", "example/repo"),
-                ("ssh://git@github.com:22/example/repo.git", "example/repo")):
+                ("ssh://git@github.com:22/example/repo.git", "example/repo"),
+                ("https://user:secret@github.com/example/repo", "example/repo")):
             with self.subTest(origin=origin, repo=repo):
                 url = f"https://github.com/{repo}/pull/7"
                 self.pulls(head=[{"url": url}], origin=origin)
                 self.assert_refused(SOURCE, url)
 
-    def test_a_forks_same_named_branch_blocks_only_at_the_same_commit(self):
+    def test_the_head_of_an_enterprise_pull_request_is_refused(self):
+        self.backlog()
+        self.branch()
+        for host, origin in (
+                ("git.corp.example", "ssh://git@git.corp.example:2222/example/repo"),
+                ("acme.ghe.com", "acme@acme.ghe.com:example/repo.git"),
+                ("named.example", "https://named.example:8443/example/repo.git")):
+            with self.subTest(origin=origin), \
+                    patch.dict(os.environ, {"GH_HOST": "named.example"}):
+                url = f"https://{host}/example/repo/pull/7"
+                self.pulls(head=[{"url": url}], host=host, origin=origin)
+                self.assert_refused(SOURCE, url)
+
+    def test_a_forks_branch_of_the_same_name_and_commit_does_not_block(self):
         _, worktree = self.backlog()
         sha = self.branch()
-        fork = {"url": "https://github.com/example/repo/pull/8"}
-        self.pulls(named=[{**fork, "headRefOid": sha}])
-        self.assert_refused(SOURCE, fork["url"])
-        self.pulls(named=[{**fork, "headRefOid": self.tip("main")}])
+        self.pulls(named=[{"url": "https://github.com/example/repo/pull/8",
+                           "headRefOid": sha}])
 
         code, said = self.take()
 
         self.assertEqual(code, 0, said)
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=worktree).strip(), sha)
+
+    def test_an_origin_on_another_forge_is_taken_and_gh_never_queries_it(self):
+        self.backlog()
+        self.branch()
+        self.github("sys.exit('asked')\n",
+                    origin="https://gitlab.com/example/repo.git")
+        code, said = self.take()
+        self.assertEqual(code, 0, said)
+
+    def test_an_origin_on_another_forge_is_never_sent_the_github_token(self):
+        self.backlog()
+        self.branch()
+        sent = []
+        with patch.dict(os.environ, {"GH_TOKEN": "dummy"}), \
+                patch.object(holophyte.pr.github, "GH", "no-such-gh"), \
+                patch.object(holophyte.pr.github, "origin_url",
+                             return_value="https://gitlab.com/example/repo"), \
+                patch("urllib.request.OpenerDirector.open",
+                      side_effect=lambda request, *_, **__: sent.append(request)):
+            code, said = self.take()
+        self.assertEqual((code, sent), (0, []), said)
 
     def test_github_that_cannot_be_read_is_refused(self):
         self.backlog()
@@ -408,6 +492,8 @@ class TakeBranchTests(LoopFixture):
         self.assert_refused("GitHub answered", "unreadably")
         self.github("", origin="https://github.com/example")
         self.assert_refused("cannot read the GitHub repository")
+        self.github("", origin="git@github-work:example/repo.git")
+        self.assert_refused("github-work", "GH_HOST")
 
     def test_a_refused_move_removes_the_branch_the_worktree_and_the_note(self):
         own, worktree = self.backlog(INVALID_BODY)
@@ -422,3 +508,20 @@ class TakeBranchTests(LoopFixture):
             self.assert_refused("placeholder")
 
         self.assertEqual(placed, [(sha, True)])
+
+    def test_a_refused_move_keeps_no_commit_of_a_branch_only_origin_holds(self):
+        self.backlog(INVALID_BODY)
+        self.origin()
+        self.push_elsewhere(SOURCE)
+        self.assert_refused("placeholder", "nothing changed")
+
+    def test_a_failed_placement_names_the_fetched_commits_it_leaves(self):
+        own, _ = self.backlog()
+        self.origin()
+        self.push_elsewhere(SOURCE)
+        self.worktrees.write_text("in the way\n")
+        code, said = self.take()
+        self.assertEqual(code, 1, said)
+        self.assertIn("commits fetched from origin stay", said)
+        self.assertNotIn(own, self.branches())
+        self.assertEqual(self.ticket(), ("backlog", "ready"))
