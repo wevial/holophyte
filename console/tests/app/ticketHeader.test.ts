@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { composeEdit, loadEdit } from "../../src/app/ticketEdit";
-import { composeBody, parseBody, withField, type Evidence } from "../../src/app/ticketForm";
+import type { Evidence } from "../../src/app/ticketForm";
 import { HeaderDate, readHeader, withEntries, withEntryKey, withKey, type Table } from "../../src/app/ticketHeader";
 
 const NOTE_LINE = String.raw`note = "the \"Open preview\" link \\ kept"`;
@@ -187,10 +187,16 @@ test("a key held once in each of two tables of one name is not dropped from eith
   expect(written).toContain("# two\n");
 });
 
+/** `source` after the edit form's evidence rows are changed by `change` and saved. */
+function savedEvidence(source: string, change: (rows: Evidence[]) => Evidence[]): string {
+  const body = `+++\n${source}+++\n# Title\n`;
+  const loaded = loadEdit(body, null);
+  return composeEdit(body, loaded, { ...loaded, evidence: change(loaded.evidence) }).slice("+++\n".length, -"+++\n# Title\n".length);
+}
+
 test("editing one evidence row in the form leaves a repeated key of another row as written", () => {
-  const untouched = '[[evidence]]\nfile = "01.png"\nstate = "" # fill in later\nstate = 2 # operator shorthand\n';
-  const body = (state: string) => `+++\n${untouched}\n[[evidence]]\nfile = "02.png"\nstate = "${state}"\n+++\n# Title\n`;
-  expect(composeBody(withField(parseBody(body("dawn")), "evidence", [{ file: "01.png", state: "" }, { file: "02.png", state: "dusk" }]))).toBe(body("dusk"));
+  const source = '[[evidence]]\nfile = "01.png"\nstate = "" # fill in later\nstate = 2 # operator shorthand\n\n[[evidence]]\nfile = "02.png"\nstate = "dawn"\n';
+  expect(savedEvidence(source, ([first, second]) => [first!, { ...second!, state: "dusk" }])).toBe(source.replace("dawn", "dusk"));
 });
 
 test("setting a multi-line array the reader cannot read writes it whole, so the new value reads back", () => {
@@ -219,25 +225,36 @@ test("an edit in a header of mixed line endings keeps every other line's ending 
     source.replace('  "HOLO-1",\n', '  "HOLO-1",\n  "HOLO-2",\r\n'));
 });
 
-const COMMENTED = `[[evidence]]
+const FIRST = `[[evidence]]
 file = "01-row.png" # the row
 # seen at dawn
-state = "first"
+state = "first" # old
 state = "dawn" # the light
 `;
-const SECOND = '[[evidence]]\nfile = "02-flow.webm" # the flow\nstate = "opening" # slow\n';
+const SECOND = `[[evidence]]
+file = "02-flow.webm" # the flow
+state = "starting" # old
+state = "opening" # slow
+`;
+const FIRST_EDITED = '[[evidence]]\nfile = "01-bed.png" # the row\n# seen at dawn\nstate = "dusk" # the light\n';
+const SECOND_EDITED = '[[evidence]]\nfile = "01-door.webm" # the flow\nstate = "closing" # slow\n';
 
-test("adding or removing an evidence row in the same save as an edit keeps the comments of the edited row", () => {
-  const edit = (source: string, evidence: Evidence[]) => {
-    const body = `+++\n${source}+++\n# Title\n`;
-    const loaded = loadEdit(body, null);
-    return composeEdit(body, loaded, { ...loaded, evidence }).slice("+++\n".length, -"+++\n# Title\n".length);
-  };
-  const dusk = COMMENTED.replace('state = "first"\n', "").replace('"dawn"', '"dusk"');
-  const added = '\n[[evidence]]\nfile = "02-new.png"\nstate = "new"\n';
-  expect(edit(COMMENTED, [{ file: "01-row.png", state: "dusk" }, { file: "02-new.png", state: "new" }])).toBe(dusk + added);
-  expect(edit(COMMENTED, [{ file: "01-bed.png", state: "dusk" }, { file: "02-new.png", state: "new" }])).toBe(dusk.replace("01-row", "01-bed") + added);
-  expect(edit(`${COMMENTED}\n${SECOND}`, [{ file: "01-flow.webm", state: "closing" }])).toBe(SECOND.replace("02-flow", "01-flow").replace("opening", "closing"));
+test("an evidence row whose file and state both change keeps its comments when a row like its old self is added", () => {
+  const saved = savedEvidence(FIRST, ([first]) => [{ ...first!, file: "01-bed.png", state: "dusk" }, { file: "02-row.png", state: "dawn" }]);
+  expect(saved).toBe(`${FIRST_EDITED}\n[[evidence]]\nfile = "02-row.png"\nstate = "dawn"\n`);
+});
+
+test("an edited evidence row keeps its comments when another row is removed, and when one is removed and one added", () => {
+  const source = `${FIRST}\n${SECOND}`;
+  const edited = (row: Evidence | undefined) => ({ ...row!, file: "01-door.webm", state: "closing" });
+  expect(savedEvidence(source, ([, second]) => [edited(second)])).toBe(SECOND_EDITED);
+  expect(savedEvidence(source, ([, second]) => [edited(second), { file: "02-new.png", state: "new" }])).toBe(
+    `${SECOND_EDITED}\n[[evidence]]\nfile = "02-new.png"\nstate = "new"\n`);
+});
+
+test("an evidence row edited and moved takes its comments along, and the row it passes keeps its repeated key as written", () => {
+  const saved = savedEvidence(`${FIRST}\n${SECOND}`, ([first, second]) => [{ ...second!, file: "01-door.webm", state: "closing" }, first!]);
+  expect(saved).toBe(`${SECOND_EDITED}\n${FIRST}`);
 });
 
 test("a dotted key after an evidence entry's last plain key stays with that entry when entries are added or removed", () => {

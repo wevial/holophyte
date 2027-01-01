@@ -1,7 +1,8 @@
 import TEMPLATE from "../../../holophyte/tickets/templates/ticketTemplate.md" with { type: "text" };
 import { HeaderDate, headerSpan, readHeader, withEntries, withEntryKey, withKey, type Table, type Value } from "./ticketHeader";
 
-export interface Evidence { file: string; state: string }
+/** An evidence row, `from` the header entry it was read from; a row without one is new. */
+export interface Evidence { file: string; state: string; from?: number }
 
 export interface Fields {
   title: string;
@@ -219,37 +220,18 @@ const approvedOn = (mockup: Table) => mockup.approved instanceof HeaderDate ? mo
   : typeof mockup.approved === "string" && isDate(mockup.approved) ? mockup.approved : null;
 
 const evidenceOf = (header: Table): Evidence[] => (Array.isArray(header.evidence) ? header.evidence : []).filter(isTable)
-  .map(entry => ({ file: typeof entry.file === "string" ? entry.file : "", state: typeof entry.state === "string" ? entry.state : "" }));
-
-/** For each row of `value`, the index of the `old` row it was edited from, or
- *  -1 for a new one: the same row, else one of the same file name whatever its
- *  number, else of the same state, else, when rows were added, of its place. */
-function evidenceOrigins(old: Evidence[], value: Evidence[]): number[] {
-  const name = (row: Evidence) => row.file.replace(/^\d+-/, "");
-  const alike: ((row: Evidence, each: Evidence, index: number, at: number) => boolean)[] = [
-    (row, each) => row.file === each.file && row.state === each.state,
-    (row, each) => !!name(row) && name(row) === name(each),
-    (row, each) => !!row.state && row.state === each.state,
-    (_row, _each, index, at) => value.length > old.length && index === at,
-  ];
-  const origins = value.map(() => -1);
-  for (const match of alike) value.forEach((row, index) => {
-    if (origins[index] === -1) origins[index] = old.findIndex((each, at) => !origins.includes(at) && match(row, each, index, at));
-  });
-  return origins;
-}
+  .map((entry, from) => ({ file: typeof entry.file === "string" ? entry.file : "", state: typeof entry.state === "string" ? entry.state : "", from }));
 
 /** The header TOML with its `[[evidence]]` entries set to `value`, an `evidence = …` key dropped:
- *  an entry kept from before has only its changed keys rewritten, comments kept. */
+ *  a row read from an entry keeps that entry, comments and all, with only its changed keys rewritten. */
 function withEvidence(written: string, value: Evidence[]): string {
   const source = withKey(written, "", "evidence", undefined);
   const old = evidenceOf(readHeader(source));
-  const inPlace = old.length === value.length;
-  const origins = inPlace ? value.map((_, index) => index) : evidenceOrigins(old, value);
-  const edited = value.reduce((text, entry, index) => (["file", "state"] as const)
-    .filter(key => origins[index]! >= 0 && entry[key] !== old[origins[index]!]![key])
-    .reduce((each, key) => withEntryKey(each, "evidence", origins[index]!, key, entry[key]), text), source);
-  return inPlace ? edited : withEntries(edited, "evidence", value.map(({ file, state }, index) => origins[index]! < 0 ? { file, state } : origins[index]!));
+  const edited = value.reduce((text, row) => (["file", "state"] as const)
+    .filter(key => row.from !== undefined && old[row.from] && row[key] !== old[row.from]![key])
+    .reduce((each, key) => withEntryKey(each, "evidence", row.from!, key, row[key]), text), source);
+  if (value.length === old.length && value.every((row, index) => row.from === index)) return edited;
+  return withEntries(edited, "evidence", value.map(({ file, state, from }) => from !== undefined && old[from] ? from : { file, state }));
 }
 
 function headerField(source: string, field: HeaderField): Fields[HeaderField] {
