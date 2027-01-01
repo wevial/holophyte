@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { HeaderDate, readHeader, withKey, type Table } from "../../src/app/ticketHeader";
+import { HeaderDate, readHeader, withEntryKey, withKey, type Table } from "../../src/app/ticketHeader";
 
 const NOTE_LINE = String.raw`note = "the \"Open preview\" link \\ kept"`;
 const SOURCE = `ui_change = "major" # the preview pane
@@ -108,4 +108,41 @@ test("removing an item between two kept items in a leading-comma array keeps the
   const removed = withKey(source, "", "depends_on", ["HOLO-1", "HOLO-3"]);
   expect(removed).toContain("  # keep this comment\n");
   expect(Bun.TOML.parse(removed)).toEqual({ depends_on: ["HOLO-1", "HOLO-3"] });
+});
+
+const REPEATED = `estimate = 20 # first guess
+ui_change = "none"
+# after the spike
+estimate = 40 # second guess
+depends_on = []
+`;
+
+test("setting a repeated key writes the new value on its last line, keeping that line's comment, and drops its other lines", () => {
+  const written = withKey(REPEATED, "", "estimate", 60);
+  expect(written).toBe('ui_change = "none"\n# after the spike\nestimate = 60 # second guess\ndepends_on = []\n');
+  expect(readHeader(written).estimate).toBe(60);
+  const mockup = '[mockup]\nurl = "https://a.example" # old\nnote = "kept"\nurl = "https://b.example" # new\n';
+  expect(withKey(mockup, "mockup", "url", "https://c.example")).toBe('[mockup]\nnote = "kept"\nurl = "https://c.example" # new\n');
+});
+
+test("setting a key repeated in one evidence entry leaves it once there and the other entries as written", () => {
+  const before = '[[evidence]]\nfile = "01.png"\nfile = "01b.png"\nstate = "before"\n\n';
+  const after = '\n[[evidence]]\nfile = "03.png"\nstate = "after"\n';
+  const source = `${before}[[evidence]]\nfile = "02.png" # old\nstate = "during"\nfile = "02b.png" # new\n${after}`;
+  expect(withEntryKey(source, "evidence", 1, "file", "02c.png")).toBe(`${before}[[evidence]]\nstate = "during"\nfile = "02c.png" # new\n${after}`);
+  expect(withEntryKey(source, "evidence", 1, "file", "02b.png")).toBe(source);
+});
+
+test("removing a repeated key drops every line of it", () => {
+  const removed = withKey(REPEATED, "", "estimate", undefined);
+  expect(removed).toBe('ui_change = "none"\n# after the spike\ndepends_on = []\n');
+  expect(readHeader(removed).estimate).toBeUndefined();
+});
+
+test("setting a repeated key to the value already shown leaves the header as written, also when its last line cannot be read", () => {
+  expect(withKey(REPEATED, "", "estimate", 40)).toBe(REPEATED);
+  const unread = "estimate = 20\nestimate = 40 # shown\nestimate = 25.0\n";
+  expect(readHeader(unread).estimate).toBe(40);
+  expect(withKey(unread, "", "estimate", 40)).toBe(unread);
+  expect(withKey(unread, "", "estimate", 60)).toBe("estimate = 60 # shown\n");
 });

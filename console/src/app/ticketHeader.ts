@@ -295,18 +295,29 @@ function arrayLines(span: string[], key: string, value: string[], comment?: stri
   return lines;
 }
 
+/** The one of a key's `written` items whose value `readHeader` gives: the
+ *  last it can read, or the last when it can read none. */
+const shownItem = (written: Item[]) => written.findLast(item => item.value !== undefined) ?? written.at(-1);
+
+/** Puts `lines` where `shown` stands and drops the key's other `written` items. */
+function replaceKey(rows: string[], written: Item[], shown: Item, lines: string[]) {
+  for (const item of written.slice().reverse()) rows.splice(item.first, item.last - item.first + 1, ...(item === shown ? lines : []));
+}
+
 /** `source` with `key` of table `path`, "" for the top level, set to
  *  `value`, or removed when it is undefined; a key already holding `value`
- *  keeps its lines as written, and every other line stays. */
+ *  keeps its lines as written, a repeated key is left once, where its shown
+ *  value stands, and every other line stays. */
 export function withKey(source: string, path: string, key: string, value: Scalar | string[] | undefined): string {
   const { eol, rows } = split(source);
   const items = scan(source);
-  const found = items.find(item => item.kind === "key" && item.path === path && item.key === key);
+  const written = items.filter(item => item.kind === "key" && item.path === path && item.key === key);
+  const found = shownItem(written);
   if (found && value !== undefined && JSON.stringify(found.value) === JSON.stringify(value) && (found.value instanceof HeaderDate) === (value instanceof HeaderDate)) return source;
   const line = `${key} = ${value === undefined ? "" : formatValue(value)}`;
   if (found) {
     const kept = Array.isArray(value) && found.last > found.first ? arrayLines(rows.slice(found.first, found.last + 1), key, value, found.comment) : null;
-    rows.splice(found.first, found.last - found.first + 1, ...(kept ?? (value === undefined ? [] : [found.comment ? `${line} ${found.comment}` : line])));
+    replaceKey(rows, written, found, kept ?? (value === undefined ? [] : [found.comment ? `${line} ${found.comment}` : line]));
     return join(rows, eol);
   }
   if (value === undefined) return source;
@@ -360,18 +371,19 @@ export function withEntries(source: string, path: string, entries: (Table | numb
 }
 
 /** `source` with `key` of its `index`th `[[path]]` entry set to `value`:
- *  the key's line rewritten in place, its comment kept, or a new line after
- *  the entry's keys that sort before it. */
+ *  the key's line rewritten in place, its comment kept and its repeats
+ *  dropped, or a new line after the entry's keys that sort before it. */
 export function withEntryKey(source: string, path: string, index: number, key: string, value: Scalar): string {
   const { eol, rows } = split(source);
   const items = scan(source);
   const segment = segments(items, rows.length).filter(each => each.head?.kind === "array" && each.head.path === path)[index];
   if (!segment) return source;
   const keys = items.filter(item => item.kind === "key" && item.first >= segment.start && item.first < segment.end);
-  const found = keys.find(item => item.key === key);
+  const written = keys.filter(item => item.key === key);
+  const found = shownItem(written);
   if (found && JSON.stringify(found.value) === JSON.stringify(value)) return source;
   const line = `${key} = ${formatValue(value)}`;
-  if (found) rows.splice(found.first, found.last - found.first + 1, found.comment ? `${line} ${found.comment}` : line);
+  if (found) replaceKey(rows, written, found, [found.comment ? `${line} ${found.comment}` : line]);
   else {
     const order = KEY_ORDER[path] ?? [];
     const before = keys.filter(item => rank(order, item.key) < rank(order, key)).at(-1);
