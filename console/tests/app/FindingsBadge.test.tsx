@@ -59,6 +59,7 @@ const findingsBadge = () => findingsLink().querySelector("[data-badge]");
 beforeEach(() => localStorage.clear());
 afterEach(() => {
   cleanup();
+  localStorage.clear();
   window.location.hash = "";
 });
 
