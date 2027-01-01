@@ -10,6 +10,7 @@ from pathlib import Path
 
 import store.schema
 from store.run_reads import (  # noqa: F401
+    PAUSE_AT_SQL,
     PAUSE_NOTE_SQL,
     SQLITE_INT64_MAX,
     SQLITE_INT64_MIN,
@@ -139,6 +140,7 @@ class BlockedTicket:
     reviewRoundCount: int = 0
     waitsOn: tuple[tuple[str, str | None], ...] = ()
     pauseNote: str | None = None
+    pausedMs: int | None = None
 
 
 def blocked_tickets(conn, project_id=None):
@@ -159,7 +161,7 @@ def blocked_tickets(conn, project_id=None):
         " (SELECT COUNT(*) FROM reviewRounds rr WHERE rr.runId = r.id"
         " AND rr.verdict != 'error'),"
         " t.projectId, t.dependsOn,"
-        f" {_pr_seen_media_sql(columns)}, {PAUSE_NOTE_SQL}"
+        f" {_pr_seen_media_sql(columns)}, {PAUSE_NOTE_SQL}, {PAUSE_AT_SQL}"
         " FROM tickets t LEFT JOIN runs r ON r.id = t.lastRunId"
         f" WHERE {where} ORDER BY t.id", params).fetchall()
     deps = _dependency_rows(conn) if any(
@@ -175,7 +177,8 @@ def blocked_tickets(conn, project_id=None):
                           prSeenOpenThreadsFloor=row[17], prSeenState=row[18],
                           reviewRoundCount=row[19],
                           waitsOn=_unmerged(deps, row[20], json.loads(row[21])),
-                          pauseNote=row[28], **_pr_seen_media(row[22:28]))
+                          pauseNote=row[28], pausedMs=row[29],
+                          **_pr_seen_media(row[22:28]))
             for row in rows]
 
 

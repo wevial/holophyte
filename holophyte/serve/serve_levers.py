@@ -135,7 +135,7 @@ def paused_item(ticket):
     return {"kind": "paused", "ticket": ticket.linearIdentifier,
             "ticket_url": ticket.ticketUrl, "title": ticket.title,
             "note": ticket.pauseNote or ticket.blockedQuestion, "run": ticket.runId,
-            "asked_ms": ticket.askedMs, "pr_url": ticket.prUrl,
+            "asked_ms": ticket.pausedMs or ticket.askedMs, "pr_url": ticket.prUrl,
             "level": "attention"}
 
 

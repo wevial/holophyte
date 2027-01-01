@@ -1,8 +1,10 @@
-"""A GitHub failure is recorded on the run, never undone into the store."""
+"""The label follows the store; a GitHub failure is recorded, never undone into it."""
 import json
 from urllib.parse import quote
 
 import store
+import store.read
+from holophyte.deadline import CallRefused
 from holophyte.loop.gates import InfraFailure
 from holophyte.pr.github import rest
 from holophyte.pr.pr_status import parse_pr_url
@@ -12,23 +14,33 @@ LABEL = "holophyte:paused"
 KIND = "pause_notice"
 
 
-def mark(target, conn, run_id):
+def show_latest_hold(target, conn, run_id):
     (pr_url,) = conn.execute("SELECT prUrl FROM runs WHERE id = ?",
                              (run_id,)).fetchone()
     pull = _pull(conn, run_id, pr_url)
     if pull is None:
         return
+    shown = None
+    while (held := _held(conn, run_id)) != shown:
+        (_label if held else _unlabel)(target, conn, run_id, pull)
+        shown = held
+
+
+def _held(conn, run_id):
+    newest, _ = store.read.pull_request_runs(conn, run_id)[-1]
+    return store.parked_pause(conn, newest) is not None or conn.execute(
+        "SELECT 1 FROM runs r JOIN interventions i ON i.id = r.stopRequested"
+        " WHERE r.id = ? AND r.outcome = 'paused' AND i.action = 'pause'",
+        (newest,)).fetchone() is not None
+
+
+def _label(target, conn, run_id, pull):
     issue = f"repos/{pull.repo}/issues/{pull.number}"
     _attempt(conn, run_id, "label", lambda: rest(
         target, pull, "POST", f"{issue}/labels", {"labels": [LABEL]}))
 
 
-def unmark(target, conn, run_id):
-    (pr_url,) = conn.execute("SELECT prUrl FROM runs WHERE id = ?",
-                             (run_id,)).fetchone()
-    pull = _pull(conn, run_id, pr_url)
-    if pull is None:
-        return
+def _unlabel(target, conn, run_id, pull):
     posted = conn.execute(
         "SELECT json_extract(payload, '$.commentId') FROM runEvents"
         " WHERE runId = ? AND kind = ? AND json_extract(payload, '$.commentId')"
@@ -54,7 +66,7 @@ def _pull(conn, run_id, pr_url):
 def _attempt(conn, run_id, step, call):
     try:
         return call()
-    except InfraFailure as refused:
+    except (InfraFailure, CallRefused) as refused:
         _failed(conn, run_id, step, str(refused))
         return None
 

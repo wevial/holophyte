@@ -12,6 +12,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import unquote
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -22,6 +23,7 @@ from loop_fixture import MergeModeFixture, StubProvider, a_task  # noqa: E402
 
 import holophyte.cli.entry  # noqa: E402
 import holophyte.host.reconcile  # noqa: E402
+import holophyte.loop.pause_notice  # noqa: E402
 import holophyte.pr.pr_status  # noqa: E402
 import store  # noqa: E402
 from holophyte.serve.views import attention  # noqa: E402
@@ -43,9 +45,25 @@ class PausedWhileParking(StubProvider):
             self.pause()
 
 
+class IssueLabels:
+    """The labels GitHub holds on the pull request. `during` maps a method to
+    what the operator runs while GitHub is still answering its first call."""
+
+    def __init__(self, **during):
+        self.on = set()
+        self.during = during
+
+    def rest(self, target, pull, method, path, payload=None):
+        self.during.pop(method, lambda: None)()
+        if method == "POST":
+            self.on.update(payload["labels"])
+        else:
+            self.on.discard(unquote(path.rpartition("/")[2]))
+
+
 class PauseParkedTests(MergeModeFixture):
     Parked = test_pullrequest_parked.ParkedPullRequestTests
-    OPEN_PULL = Parked.OPEN_PULL
+    OPEN_PULL, T1, T2 = Parked.OPEN_PULL, Parked.T1, Parked.T2
 
     def cli(self, *args):
         """What the command printed, or the refusal it exited with."""
@@ -94,6 +112,12 @@ class PauseParkedTests(MergeModeFixture):
         with contextlib.closing(store.open(self.db)) as conn, conn:
             conn.execute("UPDATE runs SET lastHeartbeat = ?",
                          (int((time.time() - seconds) * 1000),))
+
+    def labels(self, **during):
+        labels = IssueLabels(**during)
+        self.enterContext(patch.object(
+            holophyte.loop.pause_notice, "rest", labels.rest))
+        return labels
 
     def reconcile(self, pull, later=300, points=5000):
         """One sweep reading `pull`, `later` seconds from now, GitHub
@@ -315,11 +339,66 @@ class PauseParkedTests(MergeModeFixture):
 
         self.assertEqual(self.read("SELECT blockedQuestion FROM tickets"), question)
 
+    def test_a_review_comment_made_during_the_pause_wakes_it_once_resumed(self):
+        """GitHub was down when the run parked, so the park saw no activity."""
+        self.configure(BOARD + '[merge]\nmode = "pr"\napprove = "human"\n')
+        self.fake_route()
+        self.Parked.fake_client(self, OSError("GitHub is down"))
+        self.loop(Commit("the scripted work"), APPROVE, Idle(""),
+                  provider=self.provider())
+        self.assertEqual(self.read("SELECT phase, prSeenAt FROM runs"),
+                         [("awaiting_merge_approval", None)])
+        self.parked_ago(200)
+        self.pause_park()
+        commented = self.Parked.open_pull(self, self.T2, 1)
+        self.reconcile(self.Parked.open_pull(self, self.T1, 0))
+        self.reconcile(commented)
+        self.assertEqual(self.read("SELECT status FROM tickets"),
+                         [("blocked_on_operator",)])
+
+        self.resume_park()
+        self.reconcile(commented)
+
+        self.assertEqual(self.read("SELECT status FROM tickets"), [("ready",)])
+
+    def test_a_resume_overtaking_the_pauses_label_leaves_none(self):
+        self.parked_on_quiet_checks()
+        labels = self.labels(POST=self.resume_park)
+
+        self.cli("--pause", "KO-131", "--note", "hold the release")
+
+        self.assertEqual(self.read("SELECT stopRequested FROM runs"), [(None,)])
+        self.assertEqual(labels.on, set())
+
+    def test_a_pause_overtaking_the_resumes_unlabel_keeps_the_label(self):
+        self.parked_on_quiet_checks()
+        labels = self.labels(DELETE=self.pause_park)
+        self.pause_park()
+
+        self.cli("--resume", "KO-131", "--note", "release is out")
+
+        self.assert_park_paused()
+        self.assertEqual(labels.on, {"holophyte:paused"})
+
+    def test_a_pull_request_closed_on_github_loses_the_pause_label(self):
+        self.parked_on_quiet_checks()
+        labels = self.labels()
+        self.pause_park()
+        self.assertEqual(labels.on, {"holophyte:paused"})
+
+        self.reconcile(self.Parked.CLOSED_PULL)
+
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("rejected",)])
+        self.assertEqual(labels.on, set())
+
     def test_a_pull_request_merged_on_github_lands_its_paused_run(self):
         self.parked_on_quiet_checks()
+        labels = self.labels()
         self.pause_park()
 
         self.reconcile(self.Parked.MERGED_PULL)
+
+        self.assertEqual(labels.on, set())
 
         self.assertEqual(self.read("SELECT outcome, mergeSha FROM runs"),
                          [("merged", self.MERGE_SHA)])
@@ -329,14 +408,19 @@ class PauseParkedTests(MergeModeFixture):
         self.parked_on_quiet_checks()
 
         def listed():
-            return [(item["kind"], item.get("note"))
+            return [(item["kind"], item.get("note"), item["asked_ms"])
                     for item in attention(self.project)[1]["items"]
                     if item.get("ticket") == "KO-131"]
 
+        waiting = listed()
+        self.assertEqual([item[:2] for item in waiting], [("pr_open", None)])
         self.cli("--pause", "KO-131", "--note", "hold the release")
-        self.assertEqual(listed(), [("paused", "hold the release")])
+        ((paused_ms,),) = self.read(
+            "SELECT at FROM interventions WHERE action = 'pause'")
+        self.assertGreater(paused_ms, waiting[0][2])
+        self.assertEqual(listed(), [("paused", "hold the release", paused_ms)])
         self.cli("--resume", "KO-131", "--note", "release is out")
-        self.assertEqual(listed(), [("pr_open", None)])
+        self.assertEqual(listed(), waiting)
 
 
 if __name__ == "__main__":

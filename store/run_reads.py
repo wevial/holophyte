@@ -121,9 +121,11 @@ class ParkFacts:
     pause_note: str | None
 
 
-PAUSE_NOTE_SQL = ("(SELECT i.guidance FROM interventions i"
-                  " WHERE i.id = r.stopRequested AND i.\"action\" = 'pause'"
-                  " AND r.endedAt IS NULL)")
+_PAUSE_SQL = ("(SELECT i.{} FROM interventions i"
+              " WHERE i.id = r.stopRequested AND i.\"action\" = 'pause'"
+              " AND r.endedAt IS NULL)")
+PAUSE_NOTE_SQL = _PAUSE_SQL.format("guidance")
+PAUSE_AT_SQL = _PAUSE_SQL.format("at")
 
 
 def park_facts(conn, run_id):
