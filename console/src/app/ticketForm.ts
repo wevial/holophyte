@@ -50,7 +50,7 @@ const blockBelow = new RegExp(`(?:[ \\t]*\\r?\\n)+(?= {0,3}${fenceMark})|[ \\t]*
 function nextFence(fence: string, line: string): string {
   if (!fence) return fenceOpening.exec(line)?.[1] ?? "";
   const closing = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line)?.[1];
-  return closing && closing[0] === fence[0] && closing.length >= fence.length ? "" : fence;
+  return closing?.startsWith(fence) ? "" : fence;
 }
 
 /** Whether `text` closes `fence`. An opening fence inside an open block, past
@@ -60,9 +60,8 @@ function closes(fence: string, text: string): boolean {
   let crossed = false;
   for (const row of text.split("\n")) {
     const next = nextFence(open, row);
-    const opening = nextFence("", row);
     crossed = next === open && (crossed || fieldStart.test(row));
-    if (open && crossed && opening[0] === open[0] && opening.length >= open.length) return false;
+    if (open && crossed && nextFence("", row).startsWith(open)) return false;
     open = next;
   }
   return !open;
@@ -72,12 +71,10 @@ function closes(fence: string, text: string): boolean {
  *  before it. A fence on a What, Why or How label's own line opens only when
  *  its section closes it. */
 export function fenceAfter(fence: string, text: string, start: number): string {
-  const eol = text.indexOf("\n", start);
-  const end = eol < 0 ? text.length : eol;
-  const line = text.slice(start, end);
+  const line = text.slice(start).split("\n", 1)[0];
   const next = nextFence(fence, line);
   if (fence || !next || !line.startsWith("**")) return next;
-  return closes(next, text.slice(end + 1).split(sectionStart)[0]) ? next : "";
+  return closes(next, text.slice(start + line.length + 1).split(sectionStart)[0]) ? next : "";
 }
 
 /** Where a label's text starts, `at` being just past the label: at the code
@@ -372,8 +369,7 @@ function editText(text: string, field: SectionField, value: Fields[Field], eol: 
   if (field === "what" || field === "why" || field === "how") {
     const span = paragraph(text, field);
     if (!span) return append(text, labelFor(`**${labels[field]}:** `, String(value), eol) + value, eol);
-    const head = labelFor(text.slice(0, span.start), String(value), eol);
-    return splice(head + text.slice(span.start), head.length, head.length + span.end - span.start, String(value));
+    return labelFor(text.slice(0, span.start), String(value), eol) + splice(text.slice(span.start), 0, span.end - span.start, String(value));
   }
   if (field === "uiChange") {
     const pattern = /^\*\*UI change:\*\*.*$/;
