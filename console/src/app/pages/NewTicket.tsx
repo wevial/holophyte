@@ -1,6 +1,7 @@
 import { useContext, useEffect, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
+import { z } from "zod";
 import { fileTicket } from "../../lib/boardWrites";
 import { formatClock } from "../../lib/format";
 import { projectName } from "../../lib/derive";
@@ -13,12 +14,29 @@ import { useToast } from "../components/Toast";
 import { switcherRows } from "../projects";
 import { useBoards, useReadiness } from "../queries";
 import { PollDepsContext, useConsolePeers } from "../scope";
-import { blankForm, clampEstimate, composeBody, fenceAfter, fieldOf, labelText, parseBody, withField, type Evidence } from "../ticketForm";
+import { blankForm, clampEstimate, composeBody, fenceAfter, fieldOf, labelText, parseBody, withField, type Evidence, type TicketForm } from "../ticketForm";
 import { hostCards } from "../tickets";
 import { CRUMB_LINK, FORM_CARD, GHOST, SAVE_CARD } from "./runShared";
 
 const FIELDS = ["title", "summary", "what", "why", "how", "inScope", "outOfScope", "verify", "notes"] as const;
 type TextField = typeof FIELDS[number];
+
+const enteredSchema = z.object({
+  values: z.record(z.enum(FIELDS), z.string()),
+  criteria: z.array(z.string()).min(1),
+  estimate: z.string().refine(draft => !Number.isNaN(Number(draft))),
+  dependsOn: z.array(z.string()),
+  dependency: z.string(),
+  uiChange: z.string().nullable(),
+  blastRadius: z.string().nullable(),
+  mockupLink: z.string(),
+  mockupBoards: z.string(),
+  /** Null for the day the page opens. */
+  approved: z.string().nullable(),
+  approvedNote: z.string(),
+  evidence: z.array(z.object({ file: z.string(), state: z.string() })),
+});
+type Entered = z.infer<typeof enteredSchema>;
 
 const emptyValues = () => Object.fromEntries(FIELDS.map(field => [field, ""])) as Record<TextField, string>;
 const draftKey = (project: string) => `holo.newTicket.${project}`;
@@ -36,13 +54,14 @@ function readDraft(project: string) {
     if (!draft || typeof draft.body !== "string" || typeof draft.savedAt !== "number" ||
       !Number.isFinite(new Date(draft.savedAt).getTime()) ||
       !(draft.priority === null || (Number.isInteger(draft.priority) && draft.priority >= 0 && draft.priority <= 4))) return null;
-    return { ...draftOf(draft.body), priority: draft.priority as number | null, savedAt: draft.savedAt as number | null };
+    const entered = enteredSchema.safeParse(draft.entered);
+    return { entered: entered.success ? entered.data : enteredIn(draft.body), priority: draft.priority as number | null, savedAt: draft.savedAt as number | null };
   } catch {
     return null;
   }
 }
 
-function draftOf(body: string) {
+function enteredIn(body: string): Entered {
   const form = parseBody(body);
   const values = emptyValues();
   for (const field of FIELDS) {
@@ -54,12 +73,31 @@ function draftOf(body: string) {
   const proseSections = proseStart < 0 ? [] : form.sections.slice(proseStart, proseEnd < 0 ? undefined : proseEnd);
   const prose = proseSections.map((section, index) => (index ? section.heading : "") + section.text).join("");
   restoreProse(prose, values);
-  return { form, values };
+  return enteredOf(form, values);
+}
+
+function enteredOf(form: TicketForm, values: Entered["values"]): Entered {
+  const criteria = fieldOf(form, "criteria");
+  const approval = /^Approved (\d{4}-\d{2}-\d{2}):[ \t]*(.*)$/.exec(fieldOf(form, "mockupApproval"));
+  return {
+    values,
+    criteria: criteria.length ? criteria : [""],
+    estimate: String(fieldOf(form, "estimate") ?? 25),
+    dependsOn: fieldOf(form, "dependsOn"),
+    dependency: "",
+    uiChange: fieldOf(form, "uiChange"),
+    blastRadius: fieldOf(form, "blastRadius"),
+    mockupLink: fieldOf(form, "mockupLink"),
+    mockupBoards: fieldOf(form, "mockupImages").map(image => image.replace(/^!\[[^\]]*\]\((.*)\)$/, "$1")).join("\n"),
+    approved: fieldOf(form, "mockupApproved") || approval?.[1] || null,
+    approvedNote: fieldOf(form, "mockupNote") || approval?.[2] || "",
+    evidence: fieldOf(form, "evidence"),
+  };
 }
 
 function handedDraft(body: string) {
   try {
-    return { ...draftOf(body), priority: 2, savedAt: null };
+    return { entered: enteredIn(body), priority: 2, savedAt: null };
   } catch {
     return null;
   }
@@ -121,20 +159,19 @@ export function NewTicket() {
   const [values, setValues] = useState(emptyValues);
   const [restoredAt, setRestoredAt] = useState<number | null>(null);
   const restore = (draft: ReturnType<typeof readDraft>) => {
-    const form = draft?.form ?? newForm();
-    setTemplate(withField(withField(withField(newForm(), "dependsOn", fieldOf(form, "dependsOn")), "uiChange", fieldOf(form, "uiChange")), "blastRadius", fieldOf(form, "blastRadius")));
-    setValues(draft?.values ?? emptyValues());
+    const entered = draft?.entered ?? enteredOf(newForm(), emptyValues());
+    setTemplate(withField(withField(withField(newForm(), "dependsOn", entered.dependsOn), "uiChange", entered.uiChange), "blastRadius", entered.blastRadius));
+    setValues(entered.values);
     setPriority(draft ? draft.priority : 2);
     setRestoredAt(draft?.savedAt ?? null);
-    setDependency("");
-    setCriteria(fieldOf(form, "criteria").length ? fieldOf(form, "criteria") : [""]);
-    setEstimateDraft(String(fieldOf(form, "estimate") ?? 25));
-    setMockupLink(fieldOf(form, "mockupLink"));
-    setMockupBoards(fieldOf(form, "mockupImages").map(image => image.replace(/^!\[[^\]]*\]\((.*)\)$/, "$1")).join("\n"));
-    const approval = /^Approved (\d{4}-\d{2}-\d{2}):[ \t]*(.*)$/.exec(fieldOf(form, "mockupApproval"));
-    setApproved(fieldOf(form, "mockupApproved") || approval?.[1] || today());
-    setApprovedNote(fieldOf(form, "mockupNote") || approval?.[2] || "");
-    setEvidence(fieldOf(form, "evidence"));
+    setDependency(entered.dependency);
+    setCriteria(entered.criteria);
+    setEstimateDraft(entered.estimate);
+    setMockupLink(entered.mockupLink);
+    setMockupBoards(entered.mockupBoards);
+    setApproved(entered.approved ?? today());
+    setApprovedNote(entered.approvedNote);
+    setEvidence(entered.evidence);
   };
   const handed = useLocation({ select: location => location.state.draft });
   const [storedApart, setStoredApart] = useState(false);
@@ -177,8 +214,12 @@ export function NewTicket() {
     </Field>;
   };
   const save = () => {
+    const entered: Entered = {
+      values, criteria, estimate: estimateDraft, dependsOn, dependency, uiChange, blastRadius, mockupLink, mockupBoards,
+      approved: uiChange === "major" || approved !== today() ? approved : null, approvedNote, evidence,
+    };
     try {
-      localStorage.setItem(draftKey(project), JSON.stringify({ body, priority, savedAt: Date.now() }));
+      localStorage.setItem(draftKey(project), JSON.stringify({ body, entered, priority, savedAt: Date.now() }));
       setStoredApart(false);
       if (handed != null) void navigate({ to: "/tickets/$project/new", params: { project }, search: {}, replace: true });
       toast("Draft kept in this browser.");

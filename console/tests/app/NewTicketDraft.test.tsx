@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import type { Board, Status, TicketDetail } from "../../src/lib/contract.gen";
@@ -100,7 +100,7 @@ async function fillEveryField(typed: Record<string, string>) {
   await choose("UI change", "Major");
   await choose("Blast radius", "High");
   await press("+ Add a state");
-  for (const [name, value] of Object.entries({ ...typed, ...extras })) await type(name, value);
+  for (const [name, value] of Object.entries({ ...extras, ...typed })) await type(name, value);
   await act(async () => void fireEvent.change(estimate(), { target: { value: "45" } }));
   await act(async () => void fireEvent.change(approvedOn(), { target: { value: "2026-10-19" } }));
   await type("Depends on", "DEMO-9");
@@ -108,7 +108,7 @@ async function fillEveryField(typed: Record<string, string>) {
 }
 
 function expectEveryField(typed: Record<string, string>) {
-  for (const [name, value] of Object.entries({ ...typed, ...extras })) expect((screen.getByRole("textbox", { name }) as HTMLInputElement).value).toBe(value);
+  for (const [name, value] of Object.entries({ ...extras, ...typed })) expect((screen.getByRole("textbox", { name }) as HTMLInputElement).value).toBe(value);
   expect(screen.getByRole("button", { name: "P1" }).getAttribute("aria-pressed")).toBe("true");
   expect(picker("UI change").textContent).toBe("Major");
   expect(picker("Blast radius").textContent).toBe("High");
@@ -131,6 +131,7 @@ afterAll(() => happyDOM.setURL("about:blank"));
 beforeEach(() => { sessionStorage.clear(); storage.clear(); });
 afterEach(() => {
   cleanup();
+  setSystemTime();
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: storage });
   window.location.hash = "";
 });
@@ -320,6 +321,93 @@ bun --cwd=console test
   storage.setItem(key, JSON.stringify({ body, priority: 1, savedAt: NOW }));
   await mount();
   expectEveryField(typed);
+});
+
+const unclosed = "Run this:\n\n```sh\nholo notes\n\nThen read the output.";
+const scoped = "Two parts.\n\n## In scope\n\n- Typed in the prose\n\n## Details\nKeep this.";
+const structured = ["Summary", "How"].flatMap(name => [[name, "a code block never closed", unclosed], [name, "its own In scope heading", scoped]] as const);
+
+test.each(structured)("Save draft restores every field as typed when %s holds %s", async (name, _holds, text) => {
+  const typed = { ...values, AC1: "Each note shows.", [name]: text };
+  await mount();
+  await fillEveryField(typed);
+  for (let save = 0; save < 2; save += 1) {
+    await press("Save draft");
+    cleanup();
+    await mount();
+    expectEveryField(typed);
+  }
+});
+
+test.each(structured)("a reopened draft files the body composed before it was saved when %s holds %s", async (name, _holds, text) => {
+  const answer = fakeFetch(() => Response.json({ problems: ["Complete the ticket"] }, { status: 422 }));
+  await mount("demo", fleet(answer.fetchImpl));
+  await fillEveryField({ ...values, AC1: "Each note shows.", [name]: text });
+  await press("File ticket");
+  await press("Save draft");
+  cleanup();
+  await mount("demo", fleet(answer.fetchImpl));
+  await press("File ticket");
+  expect(answer.seen).toHaveLength(2);
+  const [composed, reopened] = answer.seen.map(each => (each.body as { body: string }).body);
+  expect(composed).toContain(text);
+  expect(reopened).toBe(composed!);
+});
+
+test("Save draft restores a major UI change's mock-up, the evidence and the dependency boxes as entered", async () => {
+  const typed = {
+    ...values,
+    AC1: "Each note shows.",
+    "Mock-up link": "https://claude.ai/artifact/abc123 ",
+    "What was approved": "the \"compact\" defaults ",
+    Boards: "https://media.example/b.png\n\n  https://media.example/c.png\n",
+    "E1 State": "",
+  };
+  await mount();
+  await fillEveryField(typed);
+  await type("Depends on", "demo-1");
+  await press("Save draft");
+  cleanup();
+  await mount();
+  expectEveryField(typed);
+  expect((screen.getByRole("textbox", { name: "Depends on" }) as HTMLInputElement).value).toBe("demo-1");
+});
+
+test("a draft reopened on a later day keeps a major change's approval date, and offers that day when none was asked for", async () => {
+  setSystemTime(new Date("2026-10-19T12:00:00Z"));
+  await mount();
+  await fill();
+  await press("Save draft");
+  cleanup();
+  setSystemTime(new Date("2026-10-20T12:00:00Z"));
+  await mount();
+  await choose("UI change", "Major");
+  expect(approvedOn().value).toBe("2026-10-20");
+  await press("Save draft");
+  cleanup();
+  setSystemTime(new Date("2026-10-21T12:00:00Z"));
+  await mount();
+  expect(approvedOn().value).toBe("2026-10-20");
+});
+
+test("a draft whose stored values are missing or malformed is read from its body", async () => {
+  const typed = { ...values, AC1: "Each note shows." };
+  await mount();
+  await fillEveryField(typed);
+  await press("Save draft");
+  const { entered, ...draft } = JSON.parse(storage.getItem(key)!) as { entered: { values: Record<string, string> } };
+  const reopen = async (stored: unknown) => {
+    cleanup();
+    storage.setItem(key, JSON.stringify({ ...draft, entered: stored }));
+    await mount();
+  };
+  const other = { ...entered, values: { ...entered.values, title: "Held beside the body" } };
+  await reopen(other);
+  expectEveryField({ ...typed, Title: "Held beside the body" });
+  for (const stored of [undefined, null, "text", { ...other, values: { ...other.values, how: undefined } }, { ...other, criteria: [] }, { ...other, estimate: "soon" }, { ...other, evidence: [{ file: 1, state: "" }] }]) {
+    await reopen(stored);
+    expectEveryField(typed);
+  }
 });
 
 test("Save draft preserves Markdown headings in prose across repeated saves", async () => {
