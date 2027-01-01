@@ -28,7 +28,7 @@ REFUSALS = (_StepFailed, InfraFailure, ValueError, store.RevisionMoved,
             store.ApproveRefused, sqlite3.Error)
 
 
-def take_branch(target, identifier, branch, note, *, close_pr=False):
+def take_branch(target, identifier, branch, note, close_pr):
     conn = _operator_store(target)
     try:
         ticket_id = _ticket(target, conn, identifier)
