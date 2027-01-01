@@ -22,7 +22,7 @@ omitted because it carries invented addresses.*
 ### Handoff: Holophyte Console (v0)
 
 ### Overview
-A web console for the Holophyte v2 software factory (repo `wevial/holophyte`). It answers, in order: what needs a human right now, what runs are on the floor and how they're doing, where tickets sit on the path to merge, and whether the hosts/daemons are alive. It reads the existing daemon JSON endpoints (`/status`, `/runs`, `/attention` on `:7710`) and, in v0, performs no writes — operator buttons are rendered but disabled.
+A web console for the Holophyte v2 software factory (repo `kokovial/holophyte`). It answers, in order: what needs a human right now, what runs are on the floor and how they're doing, where tickets sit on the path to merge, and whether the hosts/daemons are alive. It reads the existing daemon JSON endpoints (`/status`, `/runs`, `/attention` on `:7710`) and, in v0, performs no writes — operator buttons are rendered but disabled.
 
 Target: a desktop **Electron** app. The design is one screen (`Holophyte Console v0.dc.html`) with a left rail and four views; minimum window width ~1100px. No mobile layout is in scope.
 
@@ -102,7 +102,7 @@ The full merge ledger, newest first, grouped by day. Heading "Shipped" + "13 mer
 - Spacing: 4/6/8/10/12/14/16/18/20/22/24/28.
 
 ### Assets
-- `assets/logo.svg`, `assets/menubar-template.svg` — from the repo `wevial/holophyte`.
+- `assets/logo.svg`, `assets/menubar-template.svg` — from the repo `kokovial/holophyte`.
 - Fonts from Google Fonts: Instrument Sans, JetBrains Mono.
 - Fixtures: `tests/fixtures/drawer/*.json` (daemon response shapes).
 

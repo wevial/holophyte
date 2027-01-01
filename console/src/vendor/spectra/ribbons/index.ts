@@ -1,4 +1,4 @@
-// Vendored from wevial/spectra@4d4c754 backgrounds/ribbons/src/index.ts (MIT, see ../LICENSE), given a motion option.
+// Vendored from kokovial/spectra@4d4c754 backgrounds/ribbons/src/index.ts (MIT, see ../LICENSE), given a motion option.
 // Ribbons background — translucent ribbons of colored light ripple across a
 // black field. They pinch to a point at both ends, cross over each other,
 // and add up toward white where they overlap, under a wide soft bloom.

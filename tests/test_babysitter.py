@@ -296,7 +296,7 @@ class AuthorKindTests(unittest.TestCase):
         page = {"nodes": [
             {"author": {"login": "devin-ai-integration", "__typename": "Bot"},
              "body": "a finding"},
-            {"author": {"login": "wevial", "__typename": "User"},
+            {"author": {"login": "kokovial", "__typename": "User"},
              "body": "a person's word"},
             {"author": None, "body": "a deleted account's word"}]}
 
@@ -305,7 +305,7 @@ class AuthorKindTests(unittest.TestCase):
         self.assertEqual([c.author_kind for c in comments],
                          ["bot", "user", "unknown"])
         self.assertEqual([c.author for c in comments],
-                         ["devin-ai-integration", "wevial", "unknown"])
+                         ["devin-ai-integration", "kokovial", "unknown"])
 
 
 class MergeableReadTests(unittest.TestCase):

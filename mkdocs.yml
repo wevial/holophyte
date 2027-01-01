@@ -1,8 +1,8 @@
 site_name: Holophyte
 site_description: A minimal, Linear-driven software factory. How the pieces link together, how to operate it, and why each gate exists.
 site_url: https://docs.holophyte.ai/
-repo_url: https://github.com/wevial/holophyte
-repo_name: wevial/holophyte
+repo_url: https://github.com/kokovial/holophyte
+repo_name: kokovial/holophyte
 edit_uri: edit/main/docs/
 copyright: Holophyte is public source; docs are rendered from the repository.
 
