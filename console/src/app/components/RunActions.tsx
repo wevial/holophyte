@@ -19,9 +19,8 @@ const ENDED = new Set(["failed", "abandoned"]);
 const PARKED = new Set(["parked", "on_ci", "ready_to_merge"]);
 
 type Page = Extract<RunPage, { kind: "run" }>;
-type Action = ReturnType<typeof useAction>;
 
-const refusalOf = ({ data }: Action) => (data != null && !data.ok ? data.detail : null);
+const refusalOf = ({ data }: ReturnType<typeof useAction>) => (data != null && !data.ok ? data.detail : null);
 
 function labelsOf(page: Page, newest: boolean): string[] {
   const { run } = page.detail;
