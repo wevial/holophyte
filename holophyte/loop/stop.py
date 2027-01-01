@@ -293,8 +293,6 @@ def abort_command(target, identifier, note, *, provider, close=False,
 def abort_run(target, conn, run_id, note, *, provider, close=False,
               source="human", trigger="manual", pr_comment=None):
     from holophyte.board import projection
-    from holophyte.loop import pause_notice
-    held = store.parked_pause(conn, run_id) is not None
     store.abort(conn, run_id, note, source=source, close=close,
                 trigger=trigger, pr_comment=pr_comment)
     if not worker_gone(conn, run_id):
@@ -307,8 +305,6 @@ def abort_run(target, conn, run_id, note, *, provider, close=False,
                                     (run_id,)).fetchone()
         projection.mirror_push(conn, ticket_id, provider)
         projection.release_lease_label(target, conn, ticket_id, provider, run_id)
-        if held:
-            pause_notice.unmark(target, conn, run_id)
     return True
 
 

@@ -2,7 +2,8 @@
 merge is released through the store's `approve` only when GitHub shows its
 pull request approved, green, mergeable, quiet and at the parked head.
 
-GitHub's API is faked at `graphql` and `rest` in `holophyte.pr.pr_status`;
+GitHub's API is faked at `graphql` and `rest` in `holophyte.pr.pr_status` and
+at `rest` in `holophyte.loop.pause_notice`;
 `origin` is a real bare repository read with `git ls-remote`.
 
 Run: python3 -m unittest discover -s tests -p 'test_serve_merge.py' -v
@@ -21,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import loop_fixture  # noqa: E402 - after the sys.path insert above
 from serve_fixture import ServeTestCase  # noqa: E402
 
+import holophyte.loop.pause_notice  # noqa: E402 - after the sys.path insert above
 import holophyte.pr.pr_status  # noqa: E402 - after the sys.path insert above
 import store  # noqa: E402 - after the sys.path insert above
 import store.read  # noqa: E402 - after the sys.path insert above
@@ -107,8 +109,8 @@ class FakeGithub:
     def install(self, case):
         case.enterContext(patch.object(holophyte.pr.pr_status, "graphql",
                                        self.graphql))
-        case.enterContext(patch.object(holophyte.pr.pr_status, "rest",
-                                       self.rest))
+        for module in (holophyte.pr.pr_status, holophyte.loop.pause_notice):
+            case.enterContext(patch.object(module, "rest", self.rest))
 
     def merge_calls(self):
         return [call for call in self.calls
@@ -275,8 +277,13 @@ class ReadyMergeTests(MergeCase):
         code, _, resumed = self.request("POST", "/actions/resume", BEARER, body={
             "ticket": "KO-7", "note": "release is out"})
         self.assertEqual((code, resumed["ok"]), (200, True), resumed)
+        self.assertEqual(self.rows("SELECT status FROM tickets"),
+                         [("blocked_on_operator",)])
         code, _, posted = self.post_merge(run=self.run)
         self.assertEqual((code, posted["ok"]), (200, True), posted)
+        self.assertEqual(self.rows("SELECT status FROM tickets"), [("ready",)])
+        self.assertEqual(self.rows("SELECT resumePhase FROM runs WHERE id = ?",
+                                   self.run), [("merge_gate",)])
 
     def test_a_run_superseded_during_the_github_read_approves_nothing(self):
         self.park()

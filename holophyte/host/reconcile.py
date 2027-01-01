@@ -224,7 +224,7 @@ def _reconcile_pull_requests(target, conn, project, provider,
             if issue is not None:
                 sent.add(issue)
         else:
-            store.record_pr_seen(conn, ticket.runId, _seen(status),
+            store.record_pr_seen(conn, ticket.runId, _held_seen(ticket, status),
                                  parked_only=True, facts_only=True)
         if low:
             return sent
@@ -430,6 +430,14 @@ def _seen(status):
             status.title, _pr_state(status), status.additions,
             status.deletions, status.changed_files, status.preview_url,
             status.screenshots, status.videos)
+
+
+def _held_seen(ticket, status):
+    seen = _seen(status)
+    if ticket.pauseNote is not None and ticket.parkKind == "ci" \
+            and ci_wake.checks_finished(ticket, status.checks):
+        return (*seen[:4], ticket.prSeenChecks, *seen[5:])
+    return seen
 
 
 def _wake_reason(target, conn, ticket, pull, status):

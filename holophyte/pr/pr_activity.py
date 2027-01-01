@@ -153,7 +153,7 @@ def break_empty_wakes(conn, ticket):
             "AND r.endedAt IS NULL AND t.status = 'blocked_on_operator' "
             "AND NOT EXISTS (SELECT 1 FROM runEvents WHERE runId = r.id "
             "AND kind = 'pr_wake_breaker')", (ticket.runId,)).fetchone()
-        if not parked:
+        if not parked or store.parked_pause(conn, ticket.runId) is not None:
             return
         store.record_event(conn, ticket.runId, 'pr_wake_breaker', reason)
         store.set_outcome_reason(conn, ticket.runId, reason)

@@ -12,6 +12,10 @@ FINISHED = ("success", "failure")
 EXPIRED = object()
 
 
+def checks_finished(ticket, checks):
+    return ticket.prSeenChecks in ("pending", None) and checks in FINISHED
+
+
 def wake_reason(target, conn, ticket, pull, status, latest_s):
     if ticket.parkKind == "route":
         return _route_retry(target, conn, ticket)
@@ -20,8 +24,7 @@ def wake_reason(target, conn, ticket, pull, status, latest_s):
     merge = merge_config(target)
     now = time()
     checks = status.checks
-    if checks == "failure" or (ticket.prSeenChecks in ("pending", None)
-                               and checks in FINISHED):
+    if checks == "failure" or checks_finished(ticket, checks):
         return f"checks on {pull.url} finished {checks}"
     if checks == "success" and latest_s is not None \
             and now - latest_s >= merge.pr_quiet_sec:
@@ -55,7 +58,8 @@ def _expire(conn, ticket, pull, why, held):
             (ticket.runId,)).fetchone()
         if now is None or now.status != "blocked_on_operator" \
                 or now.activeRunId is not None \
-                or now.lastRunId != ticket.runId or parked is None:
+                or now.lastRunId != ticket.runId or parked is None \
+                or store.parked_pause(conn, ticket.runId) is not None:
             return
         store.record_event(conn, ticket.runId, "ci_expired", why)
         if held:
