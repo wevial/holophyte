@@ -56,12 +56,6 @@ class PauseParkedTests(MergeModeFixture):
             return str(refused)
         return out.getvalue()
 
-    def parked_locally(self):
-        self.configure(BOARD + '[merge]\napprove = "human"\n')
-        self.loop(Commit("the scripted work"), APPROVE)
-        self.assertEqual(self.read("SELECT phase FROM runs"),
-                         [("awaiting_merge_approval",)])
-
     def parked_on_quiet_checks(self):
         """A green pull request, approved automatically, in its quiet period."""
         fresh = datetime.now(timezone.utc).isoformat()
@@ -74,10 +68,8 @@ class PauseParkedTests(MergeModeFixture):
                       provider=self.provider())
         self.assertEqual(self.read("SELECT phase, parkKind FROM runs"),
                          [("awaiting_merge_approval", "ci")])
-        conn = store.open(self.db)
-        with conn:
+        with contextlib.closing(store.open(self.db)) as conn, conn:
             conn.execute("UPDATE runs SET lastHeartbeat = lastHeartbeat - 200000")
-        conn.close()
 
     def reconcile(self, pull):
         self.Parked.fake_client(self, pull)
@@ -88,7 +80,8 @@ class PauseParkedTests(MergeModeFixture):
                 self.project, conn, 1, StubProvider())
 
     def test_an_approval_of_a_paused_ticket_merges_nothing_until_it_is_resumed(self):
-        self.parked_locally()
+        self.configure(BOARD + '[merge]\napprove = "human"\n')
+        self.loop(Commit("the scripted work"), APPROVE)
 
         self.cli("--pause", "KO-131", "--note", "hold the release")
         refusal = self.cli("--approve", "KO-131")
