@@ -223,7 +223,7 @@ class PauseParkedTests(MergeModeFixture):
 
         self.assertEqual(self.read("SELECT status FROM tickets"), [("ready",)])
 
-    def test_green_checks_release_a_paused_run_only_after_its_resume(self):
+    def test_green_checks_release_a_paused_run_once_resumed_and_quiet(self):
         self.parked_on_quiet_checks()
         self.pause_park()
 
@@ -233,6 +233,11 @@ class PauseParkedTests(MergeModeFixture):
                          [("blocked_on_operator",)])
 
         self.resume_park()
+        self.reconcile(self.green, later=0)
+
+        self.assertEqual(self.read("SELECT status FROM tickets"),
+                         [("blocked_on_operator",)])
+
         self.reconcile(self.green)
 
         self.assertEqual(self.read("SELECT status FROM tickets"), [("ready",)])
