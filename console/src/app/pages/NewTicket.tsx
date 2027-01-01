@@ -24,15 +24,15 @@ type TextField = typeof FIELDS[number];
 const enteredSchema = z.object({
   values: z.record(z.enum(FIELDS), z.string()),
   criteria: z.array(z.string()).min(1),
-  estimate: z.string().refine(draft => !Number.isNaN(Number(draft))),
+  estimate: z.string().regex(/^(?:-?\d*\.?\d+(?:[eE][-+]?\d+)?)?$/).refine(draft => Number.isFinite(Number(draft))),
   dependsOn: z.array(z.string()),
   dependency: z.string(),
   uiChange: z.string().nullable(),
   blastRadius: z.string().nullable(),
   mockupLink: z.string(),
   mockupBoards: z.string(),
-  /** Null for the day the page opens. */
-  approved: z.string().nullable(),
+  approved: z.union([z.literal(""), z.iso.date()]),
+  approvedEntered: z.boolean(),
   approvedNote: z.string(),
   evidence: z.array(z.object({ file: z.string(), state: z.string() })),
 });
@@ -75,6 +75,7 @@ function enteredIn(body: string): Entered {
   restoreProse(prose, values);
   const criteria = fieldOf(form, "criteria");
   const approval = /^Approved (\d{4}-\d{2}-\d{2}):[ \t]*(.*)$/.exec(fieldOf(form, "mockupApproval"));
+  const approved = fieldOf(form, "mockupApproved") || approval?.[1];
   return {
     values,
     criteria: criteria.length ? criteria : [""],
@@ -85,7 +86,8 @@ function enteredIn(body: string): Entered {
     blastRadius: fieldOf(form, "blastRadius"),
     mockupLink: fieldOf(form, "mockupLink"),
     mockupBoards: fieldOf(form, "mockupImages").map(image => image.replace(/^!\[[^\]]*\]\((.*)\)$/, "$1")).join("\n"),
-    approved: fieldOf(form, "mockupApproved") || approval?.[1] || null,
+    approved: approved || today(),
+    approvedEntered: !!approved,
     approvedNote: fieldOf(form, "mockupNote") || approval?.[2] || "",
     evidence: fieldOf(form, "evidence"),
   };
@@ -143,10 +145,12 @@ export function NewTicket() {
   const [mockupLink, setMockupLink] = useState("");
   const [mockupBoards, setMockupBoards] = useState("");
   const [approved, setApproved] = useState(today);
+  const [approvedEntered, setApprovedEntered] = useState(false);
   const [approvedNote, setApprovedNote] = useState("");
   const [evidence, setEvidence] = useState<Evidence[]>([]);
   const [criteria, setCriteria] = useState([""]);
   const [estimateDraft, setEstimateDraft] = useState("25");
+  const [estimateTyped, setEstimateTyped] = useState("");
   const estimate = clampEstimate(Number(estimateDraft) || 25);
   const dependsOn = fieldOf(template, "dependsOn");
   const uiChange = fieldOf(template, "uiChange");
@@ -163,9 +167,11 @@ export function NewTicket() {
     setDependency(entered.dependency);
     setCriteria(entered.criteria);
     setEstimateDraft(entered.estimate);
+    setEstimateTyped(entered.estimate);
     setMockupLink(entered.mockupLink);
     setMockupBoards(entered.mockupBoards);
-    setApproved(entered.approved ?? today());
+    setApproved(entered.uiChange === "major" || entered.approvedEntered ? entered.approved : today());
+    setApprovedEntered(entered.approvedEntered);
     setApprovedNote(entered.approvedNote);
     setEvidence(entered.evidence);
   };
@@ -211,8 +217,8 @@ export function NewTicket() {
   };
   const save = () => {
     const entered: Entered = {
-      values, criteria, estimate: estimateDraft, dependsOn, dependency, uiChange, blastRadius, mockupLink, mockupBoards,
-      approved: uiChange === "major" || approved !== today() ? approved : null, approvedNote, evidence,
+      values, criteria, estimate: estimateTyped || estimateDraft, dependsOn, dependency, uiChange, blastRadius,
+      mockupLink, mockupBoards, approved, approvedEntered, approvedNote, evidence,
     };
     try {
       localStorage.setItem(draftKey(project), JSON.stringify({ body, entered, priority, savedAt: Date.now() }));
@@ -222,6 +228,12 @@ export function NewTicket() {
     } catch {
       toast("This browser keeps no drafts.");
     }
+  };
+  /** Leaving the box sets it to the estimate it already stands for, which
+   *  keeps what was typed; a step sets another and replaces it. */
+  const draftEstimate = (next: string) => {
+    setEstimateDraft(next);
+    if (Number(next) !== estimate) setEstimateTyped("");
   };
   const startOver = () => {
     clearDraft(project);
@@ -282,7 +294,9 @@ export function NewTicket() {
               <CriteriaField criteria={criteria} onChange={setCriteria} marks={checked} />
               {input("verify", "Verify commands", "The implementer runs these before review; a red one fails the run.")}
               <div className="flex flex-wrap gap-6">
-                <EstimateField draft={estimateDraft} onDraft={setEstimateDraft} estimate={estimate} marks={checked} />
+                <div onChange={event => setEstimateTyped((event.target as HTMLInputElement).value)}>
+                  <EstimateField draft={estimateDraft} onDraft={draftEstimate} estimate={estimate} marks={checked} />
+                </div>
                 <PriorityField priority={priority} onChange={setPriority} />
                 <DependsField dependsOn={dependsOn} onChange={next => setTemplate(previous => withField(previous, "dependsOn", next))} dependency={dependency} onDependency={setDependency} cards={cards} marks={checked} />
               </div>
@@ -297,7 +311,7 @@ export function NewTicket() {
                   </Field>
                   <div className="grid gap-5 min-[720px]:grid-cols-[200px_minmax(0,1fr)]">
                     <Field label="Approved on" messages={messagesOf("Approved on")}>
-                      <input id="new-Approved on" type="date" {...marks("Approved on", `${TICKET_INPUT} font-mono`)} value={approved} onChange={event => setApproved(event.target.value)} />
+                      <input id="new-Approved on" type="date" {...marks("Approved on", `${TICKET_INPUT} font-mono`)} value={approved} onChange={event => { setApproved(event.target.value); setApprovedEntered(true); }} />
                     </Field>
                     <Field label="What was approved" messages={messagesOf("What was approved")}>
                       <input id="new-What was approved" {...marks("What was approved", `${TICKET_INPUT} font-sans`)} value={approvedNote} onChange={event => setApprovedNote(event.target.value)} />

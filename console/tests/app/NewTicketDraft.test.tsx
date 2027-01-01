@@ -93,26 +93,31 @@ async function choose(name: string, option: string) {
 }
 
 const estimate = () => screen.getByRole("spinbutton", { name: "Estimate" }) as HTMLInputElement;
+/** Types the estimate and leaves its box, as a click on any button does. */
+async function typeEstimate(minutes: string) {
+  await act(async () => void fireEvent.change(estimate(), { target: { value: minutes } }));
+  await act(async () => void fireEvent.blur(estimate()));
+}
 const approvedOn = () => screen.getByLabelText("Approved on") as HTMLInputElement;
 
-async function fillEveryField(typed: Record<string, string>) {
+async function fillEveryField(typed: Record<string, string>, minutes = "45") {
   await press("P1");
   await choose("UI change", "Major");
   await choose("Blast radius", "High");
   await press("+ Add a state");
   for (const [name, value] of Object.entries({ ...extras, ...typed })) await type(name, value);
-  await act(async () => void fireEvent.change(estimate(), { target: { value: "45" } }));
+  await typeEstimate(minutes);
   await act(async () => void fireEvent.change(approvedOn(), { target: { value: "2026-10-19" } }));
   await type("Depends on", "DEMO-9");
   await press("Add");
 }
 
-function expectEveryField(typed: Record<string, string>) {
+function expectEveryField(typed: Record<string, string>, minutes = "45") {
   for (const [name, value] of Object.entries({ ...extras, ...typed })) expect((screen.getByRole("textbox", { name }) as HTMLInputElement).value).toBe(value);
   expect(screen.getByRole("button", { name: "P1" }).getAttribute("aria-pressed")).toBe("true");
   expect(picker("UI change").textContent).toBe("Major");
   expect(picker("Blast radius").textContent).toBe("High");
-  expect(estimate().value).toBe("45");
+  expect(estimate().value).toBe(minutes);
   expect(approvedOn().value).toBe("2026-10-19");
   expect(screen.getByRole("button", { name: "Remove DEMO-9" })).toBeTruthy();
 }
@@ -330,19 +335,20 @@ const structured = ["Summary", "How"].flatMap(name => [[name, "a code block neve
 test.each(structured)("Save draft restores every field as typed when %s holds %s", async (name, _holds, text) => {
   const typed = { ...values, AC1: "Each note shows.", [name]: text };
   await mount();
-  await fillEveryField(typed);
+  await fillEveryField(typed, "47");
   for (let save = 0; save < 2; save += 1) {
+    await act(async () => void fireEvent.blur(estimate()));
     await press("Save draft");
     cleanup();
     await mount();
-    expectEveryField(typed);
+    expectEveryField(typed, "47");
   }
 });
 
 test.each(structured)("a reopened draft files the body composed before it was saved when %s holds %s", async (name, _holds, text) => {
   const answer = fakeFetch(() => Response.json({ problems: ["Complete the ticket"] }, { status: 422 }));
   await mount("demo", fleet(answer.fetchImpl));
-  await fillEveryField({ ...values, AC1: "Each note shows.", [name]: text });
+  await fillEveryField({ ...values, AC1: "Each note shows.", [name]: text }, "47");
   await press("File ticket");
   await press("Save draft");
   cleanup();
@@ -351,7 +357,19 @@ test.each(structured)("a reopened draft files the body composed before it was sa
   expect(answer.seen).toHaveLength(2);
   const [composed, reopened] = answer.seen.map(each => (each.body as { body: string }).body);
   expect(composed).toContain(text);
+  expect(composed).toContain("estimate = 45\n");
   expect(reopened).toBe(composed!);
+});
+
+test("Save draft keeps the estimate the step buttons set over the one typed before them", async () => {
+  await mount();
+  await typeEstimate("47");
+  await press("Increase estimate");
+  await press("Decrease estimate");
+  await press("Save draft");
+  cleanup();
+  await mount();
+  expect(estimate().value).toBe("45");
 });
 
 test("Save draft restores a major UI change's mock-up, the evidence and the dependency boxes as entered", async () => {
@@ -373,21 +391,39 @@ test("Save draft restores a major UI change's mock-up, the evidence and the depe
   expect((screen.getByRole("textbox", { name: "Depends on" }) as HTMLInputElement).value).toBe("demo-1");
 });
 
-test("a draft reopened on a later day keeps a major change's approval date, and offers that day when none was asked for", async () => {
-  setSystemTime(new Date("2026-10-19T12:00:00Z"));
+const noon = (day: string) => setSystemTime(new Date(`${day}T12:00:00Z`));
+
+test("an approval date never entered is the day a reopened draft becomes a major change, and a major draft keeps its own", async () => {
+  noon("2026-10-19");
   await mount();
   await fill();
+  noon("2026-10-20");
   await press("Save draft");
   cleanup();
-  setSystemTime(new Date("2026-10-20T12:00:00Z"));
+  noon("2026-10-21");
   await mount();
   await choose("UI change", "Major");
-  expect(approvedOn().value).toBe("2026-10-20");
+  expect(approvedOn().value).toBe("2026-10-21");
   await press("Save draft");
   cleanup();
-  setSystemTime(new Date("2026-10-21T12:00:00Z"));
+  noon("2026-10-22");
   await mount();
-  expect(approvedOn().value).toBe("2026-10-20");
+  expect(approvedOn().value).toBe("2026-10-21");
+});
+
+test("an approval date entered on the day of saving is kept when the change is minor until a later day", async () => {
+  noon("2026-10-19");
+  await mount();
+  await fill();
+  await choose("UI change", "Major");
+  for (const day of ["2026-10-18", "2026-10-19"]) await act(async () => void fireEvent.change(approvedOn(), { target: { value: day } }));
+  await choose("UI change", "Minor");
+  await press("Save draft");
+  cleanup();
+  noon("2026-10-20");
+  await mount();
+  await choose("UI change", "Major");
+  expect(approvedOn().value).toBe("2026-10-19");
 });
 
 test("a draft whose stored values are missing or malformed is read from its body", async () => {
@@ -404,7 +440,7 @@ test("a draft whose stored values are missing or malformed is read from its body
   const other = { ...entered, values: { ...entered.values, title: "Held beside the body" } };
   await reopen(other);
   expectEveryField({ ...typed, Title: "Held beside the body" });
-  for (const stored of [undefined, null, "text", { ...other, values: { ...other.values, how: undefined } }, { ...other, criteria: [] }, { ...other, estimate: "soon" }, { ...other, evidence: [{ file: 1, state: "" }] }]) {
+  for (const stored of [undefined, null, "text", { ...other, values: { ...other.values, how: undefined } }, { ...other, criteria: [] }, { ...other, estimate: "soon" }, { ...other, estimate: "Infinity" }, { ...other, approved: "2026-02-30" }, { ...other, evidence: [{ file: 1, state: "" }] }]) {
     await reopen(stored);
     expectEveryField(typed);
   }
