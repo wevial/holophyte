@@ -73,21 +73,9 @@ def _checked_boardless_mode(args, target):
     return _boardless_mode(args, target)
 
 
-def _located(args):
-    if args.take_branch:
-        return Project.unadopted(args.target)
-    # Modes that write nothing locate without adopting: adoption moves files.
-    return Project.locate(args.target, adopt=not (
-        args.import_store is not None or args.export_store is not None
-        or args.board_diff or args.dry_run
-        or args.patrol or args.automation_list
-        or args.automation_show is not None))
-
-
-def _legacy_cli(argv, recorded=None):
+def _legacy_cli(argv):
     parser, modes = build_parser()
     args = parser.parse_args(argv)
-    args.recorded = [] if recorded is None else recorded
     eager_import()
     _file_ticket_only(parser, args)
     check_story_arguments(parser, args)
@@ -103,7 +91,12 @@ def _legacy_cli(argv, recorded=None):
     if args.serve == "":
         parser.error(f"--serve needs {ADDRESS_SHAPE} with a project; without"
                      " one it serves the host")
-    target = _located(args)
+    # Modes that write nothing locate without adopting: adoption moves files.
+    target = Project.locate(args.target, adopt=not (
+        args.import_store is not None or args.export_store is not None
+        or args.board_diff or args.dry_run
+        or args.patrol or args.automation_list
+        or args.automation_show is not None))
     boardless = _checked_boardless_mode(args, target)
     if boardless is not None:
         return boardless()

@@ -1,4 +1,5 @@
 """A `holo` write verb's one result: a JSON object, or a line for a person."""
+import dataclasses
 import json
 import sys
 import tempfile
@@ -111,11 +112,7 @@ def call(args, target):
             if args.command.words == ("file",) and args.arg0 == STDIN:
                 args.arg0 = str(Path(scratch) / "stdin.md")
                 Path(args.arg0).write_bytes(sys.stdin.buffer.read())
-            recorded = []
-            code = _legacy_cli(target + factory_argv(args), recorded)
-            if recorded:
-                (args.recorded,) = recorded
-            return code
+            return _legacy_cli(target + factory_argv(args))
     if args.command.words == ("send-back",):
         return send_back(args, target)
     if args.command.words == ("steer",):
@@ -337,7 +334,19 @@ def finding(args, target):
 
 def unadopted(target):
     from holophyte.config.checks import check_config
-    project = Project.unadopted(target[0])
+    project = Project.locate(target[0], adopt=False)
+    layouts = legacy_state_layouts(target[0])
+    stores = [source for _, moves in layouts for source, name in moves
+              if name == "store.db"]
+    if len(stores) > 1 or (stores and project.store_path.exists()):
+        Project.locate(target[0])
+    if not project.store_path.exists() and len(layouts) == 1:
+        by_name = {name: source for source, name in layouts[0][1]}
+        project = dataclasses.replace(
+            project,
+            store_path=by_name.get("store.db", project.store_path),
+            config_path=by_name.get("config.toml", project.config_path),
+            _config=None)
     project.config()
     check_config(project)
     return project
@@ -406,7 +415,7 @@ def result_row(args, target, before, code):
 def intervention_row(target, recorded):
     path = store_path(target)
     if recorded is None or path is None:
-        return recorded, None
+        return None, None
     conn = open_readonly(path)
     try:
         return conn.execute("SELECT id, runId FROM interventions WHERE id = ?",

@@ -977,12 +977,12 @@ def _api_read_bounded(request, method, path, timeout):
 
 def _api_bytes(host, method, path, payload, token, accept, timeout=None):
     deadline.admit(f"GitHub's {method} {path} request")
-    if host == "github.com":
-        url = f"{API}/{path}"
-    elif host.endswith(".ghe.com"):
-        url = f"https://api.{host}/{path}"
+    base = API if host == "github.com" else f"https://{host}/api/v3"
+    if path == "graphql":
+        url = (f"{API}/graphql" if host == "github.com"
+               else f"https://{host}/api/graphql")
     else:
-        url = f"https://{host}/api/{'' if path == 'graphql' else 'v3/'}{path}"
+        url = f"{base}/{path}"
     data = json.dumps(payload).encode() if payload is not None else None
     request = urllib.request.Request(
         url, data=data, method=method,

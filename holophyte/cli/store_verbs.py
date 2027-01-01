@@ -76,6 +76,6 @@ def _merge_verb(args, target, board):
         return True
     if args.take_branch is not None:
         from holophyte.cli.take_branch import take_branch
-        args.recorded.append(take_branch(target, *args.take_branch, args.note))
+        take_branch(target, *args.take_branch, args.note)
         return True
     return False

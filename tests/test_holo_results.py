@@ -7,11 +7,9 @@ import getpass
 import json
 import os
 import sqlite3
-import subprocess
 import unittest
 
 import store
-import store.board
 import store.tickets
 from holophyte.config.project import Project
 from holophyte.holo import cli as holo_cli
@@ -268,30 +266,6 @@ class UsageAndFileResultTests(Home):
                                    "--revision", "1", "--json", "-p", str(path),
                                    home=self.home))
         self.assertEqual((updated["ok"], updated["ticket"]), (True, "HOLO-1"))
-
-    def test_a_take_reports_its_hint_where_an_earlier_board_had_the_checkout(self):
-        path = self.repo("repo", "HOLO")
-
-        def git(*args):
-            subprocess.run(["git", "-C", str(path), "-c", "user.name=Someone",
-                            "-c", "user.email=someone@example.invalid", *args],
-                           check=True, capture_output=True)
-        git("commit", "-q", "--allow-empty", "-m", "first")
-        git("branch", "-M", "main")
-        git("checkout", "-q", "-b", "spike")
-        git("commit", "-q", "--allow-empty", "-m", "the spike")
-        git("checkout", "-q", "main")
-        conn = store.open(str(Project.locate(path).store_path))
-        self.addCleanup(conn.close)
-        store.tickets.ensure_project(conn, "linear-team", path)
-        project = store.tickets.ensure_project(conn, "native:HOLO", path)
-        store.board.file_ticket(conn, project, "HOLO", ticket_body(verify="true"),
-                                column="backlog")
-        taken = self.result(holo("take", "HOLO-1", "spike", "finish it", "--json",
-                                 "-p", str(path), home=self.home))
-        ((hint,),) = conn.execute(
-            "SELECT id FROM interventions WHERE action = 'steer'").fetchall()
-        self.assertEqual((taken["ok"], taken["recorded"]), (True, hint))
 
     def result(self, completed):
         self.assertEqual(completed.returncode, 0, completed.stderr)

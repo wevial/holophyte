@@ -124,7 +124,7 @@ PINNED = {
     "holophyte/cli/store_export.py": 0,
     "holophyte/cli/store_import.py": 3,
     "holophyte/cli/store_verbs.py": 0,
-    "holophyte/cli/take_branch.py": 2,
+    "holophyte/cli/take_branch.py": 1,
 
     "holophyte/commit_hygiene.py": 4,
 
