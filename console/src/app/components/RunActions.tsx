@@ -72,28 +72,19 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
 
   const post = (label: string, route: string, body: Record<string, unknown>, said: string) =>
     actionOf(label).mutateAsync({ label, base: page.host.base, route, body, said });
-  const dismissAnswered = () => {
-    for (const each of [pause, abort, action]) if (!each.isPending) each.reset();
-  };
-  const press: Record<string, () => void> = {
-    [PAUSE]: () => {
-      dismissAnswered();
-      void post(PAUSE, "/actions/pause", { run: run.id, note: NOTE }, `Pause requested for run ${run.id}.`);
-    },
-    [RESUME]: () => {
-      dismissAnswered();
-      void post(RESUME, "/actions/resume", { ticket: run.ticket, note: NOTE }, `Resumed ${run.ticket}.`);
-    },
-    [REQUEUE]: () => {
-      dismissAnswered();
-      setRequeueing(true);
-    },
+  const handlers: Record<string, () => void> = {
+    [PAUSE]: () => void post(PAUSE, "/actions/pause", { run: run.id, note: NOTE }, `Pause requested for run ${run.id}.`),
+    [RESUME]: () => void post(RESUME, "/actions/resume", { ticket: run.ticket, note: NOTE }, `Resumed ${run.ticket}.`),
+    [REQUEUE]: () => setRequeueing(true),
     [ABORT]: () => {
-      dismissAnswered();
       setReason("");
       setClosing(false);
       setAborting(true);
     },
+  };
+  const press = (label: string) => {
+    for (const each of [pause, abort, action]) if (!each.isPending) each.reset();
+    handlers[label]!();
   };
   const keepRunning = () => {
     setAborting(false);
@@ -117,7 +108,7 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
   };
   const items: MenuItem[] = labels.map((label) => ({
     label,
-    onSelect: press[label]!,
+    onSelect: () => press(label),
     disabled: !page.actions || actionOf(label).isPending || blocked(label),
     note: page.actions ? undefined : ACTIONS_OFF_LINE,
   }));
@@ -138,7 +129,7 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
             busyLabel={BUSY[label]}
             disabled={!page.actions || blocked(label)}
             title={page.actions ? undefined : ACTIONS_OFF_LINE}
-            onClick={press[label]}
+            onClick={() => press(label)}
           >
             {label}
           </Btn>
