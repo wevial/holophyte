@@ -162,7 +162,7 @@ branch, the commit and your note, and moves the ticket to ready. The next
 claim merges a moved-on `main` in, continues from those commits and reviews
 the whole result as any other run. `BRANCH` is kept as it was: nothing is
 committed or pushed to it, so delete it yourself once the ticket has merged.
-A branch that only `origin` holds is fetched first.
+A branch that only `origin` holds is fetched.
 
 It refuses, naming what is in the way, and changes nothing:
 
@@ -176,10 +176,13 @@ It refuses, naming what is in the way, and changes nothing:
 - a branch checked out in a worktree with uncommitted changes, in
   a submodule or hidden by `git update-index --assume-unchanged` or
   `--skip-worktree` included: commit or discard them there first;
-- the head of an open pull request, which it names, or GitHub that cannot
-  be read. For an `origin` on your own GitHub Enterprise Server, log `gh` in
-  to its host or set `GH_HOST` first: otherwise its pull requests are not
-  checked, or the take is refused when the host has `github` in its name.
+- the head of an open pull request, which it names, from the repository
+  `origin` fetches from or one it pushes to, or GitHub that cannot be read.
+  An SSH alias is followed to its `HostName`. For an `origin` on your own
+  GitHub Enterprise Server, log `gh` in to its host or set `GH_HOST` first:
+  otherwise its pull requests are not checked, or the take is refused when
+  the host has `github` in its name.
+  With no `gh` installed, that server needs `GH_ENTERPRISE_TOKEN`.
 
 A step that fails later, such as an incomplete ticket refused its move to
 ready, removes the branch, the worktree and the hint again. If undoing it

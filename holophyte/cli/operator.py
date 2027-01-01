@@ -421,11 +421,11 @@ def _reviewed_commit(conn, run_id):
     return rnd, sha, unmet
 
 
-def _git(repo, *args, env=None):
+def _git(repo, *args, env=None, text=None, errors="replace"):
     env = {key: value for key, value in git_environment().items()
            if not key.startswith(("GIT_TRACE", "GIT_CURL_VERBOSE"))} | (env or {})
     done = subprocess.run(["git", *args], cwd=repo, capture_output=True,
-                          text=True, errors="replace", env=env)
+                          input=text, text=True, errors=errors, env=env)
     done.stderr = REMOTE_URL.sub("<url>", done.stderr)
     return done
 

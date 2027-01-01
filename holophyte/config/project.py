@@ -43,8 +43,7 @@ def legacy_state_layouts(target):
     return layouts
 
 
-def adopt_legacy_state(target, destination, out=None):
-    out = sys.stdout if out is None else out
+def pending_adoption(target, destination):
     destination = Path(destination)
     layouts = legacy_state_layouts(target)
     stores = [source for _, moves in layouts for source, name in moves
@@ -58,7 +57,7 @@ def adopt_legacy_state(target, destination, out=None):
             + "; refusing to start against one and shadow the rest -- move"
             " or remove all but the history you want to keep")
     if new_store.exists() or len(layouts) != 1:
-        return []
+        return None, []
     stem, moves = layouts[0]
     # Every landing is checked before the first move, so a refusal moves nothing.
     for source, name in moves:
@@ -67,6 +66,15 @@ def adopt_legacy_state(target, destination, out=None):
             raise SystemExit(
                 f"[holo2] cannot adopt {source}: {landing} is already there;"
                 " refusing to overwrite it -- move or remove one of the two")
+    return stem, moves
+
+
+def adopt_legacy_state(target, destination, out=None):
+    out = sys.stdout if out is None else out
+    destination = Path(destination)
+    stem, moves = pending_adoption(target, destination)
+    if not moves:
+        return []
     destination.mkdir(parents=True, exist_ok=True)
     adopted = []
     for source, name in moves:
@@ -114,6 +122,15 @@ class Project:
             store_path=holo_dir / "store.db",
             config_path=holo_dir / "config.toml",
             worktrees=path.parent / f"{path.name}.worktrees")
+
+    @classmethod
+    def unadopted(cls, path):
+        project = cls.locate(path, adopt=False)
+        _, moves = pending_adoption(path, project.holo_dir)
+        held = {name: source for source, name in moves}
+        return dataclasses.replace(
+            project, store_path=held.get("store.db", project.store_path),
+            config_path=held.get("config.toml", project.config_path))
 
     def config(self):
         """Parsed on demand, so a malformed config fails only the target it names."""

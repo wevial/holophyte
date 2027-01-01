@@ -1,4 +1,5 @@
 import contextlib
+import dataclasses
 import getpass
 import os
 import re
@@ -14,25 +15,30 @@ import store.board
 import store.read
 from holophyte.board.provider import board_for
 from holophyte.cli.operator import (
+    NO_HOOKS,
     _git,
     _operator_store,
     _origin_tip,
-    _Rehearsed,
     _step,
     _StepFailed,
     _ticket_by_identifier,
     _undo,
 )
+from holophyte.config.project import adopt_legacy_state
 from holophyte.loop.claim import claimed_run
 from holophyte.loop.gates import InfraFailure
 from holophyte.pr import github
 from store import steer_notes
 
 REFUSALS = (_StepFailed, InfraFailure, ValueError, store.RevisionMoved,
-            store.ApproveRefused, sqlite3.Error)
-ORIGIN_URL = re.compile(
-    r"(?:[\w+]+://(?:[^/@]*@)?(?P<host>[^/:@]+)(?::\d+)?/"
-    r"|(?:[^/:@]+@)?(?P<scp_host>[^/:@]+):)(?P<path>.*)")
+            store.ApproveRefused, sqlite3.Error, OSError)
+SCP_ADDRESS = re.compile(
+    r"^(?!\w[\w.+-]*:(?://|:))"
+    r"\[?(?P<login>[^/:\[\]]*@)?\[?(?P<host>[^/:@\[\]]+(?::\d+(?=\]))?)\]?:/?"
+    r"(?P<path>.*)")
+REMOTE_ADDRESS = re.compile(
+    r"(?P<scheme>[\w.+-]+)://(?:(?P<user>[^/]*)@)?(?P<host>[^/:@]+)"
+    r"(?::(?P<port>\d*))?/(?P<path>.*)")
 HEAD_PULLS_QUERY = """
 query($owner: String!, $name: String!, $ref: String!) {
   repository(owner: $owner, name: $name) {
@@ -41,19 +47,19 @@ query($owner: String!, $name: String!, $ref: String!) {
     }
   }
 }"""
-GH_TOKENS = (*github.TOKEN_VARS, "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+ENTERPRISE_TOKENS = ("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 SKIP_WORKTREE = ("S", "s")
-NO_SHORTCUTS = ("-c", "core.sparseCheckout=true", "-c", "core.splitIndex=false",
-                "-c", "sparse.expectFilesOutsideOfPatterns=false",
-                "-c", "core.fsmonitor=false")
+SUBMODULE = "160000"
+PATHS = "surrogateescape"
 
 
 def take_branch(target, identifier, branch, note):
     conn = _operator_store(target)
     try:
-        ticket_id = _ticket_by_identifier(target, conn, identifier)
+        team = board_for(target).team
+        ticket_id = _ticket(target, conn, identifier, team)
 
-        def release(rehearsed=False):
+        def release(text, keep):
             with store.transaction(conn):
                 steer_notes.steer(conn, ticket_id, text, getpass.getuser(),
                                   hint=True)
@@ -63,42 +69,44 @@ def take_branch(target, identifier, branch, note):
                 if status not in ("ready", "blocked_on_deps"):
                     raise _StepFailed(f"the ticket is {status}, which no claim"
                                       " takes")
-                if rehearsed:
-                    raise _Rehearsed
+                keep()
             return moved
 
         try:
-            project_id, title, revision = _waiting(conn, ticket_id,
-                                                   board_for(target).team)
+            project_id, title, revision = _waiting(conn, ticket_id, team)
             own = claimed_run(target, {"id": identifier, "title": title,
                                        "budget_min": 0})
+            own = dataclasses.replace(own, wt=own.wt.absolute())
             _require_free(target.path, own)
-            sha = _source_commit(target.path, branch)
-            pull = _open_pull(target, branch)
-            if pull is not None:
-                raise _StepFailed(f"{branch} is the head of the open pull"
-                                  f" request {pull}")
-            text = (f"The work starts from branch {branch} at commit {sha}: its"
-                    " commits are already on your branch. Continue from them."
-                    f"\n\n{note.strip()}")
-            head = f"refs/heads/{branch}"
-            fetched = not _local_tip(target.path, head)
-            if fetched:
-                with contextlib.suppress(_Rehearsed):
-                    release(rehearsed=True)
-                _fetch(target.path, [head])
+            with _scratch_objects(target.path) as scratch:
+                sha, start = _source_commit(target.path, branch, scratch)
+                pull = _open_pull(target, branch)
+                if pull is not None:
+                    raise _StepFailed(f"{branch} is the head of the open pull"
+                                      f" request {pull}")
+                text = (f"The work starts from branch {branch} at commit {sha}:"
+                        " its commits are already on your branch. Continue from"
+                        f" them.\n\n{note.strip()}")
+                moved = _place(target.path, identifier, own, sha, start, scratch,
+                               lambda keep: release(text, keep))
         except REFUSALS as refused:
             raise SystemExit(f"[holo2] {identifier}: {_reason(refused)};"
                              " nothing changed") from None
-        undone = ("the branch, the worktree and the note are undone; the commits"
-                  " fetched from origin stay, on no branch"
-                  if fetched else "nothing changed")
-        moved = _place(target.path, identifier, own, sha, release, undone)
         print(f"[holo2] {identifier} takes {branch} at {sha[:12]}: {own.branch}"
               f" is checked out there in {own.wt}; moved {identifier} to ready"
               f" (revision {moved}); {branch} is kept as it was")
     finally:
         conn.close()
+    adopt_legacy_state(target.path, target.holo_dir)
+
+
+def _ticket(target, conn, identifier, board_team):
+    own = conn.execute(
+        "SELECT t.id FROM tickets t JOIN projects p ON p.id = t.projectId"
+        " WHERE t.linearIdentifier = ? AND p.linearTeamId = ?",
+        (identifier, board_team)).fetchall()
+    return own[0][0] if len(own) == 1 \
+        else _ticket_by_identifier(target, conn, identifier)
 
 
 def _reason(refused):
@@ -132,12 +140,21 @@ def _waiting(conn, ticket_id, board_team):
 
 
 def _open_pull(target, branch):
-    origin = _github_origin(target)
-    if origin is None:
-        return None
-    data = github.graphql(target, origin, HEAD_PULLS_QUERY, {
-        "owner": origin.owner, "name": origin.name,
-        "ref": f"refs/heads/{branch}"})
+    pushed = _git(target.path, "remote", "get-url", "--push", "--all", "origin")
+    addresses = [github.origin_url(target) or "", *pushed.stdout.splitlines()]
+    for address in dict.fromkeys(addresses):
+        repository = _github_repository(target, address)
+        pull = repository and _pull_headed_by(target, repository, branch)
+        if pull:
+            return pull
+    return None
+
+
+def _pull_headed_by(target, repository, branch):
+    variables = {"owner": repository.owner, "name": repository.name,
+                 "ref": f"refs/heads/{branch}"}
+    ask = github.graphql if shutil.which(github.GH) else _graphql_with_token
+    data = ask(target, repository, HEAD_PULLS_QUERY, variables)
     try:
         head = data["repository"]["ref"]
         pulls = head["associatedPullRequests"]["nodes"] if head else []
@@ -147,13 +164,34 @@ def _open_pull(target, branch):
                            " unreadably") from None
 
 
-def _github_origin(target):
-    url = ORIGIN_URL.match(github.origin_url(target) or "")
+def _graphql_with_token(_target, repository, query, variables):
+    host = repository.host
+    names = github.TOKEN_VARS if _is_github_cloud(host) else ENTERPRISE_TOKENS
+    token = next(filter(None, (os.environ.get(name, "").strip()
+                               for name in names)), None)
+    if token is None:
+        raise InfraFailure(f"cannot read the pull requests on {host}: no"
+                           f" {github.GH!r} on PATH and no {' or '.join(names)}"
+                           " in the environment")
+    answer = github._call_with_api(
+        host, "POST", "graphql", {"query": query, "variables": variables}, token,
+        github.JSON)
+    if not isinstance(answer, dict) or answer.get("errors"):
+        raise InfraFailure(f"GitHub GraphQL refused: {github._short(answer)}")
+    return answer.get("data")
+
+
+def _github_repository(target, address):
+    url = REMOTE_ADDRESS.match(
+        SCP_ADDRESS.sub(r"ssh://\g<login>\g<host>/\g<path>", address))
     if url is None:
         return None
-    host = (url["host"] or url["scp_host"]).lower()
-    host = "github.com" if host == "ssh.github.com" else host
-    if not _is_github(target, host):
+    for named in _hosts(target, url):
+        host = named.lower().rstrip(".")
+        host = "github.com" if host == "ssh.github.com" else host
+        if _is_github(target, host):
+            break
+    else:
         if "github" in host:
             raise InfraFailure(f"cannot tell whether origin's host {host} is"
                                " GitHub: set GH_HOST to it or log `gh` in to it")
@@ -164,14 +202,45 @@ def _github_origin(target):
     return github.PullRequest(host=host, owner=owner, name=name, number=0, url="")
 
 
+def _hosts(target, url):
+    yield url["host"]
+    if "ssh" in url["scheme"]:
+        yield _ssh_hostname(target, url)
+
+
+def _ssh_hostname(target, url):
+    login = f"{url['user']}@" if url["user"] else ""
+    asked = ["-G", *(["-p", url["port"]] if url["port"] else []),
+             f"{login}{url['host']}"]
+    command = os.environ.get("GIT_SSH_COMMAND") or _git(
+        target.path, "config", "core.sshCommand").stdout.strip()
+    argv = ["sh", "-c", f'{command} "$@"', command, *asked] if command \
+        else [os.environ.get("GIT_SSH") or "ssh", *asked]
+    try:
+        answer = subprocess.run(argv, cwd=target.path, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, errors="replace",
+                                timeout=github.PR_TIMEOUT)
+        named = re.search(r"^hostname (\S+)$", answer.stdout, re.MULTILINE)
+    except (OSError, subprocess.TimeoutExpired):
+        named = None
+    if named is None or answer.returncode != 0:
+        raise InfraFailure(f"cannot tell whether origin's SSH host {url['host']}"
+                           " is GitHub: `ssh -G` did not name its HostName")
+    return named[1]
+
+
+def _is_github_cloud(host):
+    return host == "github.com" or host.endswith(".ghe.com")
+
+
 def _is_github(target, host):
-    if host in ("github.com", os.environ.get("GH_HOST", "").strip().lower()) \
-            or host.endswith(".ghe.com"):
+    if _is_github_cloud(host) \
+            or host == os.environ.get("GH_HOST", "").strip().lower():
         return True
     if shutil.which(github.GH) is None:
         return False
     logins_only = {key: value for key, value in os.environ.items()
-                   if key not in GH_TOKENS}
+                   if key not in (*github.TOKEN_VARS, *ENTERPRISE_TOKENS)}
     try:
         return subprocess.run(
             [github.GH, "auth", "token", "--hostname", host], cwd=target.path,
@@ -208,52 +277,54 @@ def _require_free(repo, own):
                           " origin")
 
 
-def _source_commit(repo, branch):
+def _source_commit(repo, branch, scratch):
     head = f"refs/heads/{branch}"
-    sha, mains = _local_tip(repo, head), ["refs/heads/main"]
-    with _scratch_objects(repo) as scratch:
-        if _has_origin(repo):
-            remote = _origin_tip(repo, "origin", head)
-            if sha and remote and sha != remote:
-                raise _StepFailed(f"{branch} is at {sha[:12]} in the checkout"
-                                  f" and at {remote[:12]} on origin")
-            main = _origin_tip(repo, "origin", "refs/heads/main")
-            mains += [main] if main else []
-            _fetch(repo, [name for name, tip in (
-                (head, remote), ("refs/heads/main", main)) if tip], scratch)
-            sha = sha or remote
-        if not sha:
-            raise _StepFailed(f"there is no branch {branch} in the checkout or"
-                              " on origin")
-        if not _answer(repo, "merge-base", sha, mains[0], env=scratch):
-            raise _StepFailed(f"{branch} at {sha[:12]} shares no history with"
-                              " main")
-        if any(_answer(repo, "merge-base", "--is-ancestor", sha, main,
-                       env=scratch) for main in mains):
-            raise _StepFailed(f"{branch} at {sha[:12]} holds no commit beyond"
-                              " main")
+    local, mains = _local_tip(repo, head), ["refs/heads/main"]
+    sha = local
+    if _has_origin(repo):
+        remote = _origin_tip(repo, "origin", head)
+        if local and remote and local != remote:
+            raise _StepFailed(f"{branch} is at {local[:12]} in the checkout"
+                              f" and at {remote[:12]} on origin")
+        main = _origin_tip(repo, "origin", "refs/heads/main")
+        mains += [main] if main else []
+        _fetch(repo, [name for name, tip in (
+            (head, remote), ("refs/heads/main", main)) if tip], scratch)
+        sha = local or remote
+    if not sha:
+        raise _StepFailed(f"there is no branch {branch} in the checkout or"
+                          " on origin")
+    if not _answer(repo, "merge-base", sha, mains[0], env=scratch):
+        raise _StepFailed(f"{branch} at {sha[:12]} shares no history with"
+                          " main")
+    if any(_answer(repo, "merge-base", "--is-ancestor", sha, main,
+                   env=scratch) for main in mains):
+        raise _StepFailed(f"{branch} at {sha[:12]} holds no commit beyond"
+                          " main")
     _require_committed(repo, branch)
-    return sha
+    return sha, local or _local_tip(repo, mains[0])
 
 
 @contextlib.contextmanager
 def _scratch_objects(repo):
     objects = _git(repo, "rev-parse", "--path-format=absolute", "--git-path",
                    "objects").stdout.strip()
-    with tempfile.TemporaryDirectory() as scratch:
+    with tempfile.TemporaryDirectory(prefix="tmp_objdir-take-",
+                                     dir=objects,
+                                     ignore_cleanup_errors=True) as scratch:
         info = Path(scratch, "info")
         info.mkdir()
         (info / "alternates").write_text(f"{objects}\n")
         yield {"GIT_OBJECT_DIRECTORY": scratch}
 
 
-def _fetch(repo, heads, env=None):
+def _fetch(repo, heads, scratch):
     if not heads:
         return
-    # An empty refmap, so no remote-tracking ref moves before the last check passes.
+    # An empty refmap, so no remote-tracking ref names a commit only scratch holds.
     done = _git(repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
                 "--no-auto-maintenance", "--no-recurse-submodules", "--refmap=",
-                "origin", *heads, env=env)
+                "origin", *heads, env=scratch)
     if done.returncode != 0:
         raise _StepFailed(f"git fetch of origin failed: {done.stderr.strip()}")
 
@@ -272,50 +343,82 @@ def _require_committed(repo, branch):
 def _uncommitted(worktree):
     status = _read(worktree, "--no-optional-locks", "status", "--porcelain",
                    "--untracked-files=normal", "--ignore-submodules=none")
-    rows = _read(worktree, "ls-files", "-v", "--stage", "-z").split("\0")[:-1]
-    tracked = [(row[0], row[2:8], worktree / row.partition("\t")[2])
-               for row in rows]
+    tracked = [(tag, entry, entry.partition("\t")[2]) for tag, _, entry in (
+        row.partition(" ") for row in _read(
+            worktree, "ls-files", "-v", "--stage", "-z",
+            errors=PATHS).split("\0")[:-1])]
     return bool(status.strip()) or _hidden_change(worktree, tracked) or any(
-        _uncommitted(path) for _, mode, path in tracked
-        if mode == "160000" and (path / ".git").exists())
+        _uncommitted(worktree / path) for _, entry, path in tracked
+        if entry.startswith(SUBMODULE) and (worktree / path / ".git").exists())
 
 
 def _hidden_change(worktree, tracked):
-    hidden = [(tag, path) for tag, _, path in tracked
-              if tag.islower() or tag in SKIP_WORKTREE]
+    absent = {path: entry for tag, entry, path in tracked
+              if tag in SKIP_WORKTREE and not os.path.lexists(worktree / path)}
+    left_out = _left_out(worktree, absent)
+    hidden = [entry for tag, entry, path in tracked if path not in left_out
+              and (tag.islower() or tag in SKIP_WORKTREE)]
     if not hidden:
         return False
-    sparse = _git(worktree, "config", "--type=bool", "core.sparseCheckout")
-    if sparse.stdout.strip() != "true" and any(
-            tag in SKIP_WORKTREE and not os.path.lexists(path)
-            for tag, path in hidden):
-        return True
-    index = _read(worktree, "rev-parse", "--path-format=absolute", "--git-path",
-                  "index").strip()
     with tempfile.TemporaryDirectory() as scratch:
-        return not _answer(worktree, *NO_SHORTCUTS, "update-index",
-                           "--really-refresh",
-                           env={"GIT_INDEX_FILE": shutil.copy2(index, scratch)})
+        # An index built anew holds no file times, so git compares the contents.
+        env = {"GIT_INDEX_FILE": str(Path(scratch, "index"))}
+        alone = ("-c", "core.splitIndex=false", "-c", "core.fsmonitor=false",
+                 "update-index")
+        _read(worktree, *alone, "-z", "--index-info", env=env,
+              text="".join(f"{entry}\0" for entry in hidden), errors=PATHS)
+        return not _answer(worktree, *alone, "--really-refresh", env=env)
 
 
-def _read(worktree, *args):
-    done = _git(worktree, *args)
+def _left_out(worktree, absent):
+    sparse = _git(worktree, "config", "--type=bool", "core.sparseCheckout")
+    if not absent or sparse.stdout.strip() != "true":
+        return set()
+    files = {path for path, entry in absent.items()
+             if not entry.startswith(SUBMODULE)}
+    wanted = _read(worktree, "sparse-checkout", "check-rules", "-z",
+                   text="".join(f"{path}\0" for path in files), errors=PATHS)
+    return set(absent) - set(wanted.split("\0"))
+
+
+def _read(worktree, *args, **given):
+    done = _git(worktree, *args, **given)
     if done.returncode != 0:
         raise _StepFailed(f"git failed in {worktree}: {done.stderr.strip()}")
     return done.stdout
 
 
-def _place(repo, identifier, own, sha, release, undone):
-    head, undo = f"refs/heads/{own.branch}", []
+def _place(repo, identifier, own, sha, start, scratch, release):
+    head, undo, undone = f"refs/heads/{own.branch}", [], "nothing changed"
+    first = not own.wt.parent.exists()
+
+    def keep():
+        nonlocal undone
+        if start == sha:
+            return
+        packs = Path(scratch["GIT_OBJECT_DIRECTORY"]).with_name("pack")
+        packs.mkdir(exist_ok=True)
+        _read(repo, "pack-objects", "--revs", "--quiet", str(packs / "pack"),
+              env=scratch, text=f"{sha}\n^{start}\n")
+        undone = ("the branch, the worktree and the note are undone; the commits"
+                  " fetched from origin stay, on no branch")
+        _step(undo, repo, ["update-ref", head, sha, start],
+              ["update-ref", head, start, sha])
+
     try:
-        _step(undo, repo, ["update-ref", head, sha, ""],
-              ["update-ref", "-d", head, sha])
-        _step(undo, repo, ["worktree", "add", "--quiet", str(own.wt),
-                           own.branch],
+        _step(undo, repo, ["update-ref", head, start, ""],
+              ["update-ref", "-d", head, start])
+        _step(undo, repo, ["worktree", "add", "--quiet", "--no-checkout",
+                           str(own.wt), own.branch],
               ["worktree", "remove", "--force", "--force", str(own.wt)])
-        return release()
+        _read(own.wt, *NO_HOOKS, "read-tree", "--reset", "-u",
+              "--no-recurse-submodules", sha, env=scratch)
+        return release(keep)
     except BaseException as failed:
         stuck = _undo(undo)
+        if first and not stuck:
+            with contextlib.suppress(OSError):
+                own.wt.parent.rmdir()
         left = (f"undoing it stopped at {stuck}, so {own.branch} and {own.wt}"
                 " need a human" if stuck else undone)
         if isinstance(failed, REFUSALS):

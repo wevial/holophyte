@@ -132,7 +132,8 @@ Each module, one line:
 - `holophyte/holo/__main__.py` — `python3 -m holophyte.holo`, the same command
   without an install.
 - `holophyte/config/project.py` — where a project's state lives (`HOLOPHYTE_HOME`,
-  the `<slug>` directory, legacy adoption) and the `Project` value.
+  the `<slug>` directory, legacy adoption) and the `Project` value;
+  `Project.unadopted()` reads legacy state where it is and moves nothing.
 - `holophyte/config/reader.py` — `load_config()`, `config_table()`, `KNOWN_KEYS`
   and the role defaults an absent `[agents]` table leaves in place.
 - `holophyte/config/checks.py` — the startup checks: unknown keys, the whole
