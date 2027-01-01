@@ -48,4 +48,6 @@ copy:
   from the smoke's coverage, raised where grain lights a pixel above the
   base, with the base taken out of the color: its lit smoke and grain keep
   the opaque frame's colors on a page of that base, and pixels at or below
-  the base, vignette included, let any page through.
+  the base let any page through. The vignette is left out over the page,
+  where it would grey the page's own color around thin smoke; the opaque
+  frame keeps it.

@@ -64,8 +64,8 @@ void main() {
 `;
 
 // Pass 2, full resolution: band b then band a laid over the base in Oklab,
-// eased edge fades back toward the base, a slight vignette, then film grain
-// (GRAIN from @spectra/core).
+// eased edge fades back toward the base, a slight vignette unless transparent,
+// then film grain (GRAIN from @spectra/core).
 export const COMPOSITE = /* glsl */ `#version 300 es
 precision highp float;
 in vec2 vUv;
@@ -109,11 +109,11 @@ void main() {
   vec3 col = fromOklab(mix(base, lab, keep));
 
   vec2 c = uv - 0.5;
-  col *= 1.0 - dot(c, c) * 0.25;
+  if (uTransparent < 0.5) col *= 1.0 - dot(c, c) * 0.25;
 
   fragColor = filmGrain(col);
   // Transparent: the alpha is the smoke's coverage, raised where grain lights a pixel above the base,
-  // and the base is taken out, so a page of the base's color shows the opaque frame.
+  // and the base is taken out, so a page of the base's color shows the opaque frame less its vignette.
   float cover = (1.0 - (1.0 - g.x) * (1.0 - g.y)) * keep;
   vec3 above = (fragColor.rgb - uBase) / max(1.0 - uBase, 1e-3);
   float alpha = clamp(max(cover, max(max(above.r, above.g), above.b)), 0.0, 1.0);

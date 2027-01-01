@@ -1394,7 +1394,9 @@ address opens the console, run as
 `python3 -m tests.console_fixture --build 'bun --cwd=console run build' bun --cwd=console run capture console-routes`.
 `console/e2e/findings-range.spec.ts` checks that the Findings Custom range
 dates menu opens inside a 375px viewport at 110% and 120% Text size, run
-the same way with `findings-range`.
+the same way with `findings-range`. `console/e2e/haze-light.spec.ts` checks
+that the Haze header effect, drawn without its vignette over the page, does
+not grey Lotus light's ground, run the same way with `haze-light`.
 Neither `bun test` nor the
 typecheck reaches `console/e2e/`, and Playwright's `console/test-results/`
 is git-ignored. The verify's capture command, from the repo root:
