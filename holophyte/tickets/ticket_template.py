@@ -218,11 +218,11 @@ def _visible(text, required, hide="code"):
         start, end = m.start(hide) if m["fence"] else m.start(), m.end()
         hidden = _names(text[start:end])
         if any(hidden[name] and hidden[name] == names[name] for name in required):
-            return text.splitlines()
+            return text.split("\n")
         names -= hidden
         shown += text[at:start] + "\n" * text.count("\n", start, end)
         at = end
-    return (shown + text[at:]).splitlines()
+    return (shown + text[at:]).split("\n")
 
 
 def _bold_keys(body):

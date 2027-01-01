@@ -177,6 +177,9 @@ class ValidateTests(unittest.TestCase):
     def test_filled_ticket_with_blockquote_is_valid(self):
         self.assertEqual(tt.validate(tt.parse(FILLED_WITH_BLOCKQUOTE)), [])
 
+    def test_blank_lines_at_the_end_keep_a_ticket_valid(self):
+        self.assertEqual(tt.validate(tt.parse(FILLED + "\n\n")), [])
+
     def test_label_with_its_text_below_is_not_missing(self):
         for label in ("What", "Why", "How"):
             for text in ("```sh\nholo notes\n```", "Read the notes.",
