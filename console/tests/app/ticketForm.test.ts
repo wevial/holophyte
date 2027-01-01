@@ -250,6 +250,14 @@ test("a closed block on a label's line reads whole when it holds label, heading 
   }
 });
 
+test("a code block on the line of a label in any accepted spelling leaves the later sections whole", () => {
+  for (const label of ["How:", "**How: **"]) {
+    const form = parseBody(detailedBody.replace("**How:** ", `${label} ~~~sh\n## In scope\n~~~\n`));
+    expect(form.sections.map(section => section.name)).toEqual(parseBody(detailedBody).sections.map(section => section.name));
+    expect(fieldOf(form, "inScope")).toEqual(["Run card", "Stored notes"]);
+  }
+});
+
 test("replacing a leading code block with plain text moves the text to the label's line, and back", () => {
   for (const eol of ["\n", "\r\n"]) {
     const block = `\`\`\`ts${eol}read();${eol}\`\`\``;

@@ -3,6 +3,7 @@ import re
 import shlex
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 from holophyte.tickets import ticket_header, witness_once
@@ -19,7 +20,6 @@ OPTIONAL_SECTIONS = {"Reproduce", "Mock-up", "Contract checks", "Evidence",
 SECTION_ORDER = [s for s in TEMPLATE_ORDER if s not in OPTIONAL_SECTIONS]
 MAX_ESTIMATE_MIN = 90
 ESTIMATE = "Estimate & dependencies"
-PROSE_NAMES = {"What", "How", *TEMPLATE_ORDER[:5]}
 MAX_CRITERIA = 10
 MAX_IN_SCOPE = 6
 ADVISORY_PREFIX = "advisory: "
@@ -82,9 +82,12 @@ PLACEHOLDER_RE = re.compile(r"\{\{[^{}]*\}\}|<[^<>\n\s][^<>\n]*>")
 MD_LINK_RE = re.compile(r"\[([^\[\]\n]*)\]\((?:<[^<>\n]*>|[^()\s]*)\)")
 COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 FENCE_RE = re.compile(r"^```([^\n]*)$")
-BLOCK_RE = re.compile(
-    r"(?:(\s*(?:(?:[-*+]|\d+[.)])\s+)?)|(?:\*\*)?(?:What|Why|How):[\s*]*)"
-    r"(`{3,}(?!.*`)|~{3,})")
+HIDDEN_RE = re.compile(
+    r"""(?<!`)<!--(?:(?!^\#\#\s).)*?-->
+    |^(?:[ ]{0,3}|[ \t]*(?:\*\*)?(?:What|Why|How):[ \t*]*
+        |(?P<inset>(?![ \t]*>)(?:[^\n`]*[ \t])?(?=[`~]+\S*$)))
+    (?P<fence>`{3,}(?![^\n]*`)|~{3,}(?!~))[ \t]*[\w+-]*(?P<code>[^\n]*\n)(?:[^\n]*\n)*?
+    (?(inset)[ \t]*|[ ]{0,3})(?P=fence)[`~]*[ \t]*$""", re.M | re.S | re.X)
 # Literal only: no regex, no shell.
 CONTRACT_RE = re.compile(r"^(\S+?):\s*(.*)$")
 OPEN_QUESTIONS_NONE = ("- None", "* None", "+ None")
@@ -201,41 +204,38 @@ def _deps(raw):
     return parts
 
 
-def _closed_blocks(lines, required):
-    matches = (BOLD_KEY_RE.match(ln.strip()) or H2_RE.match(ln) for ln in lines)
-    names = [m and m[1] for m in matches]
-    inside = set()
-    for at, line in enumerate(lines):
-        if names[at] == "In scope" and at not in inside:
+def _names(text):
+    return Counter(m[1] for ln in text.splitlines()
+                   if (m := BOLD_KEY_RE.match(ln.strip()) or H2_RE.match(ln)))
+
+
+def _visible(text, required, hide="code"):
+    text, shown, at = "\n".join(text.splitlines()), "", 0
+    names = _names(text)
+    while m := HIDDEN_RE.search(text, at):
+        if "In scope" in required & set(_names(text[at:m.start()])):
             break
-        if at not in inside and (opening := BLOCK_RE.match(line)):
-            indent, mark = 3 + len(opening[1] or ""), opening[2]
-            closing = re.compile(rf" {{0,{indent}}}{mark}{mark[0]}*\s*$")
-            later = range(at + 1, len(lines))
-            end = next((i for i in later if closing.match(lines[i])), at)
-            swallowed = required.intersection(names[at:end])
-            if swallowed <= {*names[:at + 1], *names[end:]}:
-                inside.update(range(at + 1, end + 1))
-    return inside
+        start, end = m.start(hide) if m["fence"] else m.start(), m.end()
+        hidden = _names(text[start:end])
+        if any(hidden[name] and hidden[name] == names[name] for name in required):
+            return text.splitlines()
+        names -= hidden
+        shown += text[at:start] + "\n" * text.count("\n", start, end)
+        at = end
+    return (shown + text[at:]).splitlines()
 
 
 def _bold_keys(body):
-    lines = body.splitlines()
-    inside = _closed_blocks(lines, {"What", "How", "UI change", "Blast radius"})
-    lines = ["" if i in inside else ln.strip() for i, ln in enumerate(lines)]
-    keys = [BOLD_KEY_RE.match(ln) for ln in lines]
-    kv, label = {m[1]: _clean(m[2]) for m in keys if m}, None
-    visible = COMMENT_RE.sub(lambda m: "\n" * m[0].count("\n"), "\n".join(lines))
-    for m, line in zip(keys, visible.splitlines()):
-        if m and line:
-            label = m[1]
+    kv, label = {}, None
+    for line in _visible(body, {"How"}):
+        if m := BOLD_KEY_RE.match(line.strip()):
+            label, kv[label] = m[1], _clean(m[2])
         elif label in ("What", "Why", "How") and kv[label] == "":
             kv[label] = _clean(line)
     return kv
 
 
-def _sections(lines, skipped):
-    heads = [i for i, ln in enumerate(lines) if i not in skipped and H2_RE.match(ln)]
+def _sections(lines, heads):
     return [(H2_RE.match(lines[at])[1], "\n".join(lines[at + 1:end]))
             for at, end in zip(heads, [*heads[1:], None])]
 
@@ -273,12 +273,12 @@ def parse(text):
     t = Ticket()
     text, header = ticket_header.split(text)
     lines = MD_LINK_RE.sub(r"\1", text).splitlines()
-    skipped = _closed_blocks(text.splitlines(), PROSE_NAMES)
-    h1s = [i for i, ln in enumerate(lines) if i not in skipped and H1_RE.match(ln)]
-    if h1s:
-        t.title, *t.stray_h1s = [H1_RE.match(lines[i])[1] for i in h1s]
-        skipped.update(range(h1s[0]))
-    for name, body in _sections(lines, skipped):
+    shown = _visible(text, {"Summary", "What / Why / How", "In scope"})
+    h1s = [i for i, ln in enumerate(shown) if H1_RE.match(ln)]
+    t.title, *t.stray_h1s = [H1_RE.match(lines[i])[1] for i in h1s] or [""]
+    body_start = min(h1s, default=0)
+    heads = [i for i in range(body_start, len(lines)) if H2_RE.match(shown[i])]
+    for name, body in _sections(lines, heads):
         t.order.append(name)
         t.sections.setdefault(name, body)
 
@@ -288,7 +288,7 @@ def parse(text):
     t.ui_change, t.blast_radius = kv.get("UI change"), kv.get("Blast radius")
     t.reproduce = COMMENT_RE.sub("", t.sections.get("Reproduce", "")).strip()
     t.mockup = COMMENT_RE.sub("", t.sections.get("Mock-up", "")).strip()
-    source = dict(reversed(_sections(text.splitlines(), skipped)))
+    source = dict(reversed(_sections(text.splitlines(), heads)))
     t.mockup_source = COMMENT_RE.sub("", source.get("Mock-up", "")).strip()
     t.in_scope = _list_items(t.sections.get("In scope", ""))
     t.out_of_scope = _list_items(t.sections.get("Out of scope", ""))
@@ -312,7 +312,7 @@ def parse(text):
     t.depends_on = _deps(est.group(2)) if est else None
     oq = COMMENT_RE.sub("", t.sections.get("Open questions", ""))
     t.open_questions_none = _clean(oq) in OPEN_QUESTIONS_NONE
-    ticket_header.apply(t, header, text)
+    ticket_header.apply(t, header, "\n".join(_visible(text, set(), "fence")))
     return t
 
 

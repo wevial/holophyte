@@ -36,14 +36,17 @@ export interface TicketForm {
 }
 interface Line { start: number; end: number; contentEnd: number; text: string; eol: string; suffix: string; fenced: boolean }
 
-const commentPattern = /<!--[\s\S]*?-->/g;
+const commentPattern = /<!--(?!`)[\s\S]*?-->/g;
 function withoutComments(text: string): string {
   return text.replace(commentPattern, "");
 }
 
 const fenceMark = "(?:\x60{3,}(?![^\\r\\n]*\x60)|~{3,})";
-const proseLabel = "\\*\\*(?:What|Why|How):\\*\\*[ \\t]*";
+const proseLabel = "(?:\\*\\*)?(?:What|Why|How):[ \\t]*(?:\\*\\*)?[ \\t]*";
 const fenceOpening = new RegExp(`^(?: {0,3}|${proseLabel})(${fenceMark})`);
+const fenceLine = new RegExp(`^ {0,3}${fenceMark}`);
+const howLabel = /^(?:\*\*)?How:/;
+const scopeHeading = /^##\s+In scope\s*$/;
 const textStart = new RegExp(`(?:[ \\t]*\\r?\\n)+(?= {0,3}${fenceMark})|[ \\t](?=[ \\t]*${fenceMark})|[ \\t]*`, "y");
 
 function nextFence(fence: string, line: string): string {
@@ -53,16 +56,16 @@ function nextFence(fence: string, line: string): string {
 }
 
 /** Whether a line of `text` after the one ending at `end` closes `fence`, which
- *  that line opens. A block holding the only What or How label, or, in a
- *  whole body, the only In scope heading, was never closed. */
+ *  that line opens. A block holding the only How label, or, in a whole body,
+ *  the only In scope heading, was never closed. */
 function closes(fence: string, text: string, end: number): boolean {
   const rows = text.slice(end + 1).split("\n");
   const closing = rows.findIndex(row => !nextFence(fence, row));
   if (closing < 0) return false;
   const block = rows.slice(0, closing);
   const around = [...text.slice(0, end).split("\n"), ...rows.slice(closing + 1)];
-  const only = (mark: string) => block.some(row => row.startsWith(mark)) && !around.some(row => row.startsWith(mark));
-  return !only("**What:**") && !only("**How:**") && !(around.some(row => row.startsWith("## What / Why / How")) && only("## In scope"));
+  const only = (mark: RegExp) => block.some(row => mark.test(row)) && !around.some(row => mark.test(row));
+  return !only(howLabel) && !(around.some(row => row.startsWith("## What / Why / How")) && only(scopeHeading));
 }
 
 /** The fence open after the line of `text` at `start`, given the one open
@@ -71,7 +74,7 @@ function closes(fence: string, text: string, end: number): boolean {
 export function fenceAfter(fence: string, text: string, start: number): string {
   const line = text.slice(start).split("\n", 1)[0];
   const next = nextFence(fence, line);
-  if (fence || !next || !line.startsWith("**")) return next;
+  if (fence || !next || fenceLine.test(line)) return next;
   return closes(next, text, start + line.length) ? next : "";
 }
 
@@ -87,7 +90,7 @@ export function labelText(text: string, at: number): number {
  *  closed code block starts on its own line, other text on the label's. */
 export function labelFor(label: string, value: string, eol: string): string {
   const [first, ...rows] = value.split("\n");
-  let fence = first.startsWith("**") ? "" : nextFence("", first);
+  let fence = fenceLine.test(first) ? nextFence("", first) : "";
   const block = !!fence && rows.some(row => !(fence = nextFence(fence, row)));
   return block ? label.trimEnd() + eol + eol : label.replace(/\s*\n$/, " ");
 }
@@ -118,7 +121,8 @@ function visibleSource(text: string) {
 
 /** Whether `text` holds a comment outside its code blocks. */
 export function commented(text: string): boolean {
-  return visibleSource(text).comments.length > 0 || lines(text).some(line => !line.fenced && line.text.includes("<!--"));
+  const rows = lines(text);
+  return visibleSource(text).comments.length > 0 || rows.some((line, i) => !line.fenced && !rows[i + 1]?.fenced && /<!--(?!`)/.test(line.text));
 }
 
 function lines(text: string): Line[] {
