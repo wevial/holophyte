@@ -49,7 +49,8 @@ def snapshot(target, conn, now=None):
                            if run.phase == "merge_gate" else None)}
                  for run in store.read.live_runs(conn, SWEEPABLE_PHASES)],
         "parked": [{"run": ticket.runId, "ticket": ticket.linearIdentifier,
-                    "question": ticket.blockedQuestion}
+                    "question": ticket.blockedQuestion if ticket.pauseNote is None
+                    else f"paused: {ticket.pauseNote}"}
                    for ticket in store.read.blocked_tickets(conn)
                    if parked_asks_operator(ticket)],
         "stories": story_facts(target, conn, now),
