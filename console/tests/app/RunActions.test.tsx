@@ -34,10 +34,10 @@ let client: QueryClient | null = null;
 
 /** `demo` live in run 12 with `actions` as given, read again at each status
  *  poll when it is an object; `/runs/N` answers `runs` and every
- *  `POST /actions/...` goes to `post`. */
-async function mount(id: number, { actions = true, post }: { actions?: boolean | { on: boolean }; post?: Fetch } = {}) {
+ *  `POST /actions/...` goes to `post`. `live` is run 12's status row. */
+async function mount(id: number, { actions = true, post, live = liveRow }: { actions?: boolean | { on: boolean }; post?: Fetch; live?: Status["runs"][number] } = {}) {
   window.location.hash = `#/runs/demo/${id}`;
-  const polls = fleet({ items: [], runs: [liveRow, run(13, "DEMO-13")] }, { items: [] });
+  const polls = fleet({ items: [], runs: [live, run(13, "DEMO-13")] }, { items: [] });
   const fake = fakeDeps(async (url, init) => {
     if (init?.method === "POST" && post != null) return post(url, init);
     if (url === `${DEMO}/status`) return Response.json({ ...((await (await polls(url)).json()) as Status), actions: typeof actions === "boolean" ? actions : actions.on });
@@ -72,6 +72,39 @@ const toast = () => document.querySelector("[data-toast]")?.textContent ?? "";
 const dialog = () => screen.getByRole("alertdialog", { name: "Abort run 12?" });
 const formOpen = () => document.querySelector("[data-requeue-form]") != null;
 const posted = (seen: { url: string; body: unknown }[]) => seen.map(({ url, body }) => ({ url, body }));
+
+/** A daemon that holds each Pause and each Abort until the test answers the
+ *  oldest one waiting on that route; `sent` lists the routes posted. */
+function heldDaemon() {
+  const sent: string[] = [];
+  const waiting: { route: string; reply: (response: Response) => void }[] = [];
+  const post: Fetch = (url) => {
+    const route = url.slice(`${DEMO}/actions/`.length);
+    sent.push(route);
+    return new Promise((reply) => void waiting.push({ route, reply }));
+  };
+  const answer = async (route: string, ok: boolean, detail: string) => {
+    const [oldest] = waiting.splice(waiting.findIndex((each) => each.route === route), 1);
+    await act(async () => oldest!.reply(Response.json({ ok, detail })));
+    for (let round = 0; round < 4; round += 1) await act(settle);
+  };
+  return { sent, post, answer };
+}
+
+const button = (name: string) => within(actionsBox()!).getByRole("button", { name });
+const refusals = () => within(actionsBox()!).queryAllByRole("status").map((line) => line.textContent);
+
+async function pressMenuItem(name: string) {
+  await act(async () => void fireEvent.click(screen.getByRole("button", { name: "More for run 12" })));
+  await act(async () => void fireEvent.click(screen.getByRole("menuitem", { name })));
+  for (let round = 0; round < 4; round += 1) await act(settle);
+  if (screen.queryByRole("menu") != null) await act(async () => void fireEvent.keyDown(document.activeElement!, { key: "Escape" }));
+}
+
+async function confirmAbort(reason: string) {
+  await act(async () => void fireEvent.change(within(dialog()).getByRole("textbox"), { target: { value: reason } }));
+  await press("Abort run", dialog());
+}
 
 async function press(name: string, scope: HTMLElement = actionsBox()!) {
   await act(async () => void fireEvent.click(within(scope).getByRole("button", { name })));
@@ -113,6 +146,145 @@ test("while a Pause is in flight its ⋯ menu item is disabled, so the menu cann
   expect(post.seen).toHaveLength(1);
   await act(async () => release());
   for (let round = 0; round < 4; round += 1) await act(settle);
+});
+
+test("a waiting Pause still reads Pausing… after Abort is opened and closed, and neither it nor its menu item sends a second", async () => {
+  const daemon = heldDaemon();
+  await mount(12, { post: daemon.post });
+  await press("Pause");
+  await press("Abort");
+  await press("Keep running", dialog());
+  expect(labels()).toEqual(["Pausing…", "Abort"]);
+  await press("Pausing…");
+  await pressMenuItem("Pause");
+  expect(daemon.sent).toEqual(["pause"]);
+});
+
+test("a waiting Abort whose confirm is closed reads Aborting… with Pause disabled, and no button or menu item sends another request", async () => {
+  const daemon = heldDaemon();
+  await mount(12, { post: daemon.post });
+  await press("Abort");
+  await confirmAbort("wrong ticket");
+  await press("Keep running", dialog());
+  expect(labels()).toEqual(["Pause", "Aborting…"]);
+  expect(button("Pause").hasAttribute("disabled")).toBe(true);
+  await press("Pause");
+  await press("Aborting…");
+  await pressMenuItem("Pause");
+  await pressMenuItem("Abort");
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  expect(daemon.sent).toEqual(["abort"]);
+});
+
+test("Abort confirmed while a Pause waits sends one abort, however often it is confirmed", async () => {
+  const daemon = heldDaemon();
+  await mount(12, { post: daemon.post });
+  await press("Pause");
+  await pressMenuItem("Abort");
+  await confirmAbort("wrong ticket");
+  await press("Aborting…", dialog());
+  expect(daemon.sent).toEqual(["pause", "abort"]);
+});
+
+const ENDED = "run 12 already ended with outcome failed";
+const SAID = { pause: "Pause requested for run 12.", abort: "Aborted run 12." };
+
+for (const [taken, refused] of [["pause", "abort"], ["abort", "pause"]] as const) {
+  const waits = { pause: "Pausing…", abort: "Aborting…" }[refused];
+  const line = `${refused === "pause" ? "Pause" : "Abort"} refused: ${ENDED}`;
+
+  /** Both sent and the Abort confirm closed; the daemon reports the stop
+   *  from the moment it takes `taken`, as `/status` does. */
+  const bothSent = async () => {
+    const daemon = heldDaemon();
+    const live = { ...liveRow };
+    await mount(12, { post: daemon.post, live });
+    await press("Pause");
+    await press("Abort");
+    await confirmAbort("wrong ticket");
+    await press("Keep running", dialog());
+    expect(labels()).toEqual(["Pausing…", "Aborting…"]);
+    expect(button("Pausing…").hasAttribute("disabled")).toBe(false);
+    const take = async () => {
+      Object.assign(live, { stop_requested: "asked", stop_action: taken });
+      await daemon.answer(taken, true, "requested");
+    };
+    return { daemon, take };
+  };
+
+  test(`with both sent, a taken ${taken} toasts itself and leaves the other ${waits}, whose later refusal is its own`, async () => {
+    const { daemon, take } = await bothSent();
+    await take();
+    expect(toast()).toBe(SAID[taken]);
+    expect(labels()).toEqual([waits]);
+    expect(button(waits).hasAttribute("disabled")).toBe(false);
+    expect(refusals()).toEqual([]);
+    await daemon.answer(refused, false, ENDED);
+    expect(refusals()).toEqual([line]);
+    expect(toast()).toBe(SAID[taken]);
+  });
+
+  test(`with both sent, a refused ${refused} reads as its own and leaves the other waiting, whose later toast is its own`, async () => {
+    const { daemon, take } = await bothSent();
+    await daemon.answer(refused, false, ENDED);
+    expect(refusals()).toEqual([line]);
+    expect(toast()).toBe("");
+    expect(labels()).toEqual(refused === "pause" ? ["Pause", "Aborting…"] : ["Pausing…", "Abort"]);
+    expect(button(taken === "pause" ? "Pausing…" : "Aborting…").hasAttribute("disabled")).toBe(false);
+    await take();
+    expect(toast()).toBe(SAID[taken]);
+    expect(refusals()).toEqual([line]);
+  });
+}
+
+test("a refused Pause pressed again drops the old refusal and sends a new pause", async () => {
+  const daemon = heldDaemon();
+  await mount(12, { post: daemon.post });
+  await press("Pause");
+  await daemon.answer("pause", false, "the store is busy");
+  expect(refusals()).toEqual(["Pause refused: the store is busy"]);
+  await press("Pause");
+  expect(refusals()).toEqual([]);
+  expect(labels()).toEqual(["Pausing…", "Abort"]);
+  expect(daemon.sent).toEqual(["pause", "pause"]);
+});
+
+test("a refused Abort reads in its confirm and, once closed, under the buttons; pressed again it drops the refusal and sends a new abort", async () => {
+  const daemon = heldDaemon();
+  await mount(12, { post: daemon.post });
+  await press("Abort");
+  await confirmAbort("wrong ticket");
+  await daemon.answer("abort", false, "the store is busy");
+  expect(within(dialog()).getByRole("alert").textContent).toBe("the store is busy");
+  await press("Keep running", dialog());
+  expect(refusals()).toEqual(["Abort refused: the store is busy"]);
+  await press("Abort");
+  expect(within(dialog()).queryByRole("alert")).toBeNull();
+  await press("Keep running", dialog());
+  expect(refusals()).toEqual([]);
+  await press("Abort");
+  await confirmAbort("still wrong");
+  expect(daemon.sent).toEqual(["abort", "abort"]);
+});
+
+test("an Abort refused after a Pause was taken opens its confirm again and sends a new abort", async () => {
+  const daemon = heldDaemon();
+  const live = { ...liveRow };
+  await mount(12, { post: daemon.post, live });
+  await press("Pause");
+  await press("Abort");
+  await confirmAbort("wrong ticket");
+  await press("Keep running", dialog());
+  Object.assign(live, { stop_requested: "asked", stop_action: "pause" });
+  await daemon.answer("pause", true, "requested");
+  await daemon.answer("abort", false, "the store is busy");
+  await press("Abort");
+  expect(refusals()).toEqual([]);
+  await confirmAbort("still wrong");
+  expect(daemon.sent).toEqual(["pause", "abort", "abort"]);
+  await daemon.answer("abort", true, "requested");
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  expect(actionsBox()).toBeNull();
 });
 
 test("a live run's ⋯ menu offers Pause and Abort before Open ticket, and its Abort opens the same confirm", async () => {

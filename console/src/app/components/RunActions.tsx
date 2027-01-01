@@ -19,6 +19,9 @@ const ENDED = new Set(["failed", "abandoned"]);
 const PARKED = new Set(["parked", "on_ci", "ready_to_merge"]);
 
 type Page = Extract<RunPage, { kind: "run" }>;
+type Action = ReturnType<typeof useAction>;
+
+const refusalOf = ({ data }: Action) => (data != null && !data.ok ? data.detail : null);
 
 function labelsOf(page: Page, newest: boolean): string[] {
   const { run } = page.detail;
@@ -30,10 +33,14 @@ function labelsOf(page: Page, newest: boolean): string[] {
 
 /** Pause, Abort, Resume or Requeue for the Run page's run, as its state
  *  allows, each posted through `useAction()`; Abort first asks for a
- *  reason in a confirm and Requeue for a note in its form. A refusal reads
- *  under the buttons, or in the open requeue form. `after` follows the
- *  buttons, then `menu` drawn with the same actions as menu items. */
+ *  reason in a confirm and Requeue for a note in its form. Pause and Abort
+ *  each stay drawn until their own request is answered. A refusal reads
+ *  under the buttons, or in the open confirm or requeue form. `after`
+ *  follows the buttons, then `menu` drawn with the same actions as menu
+ *  items. */
 export function RunActions({ page, project, after, menu }: { page: Page; project: string; after?: ReactNode; menu: (items: MenuItem[]) => ReactNode }) {
+  const pause = useAction();
+  const abort = useAction();
   const action = useAction();
   const deps = useContext(PollDepsContext);
   const ticket = useTicket(page.base, page.detail.run.ticket, deps);
@@ -44,23 +51,45 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
   const reasonId = useId();
   const opener = useRef<HTMLButtonElement>(null);
   const requeueOpener = useRef<HTMLButtonElement>(null);
-  const labels = labelsOf(page, ticket.isSuccess && ticket.data?.runs[0]?.run === page.detail.run.id);
+  const offered = labelsOf(page, ticket.isSuccess && ticket.data?.runs[0]?.run === page.detail.run.id);
   if (requeueing && !page.actions) setRequeueing(false);
   const { run } = page.detail;
-  const pending = action.isPending ? action.variables?.label : undefined;
-  const refused = action.data != null && !action.data.ok ? action.data.detail : null;
+  const actionOf = (label: string) => (label === PAUSE ? pause : label === ABORT ? abort : action);
+  // A taken Pause or Abort ends the offer of both, which must not hide the other's wait, refusal or open confirm.
+  const stopping = offered.length === 0 && page.liveRun != null;
+  const held: Record<string, boolean> = {
+    [PAUSE]: pause.isPending || (stopping && refusalOf(pause) != null),
+    [ABORT]: abort.isPending || (stopping && (aborting || refusalOf(abort) != null)),
+  };
+  const labels = [PAUSE, ABORT, RESUME, REQUEUE].filter((label) => offered.includes(label) || held[label]);
+  const busy = (label: string) => actionOf(label).isPending && actionOf(label).variables?.label === label;
+  const blocked = (label: string) => label === PAUSE && abort.isPending && !pause.isPending;
+  const refusals = [
+    refusalOf(pause) != null && `Pause refused: ${refusalOf(pause)}`,
+    refusalOf(abort) != null && !aborting && `Abort refused: ${refusalOf(abort)}`,
+    refusalOf(action),
+  ].filter((line) => typeof line === "string");
 
   const post = (label: string, route: string, body: Record<string, unknown>, said: string) =>
-    action.mutateAsync({ label, base: page.host.base, route, body, said });
+    actionOf(label).mutateAsync({ label, base: page.host.base, route, body, said });
+  const dismissAnswered = () => {
+    for (const each of [pause, abort, action]) if (!each.isPending) each.reset();
+  };
   const press: Record<string, () => void> = {
-    [PAUSE]: () => void post(PAUSE, "/actions/pause", { run: run.id, note: NOTE }, `Pause requested for run ${run.id}.`),
-    [RESUME]: () => void post(RESUME, "/actions/resume", { ticket: run.ticket, note: NOTE }, `Resumed ${run.ticket}.`),
+    [PAUSE]: () => {
+      dismissAnswered();
+      void post(PAUSE, "/actions/pause", { run: run.id, note: NOTE }, `Pause requested for run ${run.id}.`);
+    },
+    [RESUME]: () => {
+      dismissAnswered();
+      void post(RESUME, "/actions/resume", { ticket: run.ticket, note: NOTE }, `Resumed ${run.ticket}.`);
+    },
     [REQUEUE]: () => {
-      action.reset();
+      dismissAnswered();
       setRequeueing(true);
     },
     [ABORT]: () => {
-      action.reset();
+      dismissAnswered();
       setReason("");
       setClosing(false);
       setAborting(true);
@@ -89,7 +118,7 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
   const items: MenuItem[] = labels.map((label) => ({
     label,
     onSelect: press[label]!,
-    disabled: !page.actions || pending != null,
+    disabled: !page.actions || actionOf(label).isPending || blocked(label),
     note: page.actions ? undefined : ACTIONS_OFF_LINE,
   }));
   const branch = run.branch == null ? "Its branch" : `The branch ${run.branch}`;
@@ -105,9 +134,9 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
             key={label}
             ref={label === ABORT ? opener : label === REQUEUE ? requeueOpener : undefined}
             variant={label === PAUSE ? "quiet" : label === ABORT ? "danger" : "primary"}
-            busy={pending === label}
+            busy={busy(label)}
             busyLabel={BUSY[label]}
-            disabled={!page.actions}
+            disabled={!page.actions || blocked(label)}
             title={page.actions ? undefined : ACTIONS_OFF_LINE}
             onClick={press[label]}
           >
@@ -118,33 +147,33 @@ export function RunActions({ page, project, after, menu }: { page: Page; project
       {requeueing && (
         <RequeueForm
           ticket={run.ticket}
-          busy={pending === REQUEUE}
-          refused={refused}
+          busy={busy(REQUEUE)}
+          refused={refusalOf(action)}
           onRequeue={(body) => void requeue(body)}
           onCancel={closeRequeue}
         />
       )}
-      {refused != null && !aborting && !requeueing && (
-        <p role="status" data-action-detail className={`m-0 text-bad ${detailLine}`}>
-          {refused}
+      {!requeueing && refusals.map((line) => (
+        <p key={line} role="status" data-action-detail className={`m-0 text-bad ${detailLine}`}>
+          {line}
         </p>
-      )}
+      ))}
       {aborting && (
         <ConfirmDialog
           label={`Abort · ${project}`}
           heading={`Abort run ${run.id}?`}
           confirm={close ? `Abort run and close ${pr}` : "Abort run"}
           busyLabel={BUSY[ABORT]!}
-          busy={pending === ABORT}
+          busy={abort.isPending}
           cancelLabel="Keep running"
           confirmVariant="danger-fill"
           confirmDisabled={reason.trim() === ""}
           onConfirm={() => void confirmAbort()}
           onCancel={keepRunning}
           refusal={
-            refused != null && action.variables?.label === ABORT && (
+            refusalOf(abort) != null && (
               <p role="alert" className={`mt-3 text-bad ${detailLine}`}>
-                {refused}
+                {refusalOf(abort)}
               </p>
             )
           }
