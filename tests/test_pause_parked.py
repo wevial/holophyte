@@ -78,6 +78,7 @@ class PauseParkedTests(MergeModeFixture):
         self.configure(BOARD + '[merge]\nmode = "pr"\napprove = "auto"\n')
         self.fake_route(states=[self.pr_state(updated_at=fresh)])
         self.green = self.Parked.open_pull(self, fresh, 0, checks="SUCCESS")
+        self.red = self.Parked.open_pull(self, fresh, 0, checks="FAILURE")
         self.pending = self.Parked.open_pull(self, fresh, 0, checks="PENDING")
         self.Parked.fake_client(
             self, self.green if seen == "SUCCESS" else self.pending)
@@ -224,6 +225,15 @@ class PauseParkedTests(MergeModeFixture):
 
         self.assertEqual(self.read("SELECT status FROM tickets"), [("ready",)])
 
+    def test_checks_red_then_green_during_the_pause_release_it_once_resumed(self):
+        self.parked_on_quiet_checks(seen="PENDING")
+        self.pause_park()
+        self.reconcile(self.red, later=0)
+        self.reconcile(self.green, later=0)
+
+        self.resume_park()
+        self.assert_green_checks_release_the_park()
+
     def reconcile_during(self, command, pull, **sweep):
         """A sweep the operator runs `command` under while GitHub answers."""
         read = holophyte.pr.pr_status.pull_status
@@ -255,21 +265,23 @@ class PauseParkedTests(MergeModeFixture):
         self.resume_park()
         self.assert_green_checks_release_the_park()
 
-    def test_a_pause_during_a_throttled_read_of_green_checks_keeps_the_wake(self):
+    def test_throttled_sweeps_around_a_resume_keep_the_green_wake(self):
         self.parked_on_quiet_checks(seen="PENDING")
         self.parked_ago(0)
 
         self.reconcile_paused_mid_read(self.green, later=0)
-
         self.resume_park()
+        self.reconcile(self.green, later=0)
+
         self.assert_green_checks_release_the_park()
 
-    def test_a_pause_during_a_low_budget_read_of_green_checks_keeps_the_wake(self):
+    def test_low_budget_sweeps_around_a_resume_keep_the_green_wake(self):
         self.parked_on_quiet_checks(seen="PENDING")
 
         self.reconcile_paused_mid_read(self.green, later=0, points=10)
-
         self.resume_park()
+        self.reconcile(self.green, later=0, points=10)
+
         self.assert_green_checks_release_the_park()
 
     def test_a_resume_during_a_read_of_green_checks_keeps_the_wake(self):

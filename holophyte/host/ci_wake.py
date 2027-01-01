@@ -8,7 +8,6 @@ from holophyte.loop.gates import InfraFailure
 from holophyte.pr import pr_status
 from holophyte.pr.pr_ready import held_for_frontend, record_hold
 
-FINISHED = ("success", "failure")
 EXPIRED = object()
 
 
@@ -20,8 +19,8 @@ def wake_reason(target, conn, ticket, pull, status, latest_s):
     merge = merge_config(target)
     now = time()
     checks = status.checks
-    if checks == "failure" or (ticket.prSeenChecks in ("pending", None)
-                               and checks in FINISHED):
+    if checks == "failure" or (checks == "success"
+                               and ticket.prSeenChecks != "success"):
         return f"checks on {pull.url} finished {checks}"
     if checks == "success" and latest_s is not None \
             and now - latest_s >= merge.pr_quiet_sec:
