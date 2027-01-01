@@ -14,7 +14,7 @@ import { useToast } from "../components/Toast";
 import { switcherRows } from "../projects";
 import { useBoards, useReadiness } from "../queries";
 import { PollDepsContext, useConsolePeers } from "../scope";
-import { blankForm, clampEstimate, composeBody, fenceAfter, fieldOf, labelText, parseBody, withField, type Evidence, type TicketForm } from "../ticketForm";
+import { blankForm, clampEstimate, composeBody, fenceAfter, fieldOf, labelText, parseBody, withField, type Evidence } from "../ticketForm";
 import { hostCards } from "../tickets";
 import { CRUMB_LINK, FORM_CARD, GHOST, SAVE_CARD } from "./runShared";
 
@@ -73,10 +73,6 @@ function enteredIn(body: string): Entered {
   const proseSections = proseStart < 0 ? [] : form.sections.slice(proseStart, proseEnd < 0 ? undefined : proseEnd);
   const prose = proseSections.map((section, index) => (index ? section.heading : "") + section.text).join("");
   restoreProse(prose, values);
-  return enteredOf(form, values);
-}
-
-function enteredOf(form: TicketForm, values: Entered["values"]): Entered {
   const criteria = fieldOf(form, "criteria");
   const approval = /^Approved (\d{4}-\d{2}-\d{2}):[ \t]*(.*)$/.exec(fieldOf(form, "mockupApproval"));
   return {
@@ -159,7 +155,7 @@ export function NewTicket() {
   const [values, setValues] = useState(emptyValues);
   const [restoredAt, setRestoredAt] = useState<number | null>(null);
   const restore = (draft: ReturnType<typeof readDraft>) => {
-    const entered = draft?.entered ?? enteredOf(newForm(), emptyValues());
+    const entered = draft?.entered ?? enteredIn("");
     setTemplate(withField(withField(withField(newForm(), "dependsOn", entered.dependsOn), "uiChange", entered.uiChange), "blastRadius", entered.blastRadius));
     setValues(entered.values);
     setPriority(draft ? draft.priority : 2);
