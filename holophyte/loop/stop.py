@@ -237,11 +237,12 @@ def pause_run(target, conn, run_id, note):
 
 
 def stop_line(conn, run_id, resumed):
-    parked = store.read.run_snapshot(conn, run_id).phase in store.PARKED_PHASES
     if resumed:
+        parked = store.read.run_snapshot(conn, run_id).phase in store.PARKED_PHASES
         return "resumed; parked as before" if parked else "ready to resume"
-    return ("paused where it is parked; nothing releases it before a resume"
-            if parked else "pause requested")
+    if store.parked_pause(conn, run_id) is None:
+        return "pause requested"
+    return "paused where it is parked; nothing releases it before a resume"
 
 
 def resume_paused(target, conn, ticket_id, note):
