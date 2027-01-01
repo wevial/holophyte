@@ -175,9 +175,12 @@ export function otherText(from: EditFields, at: number, to: EditFields): string 
 
 export const removedOthers = (loaded: EditFields, edited: EditFields) => loaded.others.filter((_, at) => otherText(loaded, at, edited) === undefined);
 
+/** What the evidence `rows` show, without the entries they were read from. */
+export const shownEvidence = (rows: Evidence[]) => rows.map(({ file, state }) => ({ file, state }));
+
 /** The names of the fields `edited` holds differently from `loaded`. */
 export function changedNames(loaded: EditFields, edited: EditFields): string[] {
-  const fields = FIELD_NAMES.filter(([field]) => differs(loaded, edited, field)).map(([, name]) => name);
+  const fields = FIELD_NAMES.filter(([field]) => field === "evidence" ? !same(shownEvidence(loaded.evidence), shownEvidence(edited.evidence)) : differs(loaded, edited, field)).map(([, name]) => name);
   const others = edited.others.filter((other, at) => other.text !== otherText(edited, at, loaded)).map(other => other.name);
   return [...fields, ...others, ...removedOthers(loaded, edited).map(other => `${other.name} removed`)];
 }

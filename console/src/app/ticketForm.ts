@@ -1,7 +1,8 @@
 import TEMPLATE from "../../../holophyte/tickets/templates/ticketTemplate.md" with { type: "text" };
 import { HeaderDate, headerSpan, readHeader, withEntries, withEntryKey, withKey, type Table, type Value } from "./ticketHeader";
 
-export interface Evidence { file: string; state: string }
+/** An evidence row, `from` the header entry it was read from; a row without one is new. */
+export interface Evidence { file: string; state: string; from?: number }
 
 export interface Fields {
   title: string;
@@ -219,24 +220,18 @@ const approvedOn = (mockup: Table) => mockup.approved instanceof HeaderDate ? mo
   : typeof mockup.approved === "string" && isDate(mockup.approved) ? mockup.approved : null;
 
 const evidenceOf = (header: Table): Evidence[] => (Array.isArray(header.evidence) ? header.evidence : []).filter(isTable)
-  .map(entry => ({ file: typeof entry.file === "string" ? entry.file : "", state: typeof entry.state === "string" ? entry.state : "" }));
+  .map((entry, from) => ({ file: typeof entry.file === "string" ? entry.file : "", state: typeof entry.state === "string" ? entry.state : "", from }));
 
 /** The header TOML with its `[[evidence]]` entries set to `value`, an `evidence = …` key dropped:
- *  as many entries as before are rewritten key by key, comments kept; a
- *  changed count keeps each entry still found whole and writes the rest. */
+ *  a row read from an entry keeps that entry, comments and all, with only its changed keys rewritten. */
 function withEvidence(written: string, value: Evidence[]): string {
   const source = withKey(written, "", "evidence", undefined);
   const old = evidenceOf(readHeader(source));
-  if (old.length === value.length) {
-    return value.reduce((text, entry, index) => withEntryKey(withEntryKey(text, "evidence", index, "file", entry.file), "evidence", index, "state", entry.state), source);
-  }
-  const kept = new Set<number>();
-  return withEntries(source, "evidence", value.map(entry => {
-    const at = old.findIndex((each, index) => !kept.has(index) && each.file === entry.file && each.state === entry.state);
-    if (at < 0) return { file: entry.file, state: entry.state };
-    kept.add(at);
-    return at;
-  }));
+  const edited = value.reduce((text, row) => (["file", "state"] as const)
+    .filter(key => row.from !== undefined && old[row.from] && row[key] !== old[row.from]![key])
+    .reduce((each, key) => withEntryKey(each, "evidence", row.from!, key, row[key]), text), source);
+  if (value.length === old.length && value.every((row, index) => row.from === index)) return edited;
+  return withEntries(edited, "evidence", value.map(({ file, state, from }) => from !== undefined && old[from] ? from : { file, state }));
 }
 
 function headerField(source: string, field: HeaderField): Fields[HeaderField] {
