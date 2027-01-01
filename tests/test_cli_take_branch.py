@@ -5,8 +5,6 @@ The command line runs on a real repository, a real store and a real local
 
 Run: python3 -m unittest discover -s tests -p 'test_cli_take_branch.py' -v
 """
-from __future__ import annotations
-
 import contextlib
 import io
 import json

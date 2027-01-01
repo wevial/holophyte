@@ -26,8 +26,7 @@ REFUSALS = (_StepFailed, InfraFailure, ValueError, store.RevisionMoved,
             store.ApproveRefused, sqlite3.Error)
 
 
-def take_branch(target, identifier, branch, note, out=None):
-    out = out or sys.stdout
+def take_branch(target, identifier, branch, note):
     conn = _operator_store(target)
     try:
         ticket_id = _ticket_by_identifier(target, conn, identifier)
@@ -54,7 +53,7 @@ def take_branch(target, identifier, branch, note, out=None):
         moved = _place(target.path, identifier, own, sha, release)
         print(f"[holo2] {identifier} takes {branch} at {sha[:12]}: {own.branch}"
               f" is checked out there in {own.wt}; moved {identifier} to ready"
-              f" (revision {moved}); {branch} is kept as it was", file=out)
+              f" (revision {moved}); {branch} is kept as it was")
     finally:
         conn.close()
 
