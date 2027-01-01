@@ -361,6 +361,16 @@ test.each(structured)("a reopened draft files the body composed before it was sa
   expect(reopened).toBe(composed!);
 });
 
+test("Save draft keeps a cleared estimate empty", async () => {
+  await mount();
+  await type("Title", title);
+  await typeEstimate("");
+  await press("Save draft");
+  cleanup();
+  await mount();
+  expect(estimate().value).toBe("");
+});
+
 test("Save draft keeps the estimate the step buttons set over the one typed before them", async () => {
   await mount();
   await typeEstimate("47");
@@ -426,6 +436,22 @@ test("an approval date entered on the day of saving is kept when the change is m
   expect(approvedOn().value).toBe("2026-10-19");
 });
 
+test.each(["10000-10-19", "275760-09-13", "0001-01-01", "2028-02-29"])("a stored approval date of %s, which a browser's date box can hold, keeps every stored value", async date => {
+  const typed = { ...values, AC1: "Each note shows.", Summary: unclosed };
+  const answer = fakeFetch(() => Response.json({ problems: ["Complete the ticket"] }, { status: 422 }));
+  await mount();
+  await fillEveryField(typed);
+  await press("Save draft");
+  cleanup();
+  const draft = JSON.parse(storage.getItem(key)!) as { entered: object };
+  // happy-dom's date box holds four-digit years only, so the date is stored directly and read from the filed body.
+  storage.setItem(key, JSON.stringify({ ...draft, entered: { ...draft.entered, approved: date } }));
+  await mount("demo", fleet(answer.fetchImpl));
+  for (const [name, value] of Object.entries({ ...extras, ...typed })) expect((screen.getByRole("textbox", { name }) as HTMLInputElement).value).toBe(value);
+  await press("File ticket");
+  expect((answer.seen[0]!.body as { body: string }).body).toMatch(new RegExp(`^approved = "?${date}"?$`, "m"));
+});
+
 test("a draft whose stored values are missing or malformed is read from its body", async () => {
   const typed = { ...values, AC1: "Each note shows." };
   await mount();
@@ -440,7 +466,7 @@ test("a draft whose stored values are missing or malformed is read from its body
   const other = { ...entered, values: { ...entered.values, title: "Held beside the body" } };
   await reopen(other);
   expectEveryField({ ...typed, Title: "Held beside the body" });
-  for (const stored of [undefined, null, "text", { ...other, values: { ...other.values, how: undefined } }, { ...other, criteria: [] }, { ...other, estimate: "soon" }, { ...other, estimate: "Infinity" }, { ...other, approved: "2026-02-30" }, { ...other, evidence: [{ file: 1, state: "" }] }]) {
+  for (const stored of [undefined, null, "text", { ...other, values: { ...other.values, how: undefined } }, { ...other, criteria: [] }, { ...other, estimate: "soon" }, { ...other, estimate: "Infinity" }, ...["2026-02-30", "2026-13-01", "0000-01-01", "275760-09-14", "soon"].map(approved => ({ ...other, approved })), { ...other, evidence: [{ file: 1, state: "" }] }]) {
     await reopen(stored);
     expectEveryField(typed);
   }

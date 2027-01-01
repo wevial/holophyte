@@ -21,6 +21,14 @@ import { CRUMB_LINK, FORM_CARD, GHOST, SAVE_CARD } from "./runShared";
 const FIELDS = ["title", "summary", "what", "why", "how", "inScope", "outOfScope", "verify", "notes"] as const;
 type TextField = typeof FIELDS[number];
 
+/** Whether a date input can hold `value`: empty, or a calendar day from year 1
+ *  to the last one a `Date` reaches, its year in four digits or more. */
+function isDateInput(value: string) {
+  const [, year, month, day] = /^(\d{4,6})-(\d{2})-(\d{2})$/.exec(value) ?? [];
+  if (!year) return value === "";
+  return Number(year) > 0 && new Date(`+${year.padStart(6, "0")}-${month}-${day}T00:00:00Z`).getUTCDate() === Number(day);
+}
+
 const enteredSchema = z.object({
   values: z.record(z.enum(FIELDS), z.string()),
   criteria: z.array(z.string()).min(1),
@@ -31,7 +39,7 @@ const enteredSchema = z.object({
   blastRadius: z.string().nullable(),
   mockupLink: z.string(),
   mockupBoards: z.string(),
-  approved: z.union([z.literal(""), z.iso.date()]),
+  approved: z.string().refine(isDateInput),
   approvedEntered: z.boolean(),
   approvedNote: z.string(),
   evidence: z.array(z.object({ file: z.string(), state: z.string() })),
@@ -150,7 +158,7 @@ export function NewTicket() {
   const [evidence, setEvidence] = useState<Evidence[]>([]);
   const [criteria, setCriteria] = useState([""]);
   const [estimateDraft, setEstimateDraft] = useState("25");
-  const [estimateTyped, setEstimateTyped] = useState("");
+  const [estimateTyped, setEstimateTyped] = useState<string | null>(null);
   const estimate = clampEstimate(Number(estimateDraft) || 25);
   const dependsOn = fieldOf(template, "dependsOn");
   const uiChange = fieldOf(template, "uiChange");
@@ -217,7 +225,7 @@ export function NewTicket() {
   };
   const save = () => {
     const entered: Entered = {
-      values, criteria, estimate: estimateTyped || estimateDraft, dependsOn, dependency, uiChange, blastRadius,
+      values, criteria, estimate: estimateTyped ?? estimateDraft, dependsOn, dependency, uiChange, blastRadius,
       mockupLink, mockupBoards, approved, approvedEntered, approvedNote, evidence,
     };
     try {
@@ -233,7 +241,7 @@ export function NewTicket() {
    *  keeps what was typed; a step sets another and replaces it. */
   const draftEstimate = (next: string) => {
     setEstimateDraft(next);
-    if (Number(next) !== estimate) setEstimateTyped("");
+    if (Number(next) !== estimate) setEstimateTyped(null);
   };
   const startOver = () => {
     clearDraft(project);
