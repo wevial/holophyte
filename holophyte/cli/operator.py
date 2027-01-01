@@ -46,7 +46,7 @@ from holophyte.pr.merge_ready import PARKED_PHASE, readiness
 from holophyte.review.findings import commit_findings
 from store import operator_notes, steer_notes
 from store.gap_layers import record_gap_layer
-from store.operate import acting_as, author_actor, swept_condition
+from store.operate import acting_as, author_actor, refuse_paused, swept_condition
 
 BABYSIT_DEFAULT_NOTE = "sent back to the babysitter"
 
@@ -324,6 +324,10 @@ def approve(target, identifier, note, out=None, force=False):
         if condition is not None:
             return _approve_swept(target, conn, identifier, ticket_id,
                                   parked_run, condition, note, force, out)
+        try:
+            refuse_paused(conn, identifier, parked_run, store.ApproveRefused)
+        except store.ApproveRefused as refused:
+            raise SystemExit(f"[holo2] {refused}") from None
         if _parked_at_pull_request(conn, parked_run) \
                 and merge_config(target).approve == "human":
             ready = readiness(target, parked_run)
@@ -754,8 +758,7 @@ def _undo(undo):
 def _parked_at_pull_request(conn, run_id):
     park = None if run_id is None else store.read.park_facts(conn, run_id)
     return park is not None and park.ticket_status == "blocked_on_operator" \
-        and park.phase == PARKED_PHASE and bool(park.pr_url) \
-        and park.pause_note is None
+        and park.phase == PARKED_PHASE and bool(park.pr_url)
 
 
 def babysit_ticket(target, identifier, note, out=None, author=None):

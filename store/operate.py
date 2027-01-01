@@ -95,7 +95,7 @@ def parked_pause(conn, run_id):
     return row[1] if row and row[0] in PARKED_PHASES else None
 
 
-def _refuse_paused(conn, identifier, run_id, refusal):
+def refuse_paused(conn, identifier, run_id, refusal):
     note = parked_pause(conn, run_id)
     if note is not None:
         raise refusal(f"{identifier} is paused: {note}; --resume {identifier}"
@@ -133,7 +133,7 @@ def requeue(conn, ticket_id, note, now=None, source="human", force=False,
                if last_run_id is not None else None)
         released = _requeue_admits(identifier, status, last_run_id, run,
                                    _aborted(conn, last_run_id))
-        _refuse_paused(conn, identifier, last_run_id, RequeueRefused)
+        refuse_paused(conn, identifier, last_run_id, RequeueRefused)
         relaunched = [] if amend is not None else _relaunches(conn, ticket_id)
         if len(relaunched) >= RELAUNCH_LIMIT:
             if not force:
@@ -355,7 +355,7 @@ def _release_parked(conn, ticket_id, action, note, reason, now,
                 f"{identifier} is {status} and its newest run {last_run_id}"
                 f" is {phase}, not awaiting_merge_approval; nothing to"
                 " approve")
-        _refuse_paused(conn, identifier, last_run_id, ApproveRefused)
+        refuse_paused(conn, identifier, last_run_id, ApproveRefused)
         if require_pr and pr_url is None:
             raise ApproveRefused(
                 f"{identifier} is parked with no pull request (run"
