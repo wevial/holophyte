@@ -118,7 +118,7 @@ class ParkFacts:
     pr_url: str | None
     candidate_sha: str | None
     approved_sha: str | None
-    pause_note: str | None = None
+    pause_note: str | None
 
 
 PAUSE_NOTE_SQL = ("(SELECT i.guidance FROM interventions i"
