@@ -148,6 +148,14 @@ class TakeBranchTests(LoopFixture):
         return self.conn.execute(
             "SELECT boardColumn, status FROM tickets").fetchone()
 
+    def assert_taken(self, own, worktree, sha):
+        """NAT-1 is ready on its own branch at `sha`, and SOURCE is kept there."""
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=worktree).strip(), sha)
+        self.assertEqual(self.git("symbolic-ref", "--short", "HEAD",
+                                  cwd=worktree).strip(), own)
+        self.assertEqual(self.ticket(), ("ready", "ready"))
+        self.assertEqual(self.tip(SOURCE), sha)
+
     def run_loop(self, *script):
         fake = FakeAgent(*script)
         with no_agent_processes(), \
@@ -166,11 +174,7 @@ class TakeBranchTests(LoopFixture):
         code, said = self.take()
 
         self.assertEqual(code, 0, said)
-        self.assertEqual(self.git("rev-parse", "HEAD", cwd=worktree).strip(), sha)
-        self.assertEqual(self.git("symbolic-ref", "--short", "HEAD",
-                                  cwd=worktree).strip(), own)
-        self.assertEqual(self.ticket(), ("ready", "ready"))
-        self.assertEqual(self.tip(SOURCE), sha)
+        self.assert_taken(own, worktree, sha)
 
     def test_a_project_named_by_a_relative_path_is_readied_where_it_is_claimed(self):
         _, worktree = self.backlog()
@@ -405,15 +409,14 @@ class TakeBranchTests(LoopFixture):
                          [["ready", "ready"]] * count)
 
     def test_close_pr_readies_the_ticket_then_comments_and_closes(self):
-        _, worktree = self.backlog()
+        own, worktree = self.backlog()
         sha = self.branch()
         self.pull_request(sha)
 
         code, said = self.take(flags=["--close-pr"])
 
         self.assertEqual(code, 0, said)
-        self.assertEqual(self.git("rev-parse", "HEAD", cwd=worktree).strip(), sha)
-        self.assertEqual(self.ticket(), ("ready", "ready"))
+        self.assert_taken(own, worktree, sha)
         self.assert_ready_at_each_request(2)
         (commented, comment), closed = self.writes()
         self.assertEqual(commented, "repos/example/repo/issues/7/comments")
@@ -448,15 +451,14 @@ class TakeBranchTests(LoopFixture):
                             flags=["--close-pr"])
 
     def assert_ready_with_the_pull_request_left_open(self, step, refuses):
-        _, worktree = self.backlog()
+        own, worktree = self.backlog()
         sha = self.branch()
         self.pull_request(sha, refuses=refuses)
         code, said = self.take(flags=["--close-pr"])
         self.assertEqual(code, 1, said)
         self.assertIn(f"the {step} of {PULL} failed", said)
         self.assertIn("HTTP 403", said)
-        self.assertEqual(self.ticket(), ("ready", "ready"))
-        self.assertEqual(self.git("rev-parse", "HEAD", cwd=worktree).strip(), sha)
+        self.assert_taken(own, worktree, sha)
 
     def test_a_refused_comment_leaves_the_ticket_ready_and_closes_nothing(self):
         self.assert_ready_with_the_pull_request_left_open("comment", "POST")
@@ -475,13 +477,12 @@ class TakeBranchTests(LoopFixture):
         self.assert_refused("placeholder", flags=["--close-pr"])
 
     def test_close_pr_takes_a_branch_with_no_open_pull_request(self):
-        _, worktree = self.backlog()
+        own, worktree = self.backlog()
         sha = self.branch()
         self.pull_request(sha, branch="another")
         code, said = self.take(flags=["--close-pr"])
         self.assertEqual(code, 0, said)
-        self.assertEqual(self.git("rev-parse", "HEAD", cwd=worktree).strip(), sha)
-        self.assertEqual(self.ticket(), ("ready", "ready"))
+        self.assert_taken(own, worktree, sha)
         self.assertEqual(self.writes(), [])
 
         first = Started("finish the thing")
