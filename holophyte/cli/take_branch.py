@@ -3,6 +3,7 @@ import dataclasses
 import getpass
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -24,7 +25,7 @@ from holophyte.cli.operator import (
     _ticket_by_identifier,
     _undo,
 )
-from holophyte.config.project import adopt_legacy_state
+from holophyte.config.project import adopt_legacy_state, pending_adoption
 from holophyte.loop.claim import claimed_run
 from holophyte.loop.gates import InfraFailure
 from holophyte.pr import github
@@ -101,13 +102,27 @@ def take_branch(target, identifier, branch, note):
 
 
 def _adopt(target, identifier):
+    moves = []
     try:
+        _, moves = pending_adoption(target.path, target.holo_dir)
         adopt_legacy_state(target.path, target.holo_dir)
     except (OSError, SystemExit) as failed:
         print(f"[holo2] {identifier}: the take is done, but adopting the older"
               f" state layout into {target.holo_dir} failed: {failed}; fix that"
-              " before the next factory command, which adopts what is left",
-              file=sys.stderr)
+              " before the next factory command,"
+              f" {_rest_of_adoption(target.holo_dir, moves)}", file=sys.stderr)
+
+
+def _rest_of_adoption(destination, moves):
+    left = [(source, destination / name) for source, name in moves
+            if os.path.lexists(source)]
+    started = any(os.path.lexists(destination / name) for _, name in moves)
+    if not left or not started:
+        return "which adopts what is left"
+    return ("and before it finish the move, which stopped partway, by hand with: "
+            + " && ".join(shlex.join(["mv", "-f", str(source.absolute()),
+                                      str(landing.absolute())])
+                          for source, landing in left))
 
 
 def _ticket(target, conn, identifier, board_team):

@@ -6,9 +6,11 @@ The command line runs on a real repository, a real store and a real local
 Run: python3 -m unittest discover -s tests -p 'test_cli_take_branch.py' -v
 """
 import contextlib
+import errno
 import io
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -231,6 +233,33 @@ class TakeBranchTests(LoopFixture):
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=worktree).strip(), sha)
         self.project.holo_dir.unlink()
         self.conn = open_store(Project.locate(self.target))
+        self.addCleanup(self.conn.close)
+        self.assertEqual(self.ticket(), ("ready", "ready"))
+
+    def test_an_adoption_stopped_partway_is_finished_by_the_commands_it_prints(self):
+        self.backlog()
+        self.branch()
+        self.conn.close()
+        state = self.project.holo_dir
+        beside = self.target.parent / f"{self.target.name}.holophyte"
+        (state / "store.db").rename(f"{beside}.db")
+        (state / "config.toml").rename(f"{beside}.toml")
+        (state / "config.toml").symlink_to(self.target.parent / "no-such" / "file")
+
+        # Both renames refuse, as they do between two filesystems.
+        apart = OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+        with patch("os.replace", side_effect=apart), \
+                patch("os.rename", side_effect=apart):
+            code, said = self.take()
+
+        self.assertEqual(code, 0, said)
+        self.assertIn("the take is done", said)
+        self.assertTrue((state / "store.db").is_file(), said)
+        subprocess.run(["sh", "-ec", said.partition("by hand with: ")[2]],
+                       check=True)
+        project = Project.locate(self.target)
+        self.assertEqual(project.config()["board"]["kind"], "native")
+        self.conn = open_store(project)
         self.addCleanup(self.conn.close)
         self.assertEqual(self.ticket(), ("ready", "ready"))
 
