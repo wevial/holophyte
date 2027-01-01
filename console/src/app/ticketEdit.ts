@@ -1,4 +1,4 @@
-import { clampEstimate, composeBody, criterionDetails, fenceAfter, fieldOf, labelFor, labelText, parseBody, withCriteria, withCriterion, withField, type Evidence, type TicketForm } from "./ticketForm";
+import { clampEstimate, commented, composeBody, criterionDetails, fenceAfter, fieldOf, labelFor, labelText, parseBody, withCriteria, withCriterion, withField, type Evidence, type TicketForm } from "./ticketForm";
 import { headerSpan, readHeader } from "./ticketHeader";
 
 const TITLE = "Title";
@@ -11,7 +11,8 @@ const titleStart = (preamble: string) => headerSpan(preamble)?.close ?? 0;
 
 /** The sections the edit form draws as fields, each with the shape its
  *  fields hold whole; a section of another shape, or holding a comment, is
- *  edited as plain text under "Other sections" like every undrawn one. */
+ *  edited as plain text under "Other sections" like every undrawn one. What,
+ *  Why and How hold a comment shown as code. */
 const SHAPES: Record<string, (text: string) => boolean> = {
   "Summary": () => true,
   "What / Why / How": () => true,
@@ -39,7 +40,8 @@ export function rawParts(body: string): Set<string> {
   if (title.includes("<!--") || preamble.length > 1 || (preamble.length === 1 && !/^# /.test(preamble[0]!))) raw.add(TITLE);
   for (const name of Object.keys(SHAPES)) {
     const section = form.sections.find(each => each.name === name);
-    if (section && (section.text.includes("<!--") || !SHAPES[name]!(section.text))) raw.add(name);
+    const comment = name === PROSE_SECTION ? commented : (text: string) => text.includes("<!--");
+    if (section && (comment(section.text) || !SHAPES[name]!(section.text))) raw.add(name);
   }
   if (raw.has("What / Why / How") && form.sections.some(section => section.name === "Mock-up")) raw.add("Mock-up");
   return raw;
@@ -83,7 +85,7 @@ const FIELD_NAMES: [keyof Omit<EditFields, "others" | "criteriaFrom" | "criteria
 ];
 
 const PROSE_SECTION = "What / Why / How";
-const LABEL = /^\*\*(What|Why|How|UI change|Blast radius):\*\*[ \t]*/;
+const LABEL = /^\*\*(What|Why|How|UI change|Blast radius):\*\*/;
 const LABELLED = { What: "what", Why: "why", How: "how" } as const;
 type Segment = { label: string | null; start: number; value: number; end: number };
 

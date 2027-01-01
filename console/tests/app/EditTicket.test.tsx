@@ -324,10 +324,16 @@ test("How holds every paragraph up to the next label, and section text under no 
 const SERVED_HOW = "**How:** Read the stored steers.\n\n1. Fetch them with the run.\n2. Render each under its turn.";
 const CODE_HOW = "```ts\nreadSteers();\n```\nRender each under its turn.";
 
-test.each([["on the label's line", " "], ["below the label", "\n\n"]])("a How whose code block opens %s loads beside every later section's own text", async (_form, gap) => {
-  const body = BODY.replace(SERVED_HOW, `**How:**${gap}${CODE_HOW}`);
+const HOW_BLOCKS = {
+  "plain code": CODE_HOW,
+  "label, heading and fence-like lines": "```md\n**Why:** an example\n## In scope\n```sh\nls\n```\nRender each under its turn.",
+  "an HTML comment": "```html\n<!-- each turn -->\n<li></li>\n```\nRender each under its turn.",
+};
+
+test.each(Object.entries(HOW_BLOCKS).flatMap(([holds, how]) => [[holds, "on the label's line", how, " "], [holds, "below the label", how, "\n\n"]] as const))("a How whose code block of %s opens %s loads beside every later section's own text", async (_holds, _form, how, gap) => {
+  const body = BODY.replace(SERVED_HOW, `**How:**${gap}${how}`);
   await mount("#/tickets/demo/DEMO-2/edit", { ticket: demo2({ body, current: { ...demo2().current!, body } }) });
-  const loaded = { How: CODE_HOW, "In scope": "The run page", AC1: SERVED.AC1, AC2, AC3: SERVED.AC3, "Verify commands": "bun --cwd=console test" };
+  const loaded = { Why: "Operators lose track of what they asked.", How: how, "In scope": "The run page", AC1: SERVED.AC1, AC2, AC3: SERVED.AC3, "Verify commands": "bun --cwd=console test" };
   for (const [name, value] of Object.entries(loaded)) expect(box(name).value).toBe(value);
 });
 

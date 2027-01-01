@@ -240,6 +240,16 @@ test("a closed block on a label's line reads whole when a later field's block ho
   expect(fieldOf(form, "inScope")).toEqual(["Run card", "Stored notes"]);
 });
 
+test("a closed block on a label's line reads whole when it holds label, heading and fence-like lines", () => {
+  const block = "```md\n**Why:** an example\n## In scope\n```sh\nls\n```";
+  for (const [field, label, text] of [["what", "What", "Show notes on the run card."], ["how", "How", "Read the stored notes."]] as const) {
+    const form = parseBody(detailedBody.replace(`**${label}:** ${text}`, `**${label}:** ${block}\n${text}`));
+    expect(fieldOf(form, field)).toStartWith(`${block}\n${text}`);
+    expect(fieldOf(form, "why")).toBe("Operators need context.");
+    expect(fieldOf(form, "inScope")).toEqual(["Run card", "Stored notes"]);
+  }
+});
+
 test("replacing a leading code block with plain text moves the text to the label's line, and back", () => {
   for (const eol of ["\n", "\r\n"]) {
     const block = `\`\`\`ts${eol}read();${eol}\`\`\``;

@@ -19,6 +19,7 @@ OPTIONAL_SECTIONS = {"Reproduce", "Mock-up", "Contract checks", "Evidence",
 SECTION_ORDER = [s for s in TEMPLATE_ORDER if s not in OPTIONAL_SECTIONS]
 MAX_ESTIMATE_MIN = 90
 ESTIMATE = "Estimate & dependencies"
+PROSE_NAMES = {"What", "How", *TEMPLATE_ORDER[:5]}
 MAX_CRITERIA = 10
 MAX_IN_SCOPE = 6
 ADVISORY_PREFIX = "advisory: "
@@ -81,6 +82,9 @@ PLACEHOLDER_RE = re.compile(r"\{\{[^{}]*\}\}|<[^<>\n\s][^<>\n]*>")
 MD_LINK_RE = re.compile(r"\[([^\[\]\n]*)\]\((?:<[^<>\n]*>|[^()\s]*)\)")
 COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 FENCE_RE = re.compile(r"^```([^\n]*)$")
+BLOCK_RE = re.compile(
+    r"(?:(\s*(?:(?:[-*+]|\d+[.)])\s+)?)|(?:\*\*)?(?:What|Why|How):[\s*]*)"
+    r"(`{3,}(?!.*`)|~{3,})")
 # Literal only: no regex, no shell.
 CONTRACT_RE = re.compile(r"^(\S+?):\s*(.*)$")
 OPEN_QUESTIONS_NONE = ("- None", "* None", "+ None")
@@ -197,16 +201,43 @@ def _deps(raw):
     return parts
 
 
+def _closed_blocks(lines, required):
+    matches = (BOLD_KEY_RE.match(ln.strip()) or H2_RE.match(ln) for ln in lines)
+    names = [m and m[1] for m in matches]
+    inside = set()
+    for at, line in enumerate(lines):
+        if names[at] == "In scope" and at not in inside:
+            break
+        if at not in inside and (opening := BLOCK_RE.match(line)):
+            indent, mark = 3 + len(opening[1] or ""), opening[2]
+            closing = re.compile(rf" {{0,{indent}}}{mark}{mark[0]}*\s*$")
+            later = range(at + 1, len(lines))
+            end = next((i for i in later if closing.match(lines[i])), at)
+            swallowed = required.intersection(names[at:end])
+            if swallowed <= {*names[:at + 1], *names[end:]}:
+                inside.update(range(at + 1, end + 1))
+    return inside
+
+
 def _bold_keys(body):
-    keys = (BOLD_KEY_RE.match(line.strip()) for line in body.splitlines())
-    kv, label = {m.group(1): _clean(m.group(2)) for m in keys if m}, None
-    for line in COMMENT_RE.sub("", body).splitlines():
-        m = BOLD_KEY_RE.match(line.strip())
-        if m:
-            label = m.group(1)
-        elif label in ("What", "Why", "How") and kv.get(label) == "":
+    lines = body.splitlines()
+    inside = _closed_blocks(lines, {"What", "How", "UI change", "Blast radius"})
+    lines = ["" if i in inside else ln.strip() for i, ln in enumerate(lines)]
+    keys = [BOLD_KEY_RE.match(ln) for ln in lines]
+    kv, label = {m[1]: _clean(m[2]) for m in keys if m}, None
+    visible = COMMENT_RE.sub(lambda m: "\n" * m[0].count("\n"), "\n".join(lines))
+    for m, line in zip(keys, visible.splitlines()):
+        if m and line:
+            label = m[1]
+        elif label in ("What", "Why", "How") and kv[label] == "":
             kv[label] = _clean(line)
     return kv
+
+
+def _sections(lines, skipped):
+    heads = [i for i, ln in enumerate(lines) if i not in skipped and H2_RE.match(ln)]
+    return [(H2_RE.match(lines[at])[1], "\n".join(lines[at + 1:end]))
+            for at, end in zip(heads, [*heads[1:], None])]
 
 
 class Ticket:
@@ -216,8 +247,8 @@ class Ticket:
         self.sections = {}
         self.stray_h1s = []
         self.summary = ""
-        self.what = self.why = self.how = ""
-        self.ui_change = self.blast_radius = None
+        self.what = self.how = ""
+        self.why = self.ui_change = self.blast_radius = None
         self.mockup = self.mockup_source = ""
         self.in_scope = []
         self.out_of_scope = []
@@ -242,34 +273,23 @@ def parse(text):
     t = Ticket()
     text, header = ticket_header.split(text)
     lines = MD_LINK_RE.sub(r"\1", text).splitlines()
-    first_h1 = next((i for i, ln in enumerate(lines) if H1_RE.match(ln)), None)
-    if first_h1 is None:
-        body_start = 0
-    else:
-        t.title = H1_RE.match(lines[first_h1]).group(1)
-        t.stray_h1s = [H1_RE.match(ln).group(1) for ln in lines[first_h1 + 1:]
-                       if H1_RE.match(ln)]
-        body_start = first_h1 + 1
-
-    cur, buf = None, []
-    for ln in lines[body_start:]:
-        h2 = H2_RE.match(ln)
-        if h2:
-            if cur is not None:
-                _keep(t, cur, "\n".join(buf))
-            cur, buf = h2.group(1).strip(), []
-        elif cur is not None:
-            buf.append(ln)
-    if cur is not None:
-        _keep(t, cur, "\n".join(buf))
+    skipped = _closed_blocks(text.splitlines(), PROSE_NAMES)
+    h1s = [i for i, ln in enumerate(lines) if i not in skipped and H1_RE.match(ln)]
+    if h1s:
+        t.title, *t.stray_h1s = [H1_RE.match(lines[i])[1] for i in h1s]
+        skipped.update(range(h1s[0]))
+    for name, body in _sections(lines, skipped):
+        t.order.append(name)
+        t.sections.setdefault(name, body)
 
     t.summary = _clean(t.sections.get("Summary", ""))
     kv = _bold_keys(t.sections.get("What / Why / How", ""))
-    t.what, t.why, t.how = kv.get("What", ""), kv.get("Why", ""), kv.get("How", "")
+    t.what, t.why, t.how = kv.get("What", ""), kv.get("Why"), kv.get("How", "")
     t.ui_change, t.blast_radius = kv.get("UI change"), kv.get("Blast radius")
     t.reproduce = COMMENT_RE.sub("", t.sections.get("Reproduce", "")).strip()
     t.mockup = COMMENT_RE.sub("", t.sections.get("Mock-up", "")).strip()
-    t.mockup_source = _section_source(text, "Mock-up")
+    source = dict(reversed(_sections(text.splitlines(), skipped)))
+    t.mockup_source = COMMENT_RE.sub("", source.get("Mock-up", "")).strip()
     t.in_scope = _list_items(t.sections.get("In scope", ""))
     t.out_of_scope = _list_items(t.sections.get("Out of scope", ""))
     (t.acceptance, t.acceptance_done, t.acceptance_other,
@@ -294,22 +314,6 @@ def parse(text):
     t.open_questions_none = _clean(oq) in OPEN_QUESTIONS_NONE
     ticket_header.apply(t, header, text)
     return t
-
-
-def _section_source(text, name):
-    found, buf = False, []
-    for ln in text.splitlines():
-        h2 = H2_RE.match(ln)
-        if h2 and found:
-            break
-        found = found or bool(h2 and h2.group(1).strip() == name)
-        buf += [ln] if found and not h2 else []
-    return COMMENT_RE.sub("", "\n".join(buf)).strip()
-
-
-def _keep(t, name, body):
-    t.order.append(name)
-    t.sections.setdefault(name, body)
 
 
 def _labeled_texts(t):
@@ -809,6 +813,8 @@ def _scope_and_criteria_problems(t):
         yield "'Summary' is empty"
     if not t.what:
         yield "'**What:**' line missing under 'What / Why / How'"
+    if t.why == "":
+        yield f"{ADVISORY_PREFIX}'**Why:**' line missing under 'What / Why / How'"
     if not t.how:
         yield "'**How:**' line missing under 'What / Why / How' ('Why' is optional)"
     if not t.in_scope:

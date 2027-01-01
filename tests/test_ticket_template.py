@@ -187,16 +187,82 @@ class ValidateTests(unittest.TestCase):
                                      text.splitlines()[0])
                     self.assertEqual(tt.validate(t), [])
 
+    def test_code_block_holding_headings_or_labels_keeps_the_ticket_valid(self):
+        for fence in ("```", "~~~"):
+            block = (f"{fence}sh\n# a comment\n## list the notes\n"
+                     f"## In scope\nWhat: an example\n{fence}")
+            for label in ("What", "Why", "How"):
+                for gap in (" ", "\n\n"):
+                    with self.subTest(fence=fence, label=label, gap=gap):
+                        t = tt.parse(FILLED.replace(
+                            f"**{label}:** ", f"**{label}:**{gap}{block}\n\n"))
+                        self.assertEqual(getattr(t, label.lower()),
+                                         f"{fence}sh")
+                        self.assertEqual(tt.validate(t), [])
+
+    def test_unclosed_code_block_keeps_the_sections_after_it(self):
+        for label in ("What", "How"):
+            for gap in (" ", "\n\n"):
+                with self.subTest(label=label, gap=gap):
+                    t = tt.parse(FILLED.replace(f"**{label}:** ",
+                                                f"**{label}:**{gap}```sh\n"))
+                    self.assertEqual(tt.validate(t), [])
+                    self.assertEqual(t.order, tt.parse(FILLED).order)
+
+    def test_code_blocks_leave_the_sections_around_them_in_place(self):
+        verify = ".venv/bin/python -m unittest test_orders_export"
+        comment = (FILLED.replace("**How:** ", "**How:**\n\n```\n<!-- \n```\n")
+                   .replace(verify, "grep -q -- '-->' orders.md"))
+        listed = FILLED.replace(
+            "## In scope", "- ```sh\n  holo notes\n  ```\n\n"
+            "```\n## In scope\n```\n\n"
+            "## Reproduce\n\n```\nholo run\n```\n\n## In scope")
+        later = FILLED.replace("## Estimate", "```sh\n\n## Estimate").replace(
+            "## Open questions", "```\n\n## Open questions")
+        order = tt.parse(FILLED).order
+        for text, expected in (
+                (comment, order), (later, order),
+                (listed, [*order[:2], "Reproduce", *order[2:]])):
+            with self.subTest(text=text):
+                t = tt.parse(text)
+                self.assertEqual(t.order, expected)
+                self.assertEqual(tt.validate(t), [])
+
+    def test_fence_opened_after_text_keeps_the_risk_fields_after_it(self):
+        t = tt.parse(FILLED.replace(
+            "## In scope", "Run this: ```sh\nholo run\n```\n\n"
+            "**UI change:** none\n\n**Blast radius:** high\n\n"
+            "```\nexample\n```\n\n## In scope"))
+        self.assertEqual((t.ui_change, t.blast_radius), ("none", "high"))
+
+    def test_comment_marks_in_two_blocks_leave_the_label_between_them(self):
+        t = tt.parse(FILLED.replace("**What:** ", "**What:**\n```\n<!--\n```\n")
+                     .replace("**How:** ", "**How:**\n```\n-->\n```\n"))
+        self.assertEqual((t.what, t.how), ("```", "```"))
+
     def test_label_with_nothing_before_the_next_label_or_section_is_missing(self):
-        what, why, how = (next(line for line in FILLED.splitlines()
-                               if line.startswith(f"**{label}:**"))
-                          for label in ("What", "Why", "How"))
-        self.assert_problems_contain(FILLED.replace(what, "**What:**"),
-                                     "'**What:**' line missing")
-        for empty in ("**How:**", "**How:**\n\n<!-- the direction\ngoes here -->"):
-            self.assert_problems_contain(FILLED.replace(how, empty),
-                                         "'**How:**' line missing")
-        self.assertEqual(tt.parse(FILLED.replace(why, "**Why:**")).why, "")
+        for label in ("What", "Why", "How"):
+            line = next(line for line in FILLED.splitlines()
+                        if line.startswith(f"**{label}:**"))
+            for empty in ("**%s:**", "**%s:**\n\n<!-- the text\ngoes here -->"):
+                with self.subTest(label=label, empty=empty):
+                    self.assert_problems_contain(
+                        FILLED.replace(line, empty % label),
+                        f"'**{label}:**' line missing")
+
+    def test_empty_what_is_missing_when_a_how_block_shows_a_what_line(self):
+        what = next(line for line in FILLED.splitlines()
+                    if line.startswith("**What:**"))
+        text = FILLED.replace(what, "**What:**").replace(
+            "**How:** ", "**How:** ```\nWhat:\nPrint the configuration.\n```\n")
+        self.assert_problems_contain(text, "'**What:**' line missing")
+
+    def test_why_is_optional(self):
+        why = next(line for line in FILLED.splitlines()
+                   if line.startswith("**Why:**"))
+        self.assertEqual(tt.validate(tt.parse(FILLED.replace(why, ""))), [])
+        self.assertEqual(tt.blocking(tt.validate(tt.parse(
+            FILLED.replace(why, "**Why:** ")))), [])
 
     def test_ticket_with_contract_checks_is_valid(self):
         self.assertEqual(tt.validate(tt.parse(FILLED_WITH_CONTRACTS)), [])

@@ -73,7 +73,7 @@ function restoreProse(prose: string, values: Record<TextField, string>) {
     if (field) values[field] = prose.slice(start, end).trimEnd();
   };
   for (const line of prose.matchAll(/[^\n]+|\n/g)) {
-    const label = fence ? null : /^\*\*(What|Why|How|UI change|Blast radius):\*\*[ \t]*/.exec(line[0]);
+    const label = fence ? null : /^\*\*(What|Why|How|UI change|Blast radius):\*\*/.exec(line[0]);
     fence = fenceAfter(fence, prose, line.index);
     if (!label) continue;
     finish(line.index);
