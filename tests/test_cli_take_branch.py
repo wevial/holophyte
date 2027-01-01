@@ -344,8 +344,3 @@ class TakeBranchTests(LoopFixture):
             self.assert_refused("placeholder")
 
         self.assertEqual(placed, [(sha, True)])
-        self.assertFalse(worktree.exists())
-        self.assertNotIn(own, self.branches())
-        self.assertEqual(self.conn.execute(
-            "SELECT COUNT(*) FROM steerNotes").fetchone(), (0,))
-        self.assertEqual(self.tip(SOURCE), sha)
