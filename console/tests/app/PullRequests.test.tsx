@@ -307,12 +307,10 @@ test("an ok Mark ready turns #45's Waiting row On CI at once, and the read after
 
 test("a waiting Mark ready whose confirm is closed holds its row's button, through a close and reopen of the row, and sends once", async () => {
   const seen = await mount({ items: [draftPark], actions: true, readyRuns: [], markReady: new Promise(() => {}) });
-  const click = async (button: HTMLElement) => {
-    await act(async () => {
-      fireEvent.click(button);
-      await settle();
-    });
-  };
+  const click = (button: HTMLElement) => act(async () => {
+    fireEvent.click(button);
+    await settle();
+  });
   await openRow(12);
   await click(detailButton("Mark ready for review")!);
   await click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Mark ready for review" }));

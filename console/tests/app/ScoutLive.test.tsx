@@ -237,17 +237,6 @@ test("a synthesizing or done scout's helpers have no Stop this branch, and with 
   expect([button.disabled, button.title]).toEqual([true, ACTIONS_OFF]);
 });
 
-/** A daemon's answers, each held until the test gives the oldest one waiting. */
-function heldAnswers() {
-  const waiting: ((response: Response) => void)[] = [];
-  const hold = () => new Promise<Response>((reply) => void waiting.push(reply));
-  const answer = async (body: object) => {
-    await act(async () => waiting.shift()!(Response.json(body)));
-    await settled();
-  };
-  return { hold, answer };
-}
-
 const scoutStop = () => document.querySelector<HTMLButtonElement>("[data-scout-stop] > button")!;
 const stopScout = async (reason: string) => {
   await click(scoutStop());
@@ -257,8 +246,8 @@ const stopScout = async (reason: string) => {
 };
 
 test("a waiting scout stop whose confirm is closed holds Stop until it is refused, and Stop then sends again", async () => {
-  const held = heldAnswers();
-  const { fetch, seen } = scoutFetch({ scout: swarming, stop: held.hold });
+  let answer = (_response: Response) => {};
+  const { fetch, seen } = scoutFetch({ scout: swarming, stop: () => new Promise((resolve) => (answer = resolve)) });
   await mount(fetch);
   await stopScout("wrong project");
   await click(screen.getByRole("button", { name: "Keep running" }));
@@ -267,7 +256,8 @@ test("a waiting scout stop whose confirm is closed holds Stop until it is refuse
   expect(screen.queryByRole("alertdialog")).toBeNull();
   expect(posts(seen, "/actions/scout-stop")).toHaveLength(1);
 
-  await held.answer({ ok: false, detail: "scout 31 runs on another-host" });
+  await act(async () => answer(Response.json({ ok: false, detail: "scout 31 runs on another-host" })));
+  await settled();
   expect([scoutStop().textContent, scoutStop().getAttribute("aria-busy")]).toEqual(["Stop", "false"]);
   await stopScout("still the wrong project");
   expect(posts(seen, "/actions/scout-stop").map((each) => each.body)).toEqual([
@@ -276,7 +266,7 @@ test("a waiting scout stop whose confirm is closed holds Stop until it is refuse
 });
 
 test("a helper's waiting stop leaves the scout's own Stop pressable", async () => {
-  const { fetch, seen } = scoutFetch({ scout: swarming, stop: heldAnswers().hold });
+  const { fetch, seen } = scoutFetch({ scout: swarming, stop: () => new Promise(() => {}) });
   await mount(fetch);
   await click(stopButton(rowOf(RUNNING.title))!);
   await stopScout("wrong project");
