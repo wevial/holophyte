@@ -222,13 +222,14 @@ const evidenceOf = (header: Table): Evidence[] => (Array.isArray(header.evidence
   .map(entry => ({ file: typeof entry.file === "string" ? entry.file : "", state: typeof entry.state === "string" ? entry.state : "" }));
 
 /** The header TOML with its `[[evidence]]` entries set to `value`, an `evidence = …` key dropped:
- *  as many entries as before are rewritten key by key, comments kept; a
+ *  as many entries as before have only their changed keys rewritten, comments kept; a
  *  changed count keeps each entry still found whole and writes the rest. */
 function withEvidence(written: string, value: Evidence[]): string {
   const source = withKey(written, "", "evidence", undefined);
   const old = evidenceOf(readHeader(source));
   if (old.length === value.length) {
-    return value.reduce((text, entry, index) => withEntryKey(withEntryKey(text, "evidence", index, "file", entry.file), "evidence", index, "state", entry.state), source);
+    return value.reduce((text, entry, index) => (["file", "state"] as const).filter(key => entry[key] !== old[index]![key])
+      .reduce((each, key) => withEntryKey(each, "evidence", index, key, entry[key]), text), source);
   }
   const kept = new Set<number>();
   return withEntries(source, "evidence", value.map(entry => {
