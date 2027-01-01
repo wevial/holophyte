@@ -169,19 +169,21 @@ It refuses, naming what is in the way, and changes nothing:
 - a ticket on another team than the one `[board]` configures, not in
   backlog, with a live, parked or paused run, or whose own branch or
   worktree already exists (a claim continues that one; `--requeue` or
-  `--move` is the verb);
+  `--move` is the verb), the branch in the checkout, on `origin` or at a
+  separate URL `origin` pushes to;
 - a branch that does not exist, holds no commit beyond `main`, shares no
   history with it, or differs between the checkout and `origin`: push or
   pull until both agree;
 - a branch checked out in a worktree with uncommitted changes, in
   a submodule or hidden by `git update-index --assume-unchanged` or
   `--skip-worktree` included: commit or discard them there first;
-- the head of an open pull request, which it names, from the repository
-  `origin` fetches from or one it pushes to, or GitHub that cannot be read.
-  An SSH alias is followed to its `HostName`. For an `origin` on your own
-  GitHub Enterprise Server, log `gh` in to its host or set `GH_HOST` first:
-  otherwise its pull requests are not checked, or the take is refused when
-  the host has `github` in its name.
+- a branch with an unfinished rebase in a worktree: finish or abort it there;
+- the head of an open pull request, which it names, from `origin` or from
+  another remote the branch is pushed to or tracks, such as your fork, or
+  GitHub that cannot be read. An SSH alias is followed to its `HostName`.
+  For a remote on your own GitHub Enterprise Server, log `gh` in to its host
+  or set `GH_HOST` first: a host that is not known to be another forge, and
+  does not answer as one, is refused.
   With no `gh` installed, that server needs `GH_ENTERPRISE_TOKEN`.
 
 A step that fails later, such as an incomplete ticket refused its move to

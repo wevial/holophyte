@@ -111,7 +111,11 @@ def call(args, target):
             if args.command.words == ("file",) and args.arg0 == STDIN:
                 args.arg0 = str(Path(scratch) / "stdin.md")
                 Path(args.arg0).write_bytes(sys.stdin.buffer.read())
-            return _legacy_cli(target + factory_argv(args))
+            recorded = []
+            code = _legacy_cli(target + factory_argv(args), recorded)
+            if recorded:
+                (args.recorded,) = recorded
+            return code
     if args.command.words == ("send-back",):
         return send_back(args, target)
     if args.command.words == ("steer",):
@@ -402,7 +406,7 @@ def result_row(args, target, before, code):
 def intervention_row(target, recorded):
     path = store_path(target)
     if recorded is None or path is None:
-        return None, None
+        return recorded, None
     conn = open_readonly(path)
     try:
         return conn.execute("SELECT id, runId FROM interventions WHERE id = ?",

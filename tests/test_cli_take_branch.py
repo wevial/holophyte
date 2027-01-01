@@ -14,6 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fake_agent import (  # noqa: E402
@@ -123,6 +124,7 @@ class TakeBranchTests(LoopFixture):
         """Every ref, object and worktree, the worktree directory and the store."""
         held = sorted(self.worktrees.iterdir()) if self.worktrees.is_dir() else None
         return (self.git("for-each-ref"), self.git("worktree", "list"), held,
+                self.conn.execute("PRAGMA user_version").fetchone(),
                 self.git("cat-file", "--batch-all-objects", "--batch-check"),
                 self.git("config", "--local", "--list"),
                 list(self.conn.iterdump()))
@@ -317,6 +319,39 @@ class TakeBranchTests(LoopFixture):
         self.pulls(head=[{"url": "https://github.com/example/repo/pull/7"}])
         self.assert_refused("pull/7")
 
+    def older_store(self):
+        self.conn.execute(f"PRAGMA user_version = {store.SCHEMA_VERSION - 1}")
+
+    def test_a_refusal_leaves_an_older_store_unmigrated(self):
+        self.backlog()
+        self.origin()
+        self.older_store()
+        self.assert_refused("there is no branch no/such", branch="no/such")
+        self.branch()
+        store.board.move_ticket(self.conn, self.project_id, "NAT-1", "ready", 1)
+        self.assert_refused("NAT-1", "ready")
+
+    def test_a_refused_move_leaves_an_older_store_unmigrated(self):
+        self.backlog(INVALID_BODY)
+        self.origin()
+        self.push_elsewhere(SOURCE)
+        self.older_store()
+        self.assert_refused("placeholder", "nothing changed")
+
+    def test_a_take_that_succeeds_migrates_an_older_store(self):
+        _, worktree = self.backlog()
+        sha = self.branch()
+        self.older_store()
+        code, said = self.take()
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=worktree).strip(), sha)
+        self.assertEqual(self.ticket(), ("ready", "ready"))
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(),
+                         (store.SCHEMA_VERSION,))
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM interventions WHERE action = 'steer'"
+            ).fetchone(), (1,))
+
     def test_a_branch_with_nothing_beyond_main_is_refused(self):
         self.backlog()
         self.git("branch", SOURCE, "main")
@@ -353,6 +388,47 @@ class TakeBranchTests(LoopFixture):
         (checkout / "unsaved.txt").write_text("not committed\n")
         self.assert_refused(str(checkout), "uncommitted")
         self.assertEqual((checkout / "unsaved.txt").read_text(), "not committed\n")
+
+    def test_an_unfinished_rebase_of_the_branch_is_refused(self):
+        self.backlog()
+        self.branch()
+        self.git("branch", "other", "main")
+        checkout = self.target.parent / "a"
+        self.git("worktree", "add", "-q", str(checkout), "other")
+        (checkout / "spike.txt").write_text("conflicting\n")
+        self.git("add", "-A", cwd=checkout)
+        self.git("commit", "-q", "-m", "a conflicting commit", cwd=checkout)
+        self.git("checkout", "-q", SOURCE, cwd=checkout)
+        for backend in ("--merge", "--apply"):
+            with self.subTest(backend=backend):
+                stopped = subprocess.run(
+                    ["git", "rebase", backend, "other"], cwd=checkout,
+                    capture_output=True, text=True)
+                self.assertNotEqual(stopped.returncode, 0, stopped.stdout)
+                self.assertNotIn(f"[{SOURCE}]", self.git("worktree", "list"))
+                self.assert_refused(str(checkout), "unfinished rebase", SOURCE)
+                self.git("rebase", "--abort", cwd=checkout)
+        code, said = self.take()
+        self.assertEqual(code, 0, said)
+
+    def test_uncommitted_changes_in_a_bisect_of_the_branch_are_refused(self):
+        self.backlog()
+        self.branch()
+        self.git("branch", "-f", SOURCE, self.branch("further", SOURCE))
+        checkout = self.target.parent / "a"
+        self.git("worktree", "add", "-q", str(checkout), SOURCE)
+        self.git("bisect", "start", SOURCE, "main", cwd=checkout)
+        self.assertNotIn(f"[{SOURCE}]", self.git("worktree", "list"))
+        (checkout / "unsaved.txt").write_text("not committed\n")
+        self.assert_refused(str(checkout), "uncommitted")
+
+    def test_uncommitted_changes_at_a_path_holding_a_newline_are_refused(self):
+        self.backlog()
+        self.branch()
+        checkout = self.target.parent / "two\n\nlines"
+        self.git("worktree", "add", "-q", str(checkout), SOURCE)
+        (checkout / "unsaved.txt").write_text("not committed\n")
+        self.assert_refused(str(checkout), "uncommitted")
 
     def test_changes_git_is_configured_to_hide_in_a_submodule_are_refused(self):
         self.backlog()
@@ -523,6 +599,16 @@ class TakeBranchTests(LoopFixture):
         self.git("push", "-q", "origin", f"main:refs/heads/{own}")
         self.assert_refused(own, "already exists on origin")
 
+    def test_the_tickets_own_branch_where_origin_pushes_is_refused(self):
+        own, _ = self.backlog()
+        self.branch()
+        pushed = self.target.parent / "pushed.git"
+        self.origin_pushes_to(str(pushed))
+        self.assert_refused("ls-remote of origin's push URL failed")
+        self.git("init", "-q", "--bare", str(pushed))
+        self.git("push", "-q", str(pushed), f"main:refs/heads/{own}")
+        self.assert_refused(own, "already exists on origin's push URL")
+
     def test_something_at_the_tickets_worktree_path_is_refused(self):
         _, worktree = self.backlog()
         self.branch()
@@ -530,18 +616,32 @@ class TakeBranchTests(LoopFixture):
         self.assert_refused(str(worktree), "already exists")
 
     def origin_pushes_to(self, address):
-        """A local `origin` that fetches for real and pushes to `address`."""
+        """A local `origin` that fetches for real and pushes to `address`, which
+        an https address answers as an empty repository and an ssh one as origin."""
         self.origin()
         self.git("config", "remote.origin.pushurl", address)
+        bindir = self.target.parent / "bin"
+        https = bindir / "git-remote-https"
+        if https.exists():
+            return
+        if not (bindir / "ssh").exists():
+            self.ssh()
+        https.write_text("#!/bin/sh\nwhile read -r command && test \"$command\"\n"
+                         "do test \"$command\" = list || echo fetch\necho\ndone\n")
+        https.chmod(0o755)
+        real = self.git("--exec-path").strip()
+        patcher = patch.dict(os.environ, {
+            "GIT_EXEC_PATH": str(bindir),
+            "PATH": f"{bindir}:{os.environ['PATH']}:{real}"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def github(self, answer, origin="https://github.com/example/repo",
                host="github.com"):
         """A `gh` on PATH, logged in to git.corp.example, that runs `answer`
         with the query's variables in $asked when the query is for `host`."""
         self.origin_pushes_to(origin)
-        bindir = self.target.parent / "bin"
-        bindir.mkdir(exist_ok=True)
-        gh = bindir / "gh"
+        gh = self.target.parent / "bin" / "gh"
         gh.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
                       "if sys.argv[1] == 'auth':\n"
                       "    sys.exit('GH_ENTERPRISE_TOKEN' not in os.environ"
@@ -549,9 +649,7 @@ class TakeBranchTests(LoopFixture):
                       f"assert {host!r} in sys.argv, sys.argv\n"
                       "asked = json.load(sys.stdin)['variables']\n" + answer)
         gh.chmod(0o755)
-        patcher = patch.dict(os.environ, {
-            "PATH": f"{bindir}:{os.environ['PATH']}",
-            "GH_ENTERPRISE_TOKEN": "dummy"})
+        patcher = patch.dict(os.environ, {"GH_ENTERPRISE_TOKEN": "dummy"})
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -582,23 +680,29 @@ class TakeBranchTests(LoopFixture):
     def test_the_head_of_an_enterprise_pull_request_is_refused(self):
         self.backlog()
         self.branch()
+        named = patch.dict(os.environ, {"GH_HOST": "named.example"})
+        named.start()
+        self.addCleanup(named.stop)
         for host, origin in (
                 ("git.corp.example", "ssh://git@git.corp.example:2222/example/repo"),
                 ("acme.ghe.com", "acme@acme.ghe.com:example/repo.git"),
                 ("named.example", "https://named.example:8443/example/repo.git")):
-            with self.subTest(origin=origin), \
-                    patch.dict(os.environ, {"GH_HOST": "named.example"}):
+            with self.subTest(origin=origin):
                 url = f"https://{host}/example/repo/pull/7"
                 self.pulls(head=[{"url": url}], host=host, origin=origin)
                 self.assert_refused(SOURCE, url)
 
     def ssh(self, **hostnames):
-        """An `ssh` on PATH whose configuration names these hosts' HostName."""
+        """An `ssh` on PATH whose configuration names these hosts' HostName, and
+        through which every host serves `origin`."""
         bindir = self.target.parent / "bin"
         bindir.mkdir(exist_ok=True)
         ssh = bindir / "ssh"
-        ssh.write_text(f"#!{sys.executable}\nimport sys\n"
-                       "assert sys.argv[1] == '-G', sys.argv\n"
+        origin = str(self.target.parent / "origin.git")
+        ssh.write_text(f"#!{sys.executable}\nimport os, sys\n"
+                       "if sys.argv[1] != '-G':\n"
+                       "    os.execvp('git-upload-pack',"
+                       f" ['git-upload-pack', {origin!r}])\n"
                        "host = sys.argv[-1].rpartition('@')[2]\n"
                        f"print('user git\\nhostname', {hostnames!r}[host])\n")
         ssh.chmod(0o755)
@@ -629,11 +733,7 @@ class TakeBranchTests(LoopFixture):
                     "print(json.dumps({'data': {'repository': {'ref':"
                     " {'associatedPullRequests': {'nodes': pulls}}}}}))\n",
                     origin="https://github.com/fork/repo.git")
-        origin, other = (self.target.parent / name
-                         for name in ("origin.git", "another.git"))
-        ssh = self.target.parent / "bin" / "ssh"
-        ssh.write_text(f"#!/bin/sh\nexec git-upload-pack '{origin}'\n")
-        ssh.chmod(0o755)
+        other = self.target.parent / "another.git"
         self.git("config", "remote.origin.url", "git@github.com:example/repo.git")
         self.git("init", "-q", "--bare", str(other))
         self.git("remote", "add", "origin", "https://gitlab.com/another/repo",
@@ -649,21 +749,54 @@ class TakeBranchTests(LoopFixture):
                     self.assertIn(url, said)
                     self.assertEqual(self.everything(), before)
 
+    def test_the_repository_and_name_the_branch_is_published_as_are_asked(self):
+        self.backlog()
+        self.branch()
+        fork = "https://github.com/someone/repo"
+        url = "https://github.com/example/repo/pull/7"
+        self.git("remote", "add", "fork", fork)
+        settings = {"remote": f"branch.{SOURCE}.remote",
+                    "merge": f"branch.{SOURCE}.merge",
+                    "pushRemote": f"branch.{SOURCE}.pushRemote"}
+        for name, configured, tracked in (
+                ("renamed", {"remote": "fork", "merge": "refs/heads/renamed"}, False),
+                ("renamed", {"remote": fork, "merge": "refs/heads/renamed"}, False),
+                (SOURCE, {"pushRemote": "fork"}, False),
+                (SOURCE, {}, True)):
+            self.github(f"mine = (asked['owner'], asked['ref']) =="
+                        f" ('someone', 'refs/heads/{name}')\n"
+                        f"pulls = [{{'url': {url!r}}}] if mine else []\n"
+                        "print(json.dumps({'data': {'repository': {'ref':"
+                        " {'associatedPullRequests': {'nodes': pulls}}}}}))\n")
+            with self.subTest(name=name, configured=configured, tracked=tracked):
+                for key, value in configured.items():
+                    self.git("config", settings[key], value)
+                tracking = f"refs/remotes/fork/{SOURCE}"
+                if tracked:
+                    self.git("update-ref", tracking, SOURCE)
+                self.assert_refused(url)
+                for key in configured:
+                    self.git("config", "--unset", settings[key])
+
     def test_without_gh_each_host_is_sent_only_its_own_token(self):
         self.backlog()
         self.branch()
         url, sent = "https://git.corp.example/example/repo/pull/7", []
 
         def answer(_, request, *args, **kwargs):
-            sent.append((request.host, request.get_header("Authorization")))
+            sent.append((request.full_url,
+                         request.get_header("Authorization")))
             return io.BytesIO(json.dumps({"data": {"repository": {"ref": {
                 "associatedPullRequests": {"nodes": [{"url": url}]}}}}}).encode())
         tokens = {"GH_TOKEN": "cloud", "GH_ENTERPRISE_TOKEN": "server",
                   "GH_HOST": "git.corp.example"}
         for host, environ, expected, said in (
                 ("git.corp.example", tokens,
-                 [("git.corp.example", "Bearer server")], url),
-                ("github.com", tokens, [("api.github.com", "Bearer cloud")], url),
+                 [("https://git.corp.example/api/graphql", "Bearer server")], url),
+                ("github.com", tokens,
+                 [("https://api.github.com/graphql", "Bearer cloud")], url),
+                ("acme.ghe.com", tokens,
+                 [("https://api.acme.ghe.com/graphql", "Bearer cloud")], url),
                 ("git.corp.example", tokens | {"GH_ENTERPRISE_TOKEN": ""}, [],
                  "GH_ENTERPRISE_TOKEN")):
             sent.clear()
@@ -716,11 +849,45 @@ class TakeBranchTests(LoopFixture):
         self.assert_refused("GitHub answered", "unreadably")
         self.github("", origin="https://github.com/example")
         self.assert_refused("cannot read the GitHub repository")
-        self.github("", origin="https://github.corp.example/example/repo.git")
-        self.assert_refused("github.corp.example", "GH_HOST")
         self.ssh()
         self.github("", origin="git@work:example/repo.git")
         self.assert_refused("work", "ssh -G")
+
+    def probed(self, answer):
+        """The requests sent when an unknown origin host gives `answer`."""
+        sent = []
+
+        def reply(_, request, *args, **kwargs):
+            sent.append(request)
+            raise answer
+        return sent, patch("urllib.request.OpenerDirector.open", reply)
+
+    def test_an_unknown_host_that_may_be_github_enterprise_is_refused(self):
+        self.backlog()
+        self.branch()
+        self.github("sys.exit('asked')\n",
+                    origin="ssh://git@code.corp.example:2222/example/repo.git")
+        self.ssh(**{"code.corp.example": "code.corp.example"})
+        meta = "https://code.corp.example/api/v3/meta"
+        for answer in (URLError("no route"),
+                       HTTPError(meta, 401, "", {}, None),
+                       HTTPError(meta, 302, "", {"Location": "/login"}, None),
+                       HTTPError(meta, 404, "", {"X-GitHub-Request-Id": "1"}, None)):
+            sent, patched = self.probed(answer)
+            with self.subTest(answer=answer), patched:
+                self.assert_refused("code.corp.example", "GH_HOST")
+                self.assertEqual(sent, [meta])
+
+    def test_an_unknown_host_without_githubs_api_is_taken(self):
+        self.backlog()
+        self.branch()
+        self.github("sys.exit('asked')\n",
+                    origin="https://code.corp.example:8443/example/repo.git")
+        meta = "https://code.corp.example:8443/api/v3/meta"
+        sent, patched = self.probed(HTTPError(meta, 404, "", {}, None))
+        with patched:
+            code, said = self.take()
+        self.assertEqual((code, sent), (0, [meta]), said)
 
     def test_a_refused_move_removes_the_branch_the_worktree_and_the_note(self):
         own, worktree = self.backlog(INVALID_BODY)

@@ -84,9 +84,10 @@ def _located(args):
         or args.automation_show is not None))
 
 
-def _legacy_cli(argv):
+def _legacy_cli(argv, recorded=None):
     parser, modes = build_parser()
     args = parser.parse_args(argv)
+    args.recorded = [] if recorded is None else recorded
     eager_import()
     _file_ticket_only(parser, args)
     check_story_arguments(parser, args)

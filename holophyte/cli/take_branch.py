@@ -1,6 +1,8 @@
 import contextlib
 import dataclasses
+import functools
 import getpass
+import http.client
 import os
 import re
 import shlex
@@ -9,6 +11,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import store
@@ -18,7 +22,6 @@ from holophyte.board.provider import board_for
 from holophyte.cli.operator import (
     NO_HOOKS,
     _git,
-    _operator_store,
     _origin_tip,
     _step,
     _StepFailed,
@@ -28,6 +31,7 @@ from holophyte.cli.operator import (
 from holophyte.config.project import adopt_legacy_state, pending_adoption
 from holophyte.loop.claim import claimed_run
 from holophyte.loop.gates import InfraFailure
+from holophyte.loop.runs import open_store
 from holophyte.pr import github
 from store import steer_notes
 
@@ -49,32 +53,32 @@ query($owner: String!, $name: String!, $ref: String!) {
   }
 }"""
 ENTERPRISE_TOKENS = ("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+OTHER_FORGES = ("gitlab.com", "bitbucket.org", "codeberg.org", "git.sr.ht")
+FORGE_SCHEMES = ("ssh", "git+ssh", "ssh+git", "https", "http", "git")
+NO_SUCH_API = (404, 410)
+REBASED_HEADS = ("rebase-merge/head-name", "rebase-merge/update-refs",
+                 "rebase-apply/head-name")
 SKIP_WORKTREE = ("S", "s")
 SUBMODULE = "160000"
 PATHS = "surrogateescape"
 
 
 def take_branch(target, identifier, branch, note):
-    conn = _operator_store(target)
-    try:
+    with _preflight_store(target) as (conn, rehearsing):
         team = board_for(target).team
         ticket_id = _ticket(target, conn, identifier, team)
-
-        def release(text, keep):
-            with store.transaction(conn):
-                steer_notes.steer(conn, ticket_id, text, getpass.getuser(),
-                                  hint=True)
-                moved = store.board.move_ticket(conn, project_id, identifier,
-                                                "ready", revision)
-                status = store.read.ticket_by_id(conn, ticket_id).status
-                if status not in ("ready", "blocked_on_deps"):
-                    raise _StepFailed(f"the ticket is {status}, which no claim"
-                                      " takes")
-                keep()
-            return moved
-
         try:
             project_id, title, revision = _waiting(conn, ticket_id, team)
+            ready = functools.partial(_ready, ticket_id, project_id, identifier,
+                                      revision)
+
+            def release(text, keep):
+                moved = ready(conn, text, keep)
+                if rehearsing:
+                    with contextlib.closing(open_store(target)) as migrated:
+                        moved = ready(migrated, text, lambda: None)
+                return moved
+
             own = claimed_run(target, {"id": identifier, "title": title,
                                        "budget_min": 0})
             own = dataclasses.replace(own, wt=own.wt.absolute())
@@ -88,17 +92,48 @@ def take_branch(target, identifier, branch, note):
                 text = (f"The work starts from branch {branch} at commit {sha}:"
                         " its commits are already on your branch. Continue from"
                         f" them.\n\n{note.strip()}")
-                moved = _place(target.path, identifier, own, sha, start, scratch,
-                               lambda keep: release(text, keep))
+                moved, recorded = _place(target.path, identifier, own, sha, start,
+                                         scratch,
+                                         lambda keep: release(text, keep))
         except REFUSALS as refused:
             raise SystemExit(f"[holo2] {identifier}: {_reason(refused)};"
                              " nothing changed") from None
         print(f"[holo2] {identifier} takes {branch} at {sha[:12]}: {own.branch}"
               f" is checked out there in {own.wt}; moved {identifier} to ready"
               f" (revision {moved}); {branch} is kept as it was")
-    finally:
-        conn.close()
     _adopt(target, identifier)
+    return recorded
+
+
+@contextlib.contextmanager
+def _preflight_store(target):
+    path = target.store_path
+    if not path.exists():
+        raise SystemExit(f"[holo2] no store at {path}")
+    with tempfile.TemporaryDirectory(prefix="holophyte-take-") as scratch:
+        try:
+            conn, rehearsing = store.open(str(path), migrate=False), False
+        except store.SchemaOlder:
+            copy = Path(scratch, "store.db")
+            with contextlib.closing(sqlite3.connect(path)) as older, \
+                    contextlib.closing(sqlite3.connect(copy)) as held:
+                older.backup(held)
+            conn, rehearsing = store.open(str(copy)), True
+        with contextlib.closing(conn):
+            yield conn, rehearsing
+
+
+def _ready(ticket_id, project_id, identifier, revision, conn, text, keep):
+    with store.transaction(conn):
+        steered = steer_notes.steer(conn, ticket_id, text, getpass.getuser(),
+                                    hint=True)
+        moved = store.board.move_ticket(conn, project_id, identifier, "ready",
+                                        revision)
+        status = store.read.ticket_by_id(conn, ticket_id).status
+        if status not in ("ready", "blocked_on_deps"):
+            raise _StepFailed(f"the ticket is {status}, which no claim takes")
+        keep()
+    return moved, steered.intervention_id
 
 
 def _adopt(target, identifier):
@@ -165,28 +200,53 @@ def _waiting(conn, ticket_id, board_team):
 
 
 def _open_pull(target, branch):
-    addresses = [address for which in ((), ("--push", "--all"))
-                 for address in _git(target.path, "remote", "get-url", *which,
-                                     "origin").stdout.splitlines()]
-    for address in dict.fromkeys(addresses):
+    asked = dict.fromkeys(
+        (address, head) for remote, head in _published(target.path, branch)
+        for address in _addresses(target.path, remote))
+    for address, head in asked:
         repository = _github_repository(target, address)
-        pull = repository and _pull_headed_by(target, repository, branch)
+        pull = repository and _pull_headed_by(target, repository, head)
         if pull:
             return pull
     return None
 
 
-def _pull_headed_by(target, repository, branch):
+def _published(repo, branch):
+    head = f"refs/heads/{branch}"
+    yield "origin", head
+    for remote in _git(repo, "remote").stdout.splitlines():
+        if _local_tip(repo, f"refs/remotes/{remote}/{branch}"):
+            yield remote, head
+    pushed = _git(repo, "for-each-ref",
+                  "--format=%(push:remotename)%0a%(push:remoteref)", head)
+    remote, ref = (pushed.stdout.splitlines() + ["", ""])[:2]
+    if remote not in ("", "."):
+        yield remote, ref or head
+    remote, ref = (_git(repo, "config", f"branch.{branch}.{key}").stdout.strip()
+                   for key in ("remote", "merge"))
+    if ref and remote not in ("", ".") \
+            and (remote, ref) != ("origin", "refs/heads/main"):
+        yield remote, ref
+
+
+def _addresses(repo, remote):
+    return [address for which in ((), ("--push", "--all"))
+            for address in _git(repo, "remote", "get-url", *which, remote
+                                ).stdout.splitlines()] \
+        or _git(repo, "ls-remote", "--get-url", "--", remote).stdout.splitlines()
+
+
+def _pull_headed_by(target, repository, head):
     variables = {"owner": repository.owner, "name": repository.name,
-                 "ref": f"refs/heads/{branch}"}
+                 "ref": head}
     ask = github.graphql if shutil.which(github.GH) else _graphql_with_token
     data = ask(target, repository, HEAD_PULLS_QUERY, variables)
     try:
-        head = data["repository"]["ref"]
-        pulls = head["associatedPullRequests"]["nodes"] if head else []
+        ref = data["repository"]["ref"]
+        pulls = ref["associatedPullRequests"]["nodes"] if ref else []
         return pulls[0]["url"] if pulls else None
     except (KeyError, TypeError):
-        raise InfraFailure(f"GitHub answered the open pull requests of {branch}"
+        raise InfraFailure(f"GitHub answered the open pull requests of {head}"
                            " unreadably") from None
 
 
@@ -210,22 +270,50 @@ def _graphql_with_token(_target, repository, query, variables):
 def _github_repository(target, address):
     url = REMOTE_ADDRESS.match(
         SCP_ADDRESS.sub(r"ssh://\g<login>\g<host>/\g<path>", address))
-    if url is None:
+    if url is None or url["scheme"] not in FORGE_SCHEMES:
         return None
+    owner, _, name = url["path"].strip("/").removesuffix(".git").partition("/")
+    readable = owner and name and "/" not in name
     for named in _hosts(target, url):
         host = named.lower().rstrip(".")
         host = "github.com" if host == "ssh.github.com" else host
         if _is_github(target, host):
             break
     else:
-        if "github" in host:
-            raise InfraFailure(f"cannot tell whether origin's host {host} is"
-                               " GitHub: set GH_HOST to it or log `gh` in to it")
+        if readable:
+            _require_other_forge(url, host)
         return None
-    owner, _, name = url["path"].strip("/").removesuffix(".git").partition("/")
-    if not owner or not name or "/" in name:
-        raise InfraFailure("cannot read the GitHub repository off origin's URL")
+    if not readable:
+        raise InfraFailure("cannot read the GitHub repository off a remote's URL")
     return github.PullRequest(host=host, owner=owner, name=name, number=0, url="")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_):
+        return None
+
+
+def _require_other_forge(url, host):
+    if host.endswith(tuple(f".{forge}" for forge in OTHER_FORGES)) \
+            or host in OTHER_FORGES:
+        return
+    web = url["scheme"] in ("http", "https")
+    root = f"{url['scheme']}://{host}" if web else f"https://{host}"
+    port = f":{url['port']}" if web and url["port"] else ""
+    other = False
+    try:
+        urllib.request.build_opener(_NoRedirect).open(
+            f"{root}{port}/api/v3/meta", timeout=github.PR_TIMEOUT).close()
+    except urllib.error.HTTPError as answer:
+        other = answer.code in NO_SUCH_API and not any(
+            name.lower().startswith("x-github-") for name in answer.headers)
+        answer.close()
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    if not other:
+        raise InfraFailure(f"cannot rule out that {host} is a GitHub Enterprise"
+                           " Server, so its pull requests are unread: log `gh` in"
+                           " to it or set GH_HOST to it")
 
 
 def _hosts(target, url):
@@ -250,7 +338,7 @@ def _ssh_hostname(target, url):
     except (OSError, subprocess.TimeoutExpired):
         named = None
     if named is None or answer.returncode != 0:
-        raise InfraFailure(f"cannot tell whether origin's SSH host {url['host']}"
+        raise InfraFailure(f"cannot tell whether the SSH host {url['host']}"
                            " is GitHub: `ssh -G` did not name its HostName")
     return named[1]
 
@@ -298,9 +386,16 @@ def _require_free(repo, own):
         raise _StepFailed(f"its own branch {own.branch} already exists")
     if os.path.lexists(own.wt):
         raise _StepFailed(f"its worktree path {own.wt} already exists")
-    if _has_origin(repo) and _origin_tip(repo, "origin", head):
-        raise _StepFailed(f"its own branch {own.branch} already exists on"
-                          " origin")
+    if not _has_origin(repo):
+        return
+    fetched = _git(repo, "remote", "get-url", "origin").stdout.splitlines()
+    pushed = _git(repo, "remote", "get-url", "--push", "--all", "origin"
+                  ).stdout.splitlines()
+    for remote, label in [("origin", "origin"), *(
+            (url, "origin's push URL") for url in pushed if url not in fetched)]:
+        if _origin_tip(repo, remote, head, label):
+            raise _StepFailed(f"its own branch {own.branch} already exists on"
+                              f" {label}")
 
 
 def _source_commit(repo, branch, scratch):
@@ -356,14 +451,36 @@ def _fetch(repo, heads, scratch):
 
 
 def _require_committed(repo, branch):
-    listed = _git(repo, "worktree", "list", "--porcelain").stdout
-    for first, *state in map(str.splitlines, listed.strip().split("\n\n")):
+    listed = _read(repo, "worktree", "list", "--porcelain", "-z", errors=PATHS)
+    for first, *state in (record.split("\0") for record in
+                          listed.removesuffix("\0\0").split("\0\0")):
         worktree = Path(first.removeprefix("worktree "))
-        if f"branch refs/heads/{branch}" not in state or not worktree.is_dir():
+        if not worktree.is_dir():
             continue
-        if _uncommitted(worktree):
+        held = f"branch refs/heads/{branch}" in state
+        if not held and not any(line.startswith("prunable") for line in state):
+            git_dir = Path(_read(worktree, "rev-parse", "--absolute-git-dir",
+                                 errors=PATHS).removesuffix("\n"))
+            _require_no_rebase(git_dir, worktree, branch)
+            held = branch in _lines(git_dir / "BISECT_START")
+        if held and _uncommitted(worktree):
             raise _StepFailed(f"the worktree {worktree} holds uncommitted"
                               f" changes on {branch}")
+
+
+def _require_no_rebase(git_dir, worktree, branch):
+    for name in REBASED_HEADS:
+        if f"refs/heads/{branch}" in _lines(git_dir / name):
+            raise _StepFailed(f"the worktree {worktree} holds an unfinished rebase"
+                              f" of {branch}, with uncommitted changes or commits"
+                              " not on it: finish or abort it there")
+
+
+def _lines(path):
+    try:
+        return path.read_text(errors=PATHS).splitlines()
+    except FileNotFoundError:
+        return []
 
 
 def _uncommitted(worktree):
