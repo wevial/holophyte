@@ -1,6 +1,7 @@
 import { useContext, useEffect, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
+import { z } from "zod";
 import { fileTicket } from "../../lib/boardWrites";
 import { formatClock } from "../../lib/format";
 import { projectName } from "../../lib/derive";
@@ -20,6 +21,32 @@ import { CRUMB_LINK, FORM_CARD, GHOST, SAVE_CARD } from "./runShared";
 const FIELDS = ["title", "summary", "what", "why", "how", "inScope", "outOfScope", "verify", "notes"] as const;
 type TextField = typeof FIELDS[number];
 
+const enteredSchema = z.object({
+  values: z.record(z.enum(FIELDS), z.string()),
+  criteria: z.array(z.string()),
+  estimate: z.string(),
+  dependsOn: z.array(z.string()),
+  dependency: z.string(),
+  uiChange: z.string().nullable(),
+  blastRadius: z.string().nullable(),
+  mockupLink: z.string(),
+  mockupBoards: z.string(),
+  approved: z.string(),
+  approvedEntered: z.boolean(),
+  approvedNote: z.string(),
+  evidence: z.array(z.object({ file: z.string(), state: z.string() })),
+});
+type Entered = z.infer<typeof enteredSchema>;
+
+/** A checksum of a draft's stored values. The boxes differ by browser in what
+ *  they let be entered, so values are trusted for being the ones Save draft
+ *  wrote, not for how they look. */
+function sealOf(entered: Entered) {
+  let seal = 5381;
+  for (const unit of JSON.stringify(entered).split("")) seal = Math.imul(seal, 33) ^ unit.charCodeAt(0);
+  return seal >>> 0;
+}
+
 const emptyValues = () => Object.fromEntries(FIELDS.map(field => [field, ""])) as Record<TextField, string>;
 const draftKey = (project: string) => `holo.newTicket.${project}`;
 const today = () => new Date().toISOString().slice(0, 10);
@@ -36,13 +63,14 @@ function readDraft(project: string) {
     if (!draft || typeof draft.body !== "string" || typeof draft.savedAt !== "number" ||
       !Number.isFinite(new Date(draft.savedAt).getTime()) ||
       !(draft.priority === null || (Number.isInteger(draft.priority) && draft.priority >= 0 && draft.priority <= 4))) return null;
-    return { ...draftOf(draft.body), priority: draft.priority as number | null, savedAt: draft.savedAt as number | null };
+    const entered = enteredSchema.safeParse(draft.entered);
+    return { entered: entered.success && sealOf(draft.entered) === draft.seal ? entered.data : enteredIn(draft.body), priority: draft.priority as number | null, savedAt: draft.savedAt as number | null };
   } catch {
     return null;
   }
 }
 
-function draftOf(body: string) {
+function enteredIn(body: string): Entered {
   const form = parseBody(body);
   const values = emptyValues();
   for (const field of FIELDS) {
@@ -54,12 +82,29 @@ function draftOf(body: string) {
   const proseSections = proseStart < 0 ? [] : form.sections.slice(proseStart, proseEnd < 0 ? undefined : proseEnd);
   const prose = proseSections.map((section, index) => (index ? section.heading : "") + section.text).join("");
   restoreProse(prose, values);
-  return { form, values };
+  const criteria = fieldOf(form, "criteria");
+  const approval = /^Approved (\d{4}-\d{2}-\d{2}):[ \t]*(.*)$/.exec(fieldOf(form, "mockupApproval"));
+  const approved = fieldOf(form, "mockupApproved") || approval?.[1];
+  return {
+    values,
+    criteria: criteria.length ? criteria : [""],
+    estimate: String(fieldOf(form, "estimate") ?? 25),
+    dependsOn: fieldOf(form, "dependsOn"),
+    dependency: "",
+    uiChange: fieldOf(form, "uiChange"),
+    blastRadius: fieldOf(form, "blastRadius"),
+    mockupLink: fieldOf(form, "mockupLink"),
+    mockupBoards: fieldOf(form, "mockupImages").map(image => image.replace(/^!\[[^\]]*\]\((.*)\)$/, "$1")).join("\n"),
+    approved: approved || today(),
+    approvedEntered: !!approved,
+    approvedNote: fieldOf(form, "mockupNote") || approval?.[2] || "",
+    evidence: fieldOf(form, "evidence"),
+  };
 }
 
 function handedDraft(body: string) {
   try {
-    return { ...draftOf(body), priority: 2, savedAt: null };
+    return { entered: enteredIn(body), priority: 2, savedAt: null };
   } catch {
     return null;
   }
@@ -109,10 +154,12 @@ export function NewTicket() {
   const [mockupLink, setMockupLink] = useState("");
   const [mockupBoards, setMockupBoards] = useState("");
   const [approved, setApproved] = useState(today);
+  const [approvedEntered, setApprovedEntered] = useState(false);
   const [approvedNote, setApprovedNote] = useState("");
   const [evidence, setEvidence] = useState<Evidence[]>([]);
   const [criteria, setCriteria] = useState([""]);
   const [estimateDraft, setEstimateDraft] = useState("25");
+  const [estimateTyped, setEstimateTyped] = useState<string | null>(null);
   const estimate = clampEstimate(Number(estimateDraft) || 25);
   const dependsOn = fieldOf(template, "dependsOn");
   const uiChange = fieldOf(template, "uiChange");
@@ -121,20 +168,21 @@ export function NewTicket() {
   const [values, setValues] = useState(emptyValues);
   const [restoredAt, setRestoredAt] = useState<number | null>(null);
   const restore = (draft: ReturnType<typeof readDraft>) => {
-    const form = draft?.form ?? newForm();
-    setTemplate(withField(withField(withField(newForm(), "dependsOn", fieldOf(form, "dependsOn")), "uiChange", fieldOf(form, "uiChange")), "blastRadius", fieldOf(form, "blastRadius")));
-    setValues(draft?.values ?? emptyValues());
+    const entered = draft?.entered ?? enteredIn("");
+    setTemplate(withField(withField(withField(newForm(), "dependsOn", entered.dependsOn), "uiChange", entered.uiChange), "blastRadius", entered.blastRadius));
+    setValues(entered.values);
     setPriority(draft ? draft.priority : 2);
     setRestoredAt(draft?.savedAt ?? null);
-    setDependency("");
-    setCriteria(fieldOf(form, "criteria").length ? fieldOf(form, "criteria") : [""]);
-    setEstimateDraft(String(fieldOf(form, "estimate") ?? 25));
-    setMockupLink(fieldOf(form, "mockupLink"));
-    setMockupBoards(fieldOf(form, "mockupImages").map(image => image.replace(/^!\[[^\]]*\]\((.*)\)$/, "$1")).join("\n"));
-    const approval = /^Approved (\d{4}-\d{2}-\d{2}):[ \t]*(.*)$/.exec(fieldOf(form, "mockupApproval"));
-    setApproved(fieldOf(form, "mockupApproved") || approval?.[1] || today());
-    setApprovedNote(fieldOf(form, "mockupNote") || approval?.[2] || "");
-    setEvidence(fieldOf(form, "evidence"));
+    setDependency(entered.dependency);
+    setCriteria(entered.criteria);
+    setEstimateDraft(entered.estimate);
+    setEstimateTyped(entered.estimate);
+    setMockupLink(entered.mockupLink);
+    setMockupBoards(entered.mockupBoards);
+    setApproved(entered.uiChange === "major" || entered.approvedEntered ? entered.approved : today());
+    setApprovedEntered(entered.approvedEntered);
+    setApprovedNote(entered.approvedNote);
+    setEvidence(entered.evidence);
   };
   const handed = useLocation({ select: location => location.state.draft });
   const [storedApart, setStoredApart] = useState(false);
@@ -177,14 +225,24 @@ export function NewTicket() {
     </Field>;
   };
   const save = () => {
+    const entered: Entered = {
+      values, criteria, estimate: estimateTyped ?? estimateDraft, dependsOn, dependency, uiChange, blastRadius,
+      mockupLink, mockupBoards, approved, approvedEntered, approvedNote, evidence,
+    };
     try {
-      localStorage.setItem(draftKey(project), JSON.stringify({ body, priority, savedAt: Date.now() }));
+      localStorage.setItem(draftKey(project), JSON.stringify({ body, entered, seal: sealOf(entered), priority, savedAt: Date.now() }));
       setStoredApart(false);
       if (handed != null) void navigate({ to: "/tickets/$project/new", params: { project }, search: {}, replace: true });
       toast("Draft kept in this browser.");
     } catch {
       toast("This browser keeps no drafts.");
     }
+  };
+  /** Leaving the box sets it to the estimate it already stands for, which
+   *  keeps what was typed; a step sets another and replaces it. */
+  const draftEstimate = (next: string) => {
+    setEstimateDraft(next);
+    if (Number(next) !== estimate) setEstimateTyped(null);
   };
   const startOver = () => {
     clearDraft(project);
@@ -245,7 +303,9 @@ export function NewTicket() {
               <CriteriaField criteria={criteria} onChange={setCriteria} marks={checked} />
               {input("verify", "Verify commands", "The implementer runs these before review; a red one fails the run.")}
               <div className="flex flex-wrap gap-6">
-                <EstimateField draft={estimateDraft} onDraft={setEstimateDraft} estimate={estimate} marks={checked} />
+                <div onChange={event => setEstimateTyped((event.target as HTMLInputElement).value)}>
+                  <EstimateField draft={estimateDraft} onDraft={draftEstimate} estimate={estimate} marks={checked} />
+                </div>
                 <PriorityField priority={priority} onChange={setPriority} />
                 <DependsField dependsOn={dependsOn} onChange={next => setTemplate(previous => withField(previous, "dependsOn", next))} dependency={dependency} onDependency={setDependency} cards={cards} marks={checked} />
               </div>
@@ -260,7 +320,7 @@ export function NewTicket() {
                   </Field>
                   <div className="grid gap-5 min-[720px]:grid-cols-[200px_minmax(0,1fr)]">
                     <Field label="Approved on" messages={messagesOf("Approved on")}>
-                      <input id="new-Approved on" type="date" {...marks("Approved on", `${TICKET_INPUT} font-mono`)} value={approved} onChange={event => setApproved(event.target.value)} />
+                      <input id="new-Approved on" type="date" {...marks("Approved on", `${TICKET_INPUT} font-mono`)} value={approved} onChange={event => { setApproved(event.target.value); setApprovedEntered(true); }} />
                     </Field>
                     <Field label="What was approved" messages={messagesOf("What was approved")}>
                       <input id="new-What was approved" {...marks("What was approved", `${TICKET_INPUT} font-sans`)} value={approvedNote} onChange={event => setApprovedNote(event.target.value)} />
