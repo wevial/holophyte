@@ -57,6 +57,8 @@ def run_write(args, resolve):
             code, message = exit_parts(call(args, target))
     except SystemExit as stop:
         code, message = exit_parts(stop.code)
+        if hasattr(stop, "recorded"):
+            args.recorded = stop.recorded
     lines = [line.removeprefix(PREFIX) for line in out.getvalue().splitlines()
              if line.strip()]
     lines += [message.removeprefix(PREFIX)] if message else []

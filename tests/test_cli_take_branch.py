@@ -1,7 +1,7 @@
 """`--take-branch KEY BRANCH --note TEXT` seats an existing branch's commits
 where the ticket's next claim continues them, and a refusal changes nothing.
 The command line runs on a real repository, a real store and a real local
-`origin`; only GitHub and the agents' turns are scripted.
+`origin`; only GitHub, behind a scripted `gh`, and the agents' turns are fakes.
 
 Run: python3 -m unittest discover -s tests -p 'test_cli_take_branch.py' -v
 """
@@ -25,6 +25,7 @@ from loop_fixture import INVALID_BODY, VALID_BODY, LoopFixture  # noqa: E402
 
 import holophyte.cli.entry  # noqa: E402
 import holophyte.cli.operator  # noqa: E402
+import holophyte.holo.cli  # noqa: E402
 import holophyte.loop.implement  # noqa: E402
 import holophyte.loop.review_round  # noqa: E402
 import holophyte.pr.github  # noqa: E402
@@ -39,6 +40,31 @@ from holophyte.review.freshness import park_stale  # noqa: E402
 NATIVE = '[board]\nkind = "native"\nkey = "NAT"\n'
 SOURCE = "spike/the-thing"
 NOTE = "Keep the parser; the error text is still wrong."
+PULL = "https://github.com/example/repo/pull/7"
+GITHUB = """
+given = sys.argv.index("--method")
+method, path = sys.argv[given + 1:given + 3]
+with open(held) as file:
+    github = json.load(file)
+sent = json.load(sys.stdin) if "--input" in sys.argv else None
+if method in ("POST", "PATCH") and path != "graphql":
+    reader = sqlite3.connect(f"file:{github['store']}?mode=ro", uri=True)
+    github["tickets"] += reader.execute("SELECT boardColumn, status FROM tickets")
+    with open(held, "w") as file:
+        json.dump(github, file)
+if path == "graphql":
+    found = sent["variables"]["branch"] == github["branch"]
+    nodes = [{"url": github["pull"]["html_url"]}] if found else []
+    print(json.dumps({"data": {"repository": {"pullRequests": {"nodes": nodes}}}}))
+elif method == github["refuses"]:
+    sys.exit("gh: Resource not accessible (HTTP 403)")
+elif method == "GET" and path == "repos/example/repo/pulls/7":
+    print(json.dumps(github["pull"]))
+else:
+    github["writes"].append([path, sent])
+    with open(held, "w") as file:
+        json.dump(github, file)
+"""
 
 
 class Started(Commit):
@@ -55,6 +81,7 @@ class TakeBranchTests(LoopFixture):
     def setUp(self):
         super().setUp()
         self.configure(NATIVE)
+        self.github_file = self.target.parent / "github.json"
         self.board = board_for(self.project)
         self.conn = open_store(self.project)
         self.addCleanup(self.conn.close)
@@ -88,14 +115,14 @@ class TakeBranchTests(LoopFixture):
     def tip(self, name):
         return self.git("rev-parse", f"refs/heads/{name}").strip()
 
-    def take(self, branch=SOURCE, project=None):
+    def take(self, branch=SOURCE, project=None, flags=()):
         """The command's exit, as the shell sees it, and what it printed."""
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 code = holophyte.cli.entry.cli(
                     [str(project or self.target), "--take-branch", "NAT-1", branch,
-                     "--note", NOTE]) or 0
+                     "--note", NOTE, *flags]) or 0
             except SystemExit as stopped:
                 code = stopped.code
         if isinstance(code, str):
@@ -103,15 +130,16 @@ class TakeBranchTests(LoopFixture):
         return code, out.getvalue() + err.getvalue()
 
     def everything(self):
-        """Every ref and worktree, the worktree directory and the store."""
+        """Every ref and worktree, the worktree directory, the store and GitHub."""
         held = sorted(self.worktrees.iterdir()) if self.worktrees.exists() else []
         return (self.git("for-each-ref"), self.git("worktree", "list"), held,
                 self.git("config", "--local", "--list"),
-                list(self.conn.iterdump()))
+                list(self.conn.iterdump()),
+                self.github_file.exists() and self.writes())
 
-    def assert_refused(self, *named, branch=SOURCE):
+    def assert_refused(self, *named, branch=SOURCE, flags=()):
         before = self.everything()
-        code, said = self.take(branch)
+        code, said = self.take(branch, flags=flags)
         self.assertEqual(code, 1, said)
         for text in named:
             self.assertIn(text, said)
@@ -120,6 +148,17 @@ class TakeBranchTests(LoopFixture):
     def ticket(self):
         return self.conn.execute(
             "SELECT boardColumn, status FROM tickets").fetchone()
+
+    def assert_taken(self, own, worktree, sha):
+        """NAT-1 is ready on its own branch at `sha`, with no upstream, and SOURCE
+        is kept there."""
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=worktree).strip(), sha)
+        self.assertEqual(self.git("symbolic-ref", "--short", "HEAD",
+                                  cwd=worktree).strip(), own)
+        self.assertEqual(self.git("for-each-ref", "--format=%(upstream)",
+                                  f"refs/heads/{own}").strip(), "")
+        self.assertEqual(self.ticket(), ("ready", "ready"))
+        self.assertEqual(self.tip(SOURCE), sha)
 
     def run_loop(self, *script):
         fake = FakeAgent(*script)
@@ -139,11 +178,7 @@ class TakeBranchTests(LoopFixture):
         code, said = self.take()
 
         self.assertEqual(code, 0, said)
-        self.assertEqual(self.git("rev-parse", "HEAD", cwd=worktree).strip(), sha)
-        self.assertEqual(self.git("symbolic-ref", "--short", "HEAD",
-                                  cwd=worktree).strip(), own)
-        self.assertEqual(self.ticket(), ("ready", "ready"))
-        self.assertEqual(self.tip(SOURCE), sha)
+        self.assert_taken(own, worktree, sha)
 
     def test_a_project_named_by_a_relative_path_is_readied_where_it_is_claimed(self):
         _, worktree = self.backlog()
@@ -343,14 +378,12 @@ class TakeBranchTests(LoopFixture):
         worktree.mkdir(parents=True)
         self.assert_refused(str(worktree), "already exists")
 
-    def github(self, answer):
-        """A `gh` on PATH that runs `answer` with the queried branch in $branch."""
+    def github(self, script):
+        """A `gh` on PATH that runs `script`."""
         bindir = self.target.parent / "bin"
         bindir.mkdir()
         gh = bindir / "gh"
-        gh.write_text(f"#!{sys.executable}\nimport json, sys\n"
-                      "branch = json.load(sys.stdin)['variables']['branch']\n"
-                      + answer)
+        gh.write_text(f"#!{sys.executable}\nimport json, sqlite3, sys\n{script}")
         gh.chmod(0o755)
         for patcher in (
                 patch.dict(os.environ, {"PATH": f"{bindir}:{os.environ['PATH']}"}),
@@ -359,15 +392,138 @@ class TakeBranchTests(LoopFixture):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def test_the_head_of_an_open_pull_request_is_refused(self):
+    def pull_request(self, sha, source="example/repo", branch=SOURCE, refuses=""):
+        """PULL open on `branch` at `sha`; GitHub refuses the `refuses` method."""
+        self.github_file.write_text(json.dumps({
+            "branch": branch, "refuses": refuses, "writes": [],
+            "store": str(self.project.store_path), "tickets": [],
+            "pull": {"html_url": PULL,
+                     "head": {"sha": sha,
+                              "repo": source and {"full_name": source}},
+                     "base": {"repo": {"full_name": "example/repo"}}}}))
+        self.github(f"held = {str(self.github_file)!r}\n{GITHUB}")
+
+    def writes(self):
+        """What GitHub was told to change, in order."""
+        return json.loads(self.github_file.read_text())["writes"]
+
+    def assert_ready_at_each_request(self, count):
+        """Another connection saw the ticket ready as each write arrived."""
+        self.assertEqual(json.loads(self.github_file.read_text())["tickets"],
+                         [["ready", "ready"]] * count)
+
+    def test_close_pr_readies_the_ticket_then_comments_and_closes(self):
+        own, worktree = self.backlog()
+        sha = self.branch()
+        self.pull_request(sha)
+
+        code, said = self.take(flags=["--close-pr"])
+
+        self.assertEqual(code, 0, said)
+        self.assert_taken(own, worktree, sha)
+        self.assert_ready_at_each_request(2)
+        (commented, comment), closed = self.writes()
+        self.assertEqual(commented, "repos/example/repo/issues/7/comments")
+        self.assertTrue(comment["body"].startswith(
+            "---- Comment by holophyte ----\n\n"), comment)
+        self.assertIn("NAT-1", comment["body"])
+        self.assertNotIn(NOTE, comment["body"])
+        self.assertEqual(closed, ["repos/example/repo/pulls/7",
+                                  {"state": "closed"}])
+
+    def test_an_open_pull_request_without_close_pr_is_refused(self):
+        self.backlog()
+        self.pull_request(self.branch())
+        self.assert_refused(SOURCE, PULL, "--close-pr")
+
+    def test_close_pr_refuses_a_pull_request_at_another_commit(self):
+        self.backlog()
+        sha = self.branch()
+        other = self.tip("main")
+        self.pull_request(other)
+        self.assert_refused(PULL, sha[:12], other[:12], flags=["--close-pr"])
+
+    def test_close_pr_refuses_a_pull_request_from_a_fork(self):
+        self.backlog()
+        self.pull_request(self.branch(), source="someone/repo")
+        self.assert_refused(PULL, "someone/repo", flags=["--close-pr"])
+
+    def test_close_pr_refuses_a_pull_request_whose_fork_is_gone(self):
+        self.backlog()
+        self.pull_request(self.branch(), source=None)
+        self.assert_refused(PULL, "a repository that is gone",
+                            flags=["--close-pr"])
+
+    def assert_ready_with_the_pull_request_left_open(self, step, refuses):
+        own, worktree = self.backlog()
+        sha = self.branch()
+        self.pull_request(sha, refuses=refuses)
+        code, said = self.take(flags=["--close-pr"])
+        self.assertEqual(code, 1, said)
+        self.assertIn(f"the {step} of {PULL} failed", said)
+        self.assertIn("HTTP 403", said)
+        self.assert_taken(own, worktree, sha)
+
+    def test_a_refused_comment_leaves_the_ticket_ready_and_closes_nothing(self):
+        self.assert_ready_with_the_pull_request_left_open("comment", "POST")
+        self.assert_ready_at_each_request(1)
+        self.assertEqual(self.writes(), [])
+
+    def test_a_refused_close_leaves_the_ticket_ready(self):
+        self.assert_ready_with_the_pull_request_left_open("close", "PATCH")
+        self.assert_ready_at_each_request(2)
+        self.assertEqual([path for path, _ in self.writes()],
+                         ["repos/example/repo/issues/7/comments"])
+
+    def holo_take(self):
+        """`holo take --close-pr --json`: its exit code and its one result."""
+        with contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()):
+            code = holophyte.holo.cli.main(
+                ["take", "NAT-1", SOURCE, NOTE, "--close-pr", "--json",
+                 "-p", str(self.target)])
+        return code, json.loads(out.getvalue())
+
+    def test_holo_json_cites_the_steer_row_a_refused_close_leaves(self):
+        self.backlog()
+        self.pull_request(self.branch(), refuses="PATCH")
+        code, result = self.holo_take()
+        (steer,) = self.conn.execute(
+            "SELECT id FROM interventions WHERE action = 'steer'").fetchone()
+        self.assertEqual((code, result["ok"], result["recorded"]),
+                         (1, False, steer))
+        self.assertIn(f"the close of {PULL} failed", result["detail"])
+        self.assertIn("HTTP 403", result["detail"])
+
+    def test_a_take_that_fails_leaves_the_pull_request_alone(self):
+        self.backlog(INVALID_BODY)
+        self.pull_request(self.branch())
+        self.assert_refused("placeholder", flags=["--close-pr"])
+
+    def test_close_pr_takes_a_branch_with_no_open_pull_request(self):
+        own, worktree = self.backlog()
+        sha = self.branch()
+        self.pull_request(sha, branch="another")
+        code, said = self.take(flags=["--close-pr"])
+        self.assertEqual(code, 0, said)
+        self.assert_taken(own, worktree, sha)
+        self.assertEqual(self.writes(), [])
+
+        first = Started("finish the thing")
+        fake, out = self.run_loop(first, APPROVE)
+
+        self.assertEqual(first.at, sha, out)
+        for text in (SOURCE, sha, NOTE):
+            self.assertIn(text, fake.turns[0].goal)
+
+    def test_take_branch_with_close_pr_refuses_pr_comment(self):
         self.backlog()
         self.branch()
-        url = "https://github.com/example/repo/pull/7"
-        nodes = json.dumps([{"url": url}])
-        self.github(f"nodes = {nodes} if branch == {SOURCE!r} else []\n"
-                    "print(json.dumps({'data': {'repository':"
-                    " {'pullRequests': {'nodes': nodes}}}}))\n")
-        self.assert_refused(SOURCE, url)
+        before = self.everything()
+        code, said = self.take(flags=["--close-pr", "--pr-comment", "Moved."])
+        self.assertEqual(code, 2, said)
+        self.assertIn("--pr-comment belongs to --abort", said)
+        self.assertEqual(self.everything(), before)
 
     def test_github_that_cannot_be_read_is_refused(self):
         self.backlog()

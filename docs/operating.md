@@ -102,8 +102,8 @@ under the factory's comment header. The abort note is never posted to
 GitHub. The branch and worktree are kept. A refused comment or close
 does not undo the abort: it is a `warning` run event and a printed line. The
 reconcile leaves the closed pull request alone, since the run is no longer
-parked on it. `--close-pr` without `--abort` is refused, as is
-`--pr-comment` without `--close-pr`. The `abort_close`
+parked on it. `--close-pr` without `--abort` or `--take-branch` is
+refused, as is `--pr-comment` without `--abort --close-pr`. The `abort_close`
 action is schema version 35 (KO-611).
 
 ## Requeue, re-point or send back a parked ticket
