@@ -17,7 +17,6 @@ from holophyte.board.projection import (
 from holophyte.config.config_tables import merge_config
 from holophyte.config.project import worktree_path
 from holophyte.host import ci_wake
-from holophyte.loop import pause_notice
 from holophyte.pr import github, merge_queue, pr_activity, pr_status
 from holophyte.revert.close import close_reverted
 from holophyte.review.findings import refresh_findings
@@ -225,7 +224,8 @@ def _reconcile_pull_requests(target, conn, project, provider,
             if issue is not None:
                 sent.add(issue)
         else:
-            _note_read(conn, ticket.runId, status)
+            store.record_pr_seen(conn, ticket.runId, _seen(status),
+                                 parked_only=True, facts_only=True)
         if low:
             return sent
     if failed_asked is None:
@@ -462,19 +462,6 @@ def _conflict_wake(conn, ticket, pull, status):
     return ("ci_wake", None) if woken else ("conflict_wake", summary)
 
 
-def _note_read(conn, run_id, status):
-    with store.transaction(conn):
-        if _parked_phase(conn, run_id) is None:
-            return
-        (seen_at,) = conn.execute("SELECT prSeenAt FROM runs WHERE id = ?",
-                                  (run_id,)).fetchone()
-        first = seen_at is None and status.updated_at is not None
-        store.record_pr_seen(conn, run_id, _seen(status), parked_only=True,
-                             facts_only=not first)
-        if first:
-            pr_activity.record_commits(conn, run_id, status)
-
-
 def _rebabysit(conn, ticket, pull, status, poll_ms, reason=None,
                kind="ci_wake", target=None):
     identifier, run_id = ticket.linearIdentifier, ticket.runId
@@ -485,20 +472,24 @@ def _rebabysit(conn, ticket, pull, status, poll_ms, reason=None,
     if row is None or status.updated_at is None:
         return None
     seen_at, seen_threads, parked_ms, issue = row
+    mark = _seen(status)
     if seen_at is None and reason is None:
-        _note_read(conn, run_id, status)
+        store.record_pr_seen(conn, run_id, mark, parked_only=True)
+        pr_activity.record_commits(conn, run_id, status)
         return None
     arrived = (pr_activity.arrived(conn, run_id, status, seen_at)
                if seen_at is not None else [])
     # Only new authored content wakes a park: a timestamp bump never pays a pass.
     if not arrived and reason is None:
-        _note_read(conn, run_id, status)
+        store.record_pr_seen(conn, run_id, mark, parked_only=True,
+                             facts_only=True)
         pr_activity.break_empty_wakes(conn, ticket)
         return None
     why = f"{pull.url} has new review activity" if arrived else reason
     waited_ms = int(time() * 1000) - (parked_ms or 0)
     if waited_ms < poll_ms and not (reason and ticket.parkKind == "route"):
-        _note_read(conn, run_id, status)
+        store.record_pr_seen(conn, run_id, mark, parked_only=True,
+                             facts_only=True)
         print(f"[holo2] {identifier}: {why}; the next babysit round waits"
               f" {-(-(poll_ms - waited_ms) // 1000)}s ([merge] pr_poll_sec)")
         return None
@@ -512,7 +503,7 @@ def _rebabysit(conn, ticket, pull, status, poll_ms, reason=None,
     requests = ci_wake.approval_requests(target, conn, run_id, pull)
     try:
         with store.transaction(conn):
-            store.record_pr_seen(conn, run_id, _seen(status))
+            store.record_pr_seen(conn, run_id, mark)
             pr_activity.record_commits(conn, run_id, status)
             if arrived:
                 store.record_event(conn, run_id, "pr_wake", json.dumps(arrived))
@@ -523,7 +514,6 @@ def _rebabysit(conn, ticket, pull, status, poll_ms, reason=None,
     except store.ApproveRefused as refused:
         print(f"[holo2] {identifier}: {why} but the ticket moved while GitHub"
               f" was asked ({refused}); left alone")
-        _note_read(conn, run_id, status)
         return None
     detail = (f" (updated {status.updated_at}, {threads} review threads)"
               if arrived else "")
@@ -690,7 +680,6 @@ def _land_github_merge(target, conn, provider, ticket, pull, status):
             return
         store.record_pr_seen(conn, run_id, _seen(status))
         branch = parked[0]
-        held = store.parked_pause(conn, run_id) is not None
         store.record_intervention(
             conn, run_id, "approve",
             f"{pull.url} merged on GitHub by {who} as {short}; the run is"
@@ -707,8 +696,6 @@ def _land_github_merge(target, conn, provider, ticket, pull, status):
     close_reverted(conn, run_id, provider)
     from holophyte.babysit.queue_eject import unlabel_ended_run
     unlabel_ended_run(target, conn, run_id)
-    if held:
-        pause_notice.show_latest_hold(target, conn, run_id)
     cleanup = "no local branch recorded"
     if branch:
         from holophyte.loop.task_worktree import retire_merged_worktree
@@ -734,11 +721,8 @@ def _note_closed_pr(target, conn, provider, ticket, pull, status):
         branch, sha = conn.execute(
             "SELECT branch, candidateSha FROM runs WHERE id = ?",
             (ticket.runId,)).fetchone()
-        held = store.parked_pause(conn, ticket.runId) is not None
         store.record_pr_seen(conn, ticket.runId, _seen(status))
         _reject_pr(conn, ticket.runId, pull, status.closed_by, branch, sha)
-    if held:
-        pause_notice.show_latest_hold(target, conn, ticket.runId)
     from holophyte.board.projection import release_lease_label
     release_lease_label(target, conn, ticket.id, provider, ticket.runId)
 

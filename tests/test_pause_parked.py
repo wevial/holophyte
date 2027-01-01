@@ -7,12 +7,10 @@ Run: python3 -m unittest discover -s tests -p 'test_pause_parked.py' -v
 import contextlib
 import io
 import sys
-import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import unquote
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -23,7 +21,6 @@ from loop_fixture import MergeModeFixture, StubProvider, a_task  # noqa: E402
 
 import holophyte.cli.entry  # noqa: E402
 import holophyte.host.reconcile  # noqa: E402
-import holophyte.loop.pause_notice  # noqa: E402
 import holophyte.pr.pr_status  # noqa: E402
 import store  # noqa: E402
 from holophyte.serve.views import attention  # noqa: E402
@@ -45,25 +42,9 @@ class PausedWhileParking(StubProvider):
             self.pause()
 
 
-class IssueLabels:
-    """The labels GitHub holds on the pull request. `during` maps a method to
-    what the operator runs while GitHub is still answering its first call."""
-
-    def __init__(self, **during):
-        self.on = set()
-        self.during = during
-
-    def rest(self, target, pull, method, path, payload=None):
-        self.during.pop(method, lambda: None)()
-        if method == "POST":
-            self.on.update(payload["labels"])
-        else:
-            self.on.discard(unquote(path.rpartition("/")[2]))
-
-
 class PauseParkedTests(MergeModeFixture):
     Parked = test_pullrequest_parked.ParkedPullRequestTests
-    OPEN_PULL, T1, T2 = Parked.OPEN_PULL, Parked.T1, Parked.T2
+    OPEN_PULL = Parked.OPEN_PULL
 
     def cli(self, *args):
         """What the command printed, or the refusal it exited with."""
@@ -77,9 +58,6 @@ class PauseParkedTests(MergeModeFixture):
 
     def pause_park(self):
         self.cli("--pause", "KO-131", "--note", "hold the release")
-        self.assert_park_paused()
-
-    def assert_park_paused(self):
         self.assertEqual(
             self.read("SELECT r.phase, i.action, i.guidance FROM runs r"
                       " JOIN interventions i ON i.id = r.stopRequested"),
@@ -89,49 +67,47 @@ class PauseParkedTests(MergeModeFixture):
         self.cli("--resume", "KO-131", "--note", "release is out")
         self.assertEqual(self.read("SELECT stopRequested FROM runs"), [(None,)])
 
-    def parked_on_quiet_checks(self, seen="SUCCESS"):
-        """A green pull request, approved automatically, in its quiet period;
-        the park recorded its checks as `seen`."""
-        fresh = datetime.now(timezone.utc).isoformat()
+    def parked_on_pending_checks(self):
+        """A pull request approved automatically, its checks still running."""
+        self.parked_at = datetime.now(timezone.utc)
         self.configure(BOARD + '[merge]\nmode = "pr"\napprove = "auto"\n')
-        self.fake_route(states=[self.pr_state(updated_at=fresh)])
-        self.green = self.Parked.open_pull(self, fresh, 0, checks="SUCCESS")
-        self.red = self.Parked.open_pull(self, fresh, 0, checks="FAILURE")
-        self.pending = self.Parked.open_pull(self, fresh, 0, checks="PENDING")
-        self.Parked.fake_client(
-            self, self.green if seen == "SUCCESS" else self.pending)
+        self.fake_route(states=[self.pr_state(updated_at=self.parked_at.isoformat())])
+        self.pending = self.pull("PENDING")
+        self.Parked.fake_client(self, self.pending)
         with patch.object(sys, "stdout", io.StringIO()):
             self.loop(Commit("the scripted work"), APPROVE, Idle(""),
                       provider=self.provider())
         self.assertEqual(self.read("SELECT phase, parkKind FROM runs"),
                          [("awaiting_merge_approval", "ci")])
-        self.parked_ago(200)
-
-    def parked_ago(self, seconds):
-        """`[merge] pr_poll_sec` counts from the run's last heartbeat."""
         with contextlib.closing(store.open(self.db)) as conn, conn:
-            conn.execute("UPDATE runs SET lastHeartbeat = ?",
-                         (int((time.time() - seconds) * 1000),))
+            conn.execute("UPDATE runs SET lastHeartbeat = lastHeartbeat - 200000")
 
-    def labels(self, **during):
-        labels = IssueLabels(**during)
-        self.enterContext(patch.object(
-            holophyte.loop.pause_notice, "rest", labels.rest))
-        return labels
+    def pull(self, checks, updated=0):
+        """The pull request last updated `updated` seconds after the park."""
+        at = self.parked_at + timedelta(seconds=updated)
+        return self.Parked.open_pull(self, at.isoformat(), 0, checks=checks)
 
-    def reconcile(self, pull, later=300, points=5000):
-        """One sweep reading `pull`, `later` seconds from now, GitHub
-        answering with `points` of its hourly budget left."""
-        budget = holophyte.host.reconcile.GitHubBudget()
-        self.Parked.fake_client(self, pull, rate={
-            "remaining": points, "resetAt": "2999-01-01T00:00:00Z"})
-        now = time.time() + later
+    def reconcile(self, pull, later=0):
+        """One sweep reading `pull`, `later` seconds after the park."""
+        self.Parked.fake_client(self, pull)
+        now = self.parked_at.timestamp() + later
         with contextlib.closing(store.open(self.db)) as conn, \
                 patch("holophyte.host.ci_wake.time", return_value=now), \
-                patch("holophyte.host.reconcile.GITHUB_BUDGET", budget), \
                 patch.object(sys, "stdout", io.StringIO()):
             holophyte.host.reconcile._reconcile_pull_requests(
                 self.project, conn, 1, StubProvider())
+
+    def reconcile_paused_mid_read(self, pull, later=0):
+        """A sweep the operator pauses the run under while GitHub answers."""
+        read = holophyte.pr.pr_status.pull_status
+
+        def pull_status(*args):
+            status = read(*args)
+            self.pause_park()
+            return status
+
+        with patch.object(holophyte.pr.pr_status, "pull_status", pull_status):
+            self.reconcile(pull, later)
 
     def test_an_approval_of_a_paused_ticket_merges_nothing_until_it_is_resumed(self):
         self.configure(BOARD + '[merge]\napprove = "human"\n')
@@ -223,194 +199,61 @@ class PauseParkedTests(MergeModeFixture):
 
         self.assertEqual(self.read("SELECT status FROM tickets"), [("ready",)])
 
-    def test_green_checks_release_a_paused_run_once_resumed_and_quiet(self):
-        self.parked_on_quiet_checks()
+    def test_checks_green_during_the_pause_release_it_once_resumed_and_quiet(self):
+        """`[merge] pr_quiet_sec` is 300 and counts from the last update."""
+        self.parked_on_pending_checks()
+        green = self.pull("SUCCESS", updated=100)
+        held = [("blocked_on_operator",)]
         self.pause_park()
-
-        self.reconcile(self.green)
-
-        self.assertEqual(self.read("SELECT status FROM tickets"),
-                         [("blocked_on_operator",)])
+        self.reconcile(green, later=401)
+        self.assertEqual(self.read("SELECT status FROM tickets"), held)
 
         self.resume_park()
-        self.reconcile(self.green, later=0)
+        self.reconcile(green, later=399)
+        self.assertEqual(self.read("SELECT status FROM tickets"), held)
 
-        self.assertEqual(self.read("SELECT status FROM tickets"),
-                         [("blocked_on_operator",)])
-
-        self.reconcile(self.green)
-
-        self.assertEqual(self.read("SELECT status FROM tickets"), [("ready",)])
-
-    def test_checks_that_went_green_during_the_pause_release_it_once_resumed(self):
-        self.parked_on_quiet_checks(seen="PENDING")
-        self.pause_park()
-        self.reconcile(self.green, later=0)
-        self.assertEqual(self.read("SELECT status FROM tickets"),
-                         [("blocked_on_operator",)])
-
-        self.resume_park()
-        self.reconcile(self.green, later=0)
-
-        self.assertEqual(self.read("SELECT status FROM tickets"), [("ready",)])
-
-    def test_checks_red_then_green_during_the_pause_release_it_once_resumed(self):
-        self.parked_on_quiet_checks(seen="PENDING")
-        self.pause_park()
-        self.reconcile(self.red, later=0)
-        self.reconcile(self.green, later=0)
-
-        self.resume_park()
-        self.assert_green_checks_release_the_park()
-
-    def reconcile_during(self, command, pull, **sweep):
-        """A sweep the operator runs `command` under while GitHub answers."""
-        read = holophyte.pr.pr_status.pull_status
-
-        def pull_status(*args):
-            status = read(*args)
-            self.cli(command, "KO-131", "--note", "hold the release")
-            return status
-
-        with patch.object(holophyte.pr.pr_status, "pull_status", pull_status):
-            self.reconcile(pull, **sweep)
-
-    def reconcile_paused_mid_read(self, pull, **sweep):
-        self.reconcile_during("--pause", pull, **sweep)
-        self.assert_park_paused()
-
-    def assert_green_checks_release_the_park(self):
-        self.assertEqual(self.read("SELECT status FROM tickets"),
-                         [("blocked_on_operator",)])
-        self.parked_ago(200)
-        self.reconcile(self.green, later=0)
+        self.reconcile(green, later=401)
         self.assertEqual(self.read("SELECT status FROM tickets"), [("ready",)])
 
     def test_a_pause_during_a_read_of_green_checks_releases_nothing(self):
-        self.parked_on_quiet_checks(seen="PENDING")
+        self.parked_on_pending_checks()
 
-        self.reconcile_paused_mid_read(self.green, later=0)
+        self.reconcile_paused_mid_read(self.pull("SUCCESS"))
 
-        self.resume_park()
-        self.assert_green_checks_release_the_park()
-
-    def test_throttled_sweeps_around_a_resume_keep_the_green_wake(self):
-        self.parked_on_quiet_checks(seen="PENDING")
-        self.parked_ago(0)
-
-        self.reconcile_paused_mid_read(self.green, later=0)
-        self.resume_park()
-        self.reconcile(self.green, later=0)
-
-        self.assert_green_checks_release_the_park()
-
-    def test_low_budget_sweeps_around_a_resume_keep_the_green_wake(self):
-        self.parked_on_quiet_checks(seen="PENDING")
-
-        self.reconcile_paused_mid_read(self.green, later=0, points=10)
-        self.resume_park()
-        self.reconcile(self.green, later=0, points=10)
-
-        self.assert_green_checks_release_the_park()
-
-    def test_a_resume_during_a_read_of_green_checks_keeps_the_wake(self):
-        self.parked_on_quiet_checks(seen="PENDING")
-        self.pause_park()
-
-        self.reconcile_during("--resume", self.green, later=0)
-
-        self.assertEqual(self.read("SELECT stopRequested FROM runs"), [(None,)])
-        self.assert_green_checks_release_the_park()
+        self.assertEqual(self.read("SELECT status FROM tickets"),
+                         [("blocked_on_operator",)])
 
     def test_overdue_checks_do_not_expire_a_park_paused_while_github_is_read(self):
-        self.parked_on_quiet_checks(seen="PENDING")
+        self.parked_on_pending_checks()
         park = "SELECT t.blockedQuestion, r.parkKind FROM tickets t, runs r"
         before = self.read(park)
 
         self.reconcile_paused_mid_read(self.pending, later=10**6)
 
         self.assertEqual(self.read(park), before)
-        self.resume_park()
-        self.reconcile(self.green, later=0)
-        self.assertEqual(self.read("SELECT status FROM tickets"), [("ready",)])
 
     def test_empty_wakes_keep_the_question_of_a_park_paused_mid_read(self):
-        self.parked_on_quiet_checks(seen="PENDING")
+        self.parked_on_pending_checks()
         with contextlib.closing(store.open(self.db)) as conn:
             store.record_event(conn, 1, "pr_empty_wakes", "2")
         question = self.read("SELECT blockedQuestion FROM tickets")
 
-        self.reconcile_paused_mid_read(self.pending, later=0)
+        self.reconcile_paused_mid_read(self.pending)
 
         self.assertEqual(self.read("SELECT blockedQuestion FROM tickets"), question)
 
-    def test_a_review_comment_made_during_the_pause_wakes_it_once_resumed(self):
-        """GitHub was down when the run parked, so the park saw no activity."""
-        self.configure(BOARD + '[merge]\nmode = "pr"\napprove = "human"\n')
-        self.fake_route()
-        self.Parked.fake_client(self, OSError("GitHub is down"))
-        self.loop(Commit("the scripted work"), APPROVE, Idle(""),
-                  provider=self.provider())
-        self.assertEqual(self.read("SELECT phase, prSeenAt FROM runs"),
-                         [("awaiting_merge_approval", None)])
-        self.parked_ago(200)
-        self.pause_park()
-        commented = self.Parked.open_pull(self, self.T2, 1)
-        self.reconcile(self.Parked.open_pull(self, self.T1, 0))
-        self.reconcile(commented)
-        self.assertEqual(self.read("SELECT status FROM tickets"),
-                         [("blocked_on_operator",)])
-
-        self.resume_park()
-        self.reconcile(commented)
-
-        self.assertEqual(self.read("SELECT status FROM tickets"), [("ready",)])
-
-    def test_a_resume_overtaking_the_pauses_label_leaves_none(self):
-        self.parked_on_quiet_checks()
-        labels = self.labels(POST=self.resume_park)
-
-        self.cli("--pause", "KO-131", "--note", "hold the release")
-
-        self.assertEqual(self.read("SELECT stopRequested FROM runs"), [(None,)])
-        self.assertEqual(labels.on, set())
-
-    def test_a_pause_overtaking_the_resumes_unlabel_keeps_the_label(self):
-        self.parked_on_quiet_checks()
-        labels = self.labels(DELETE=self.pause_park)
-        self.pause_park()
-
-        self.cli("--resume", "KO-131", "--note", "release is out")
-
-        self.assert_park_paused()
-        self.assertEqual(labels.on, {"holophyte:paused"})
-
-    def test_a_pull_request_closed_on_github_loses_the_pause_label(self):
-        self.parked_on_quiet_checks()
-        labels = self.labels()
-        self.pause_park()
-        self.assertEqual(labels.on, {"holophyte:paused"})
-
-        self.reconcile(self.Parked.CLOSED_PULL)
-
-        self.assertEqual(self.read("SELECT outcome FROM runs"), [("rejected",)])
-        self.assertEqual(labels.on, set())
-
     def test_a_pull_request_merged_on_github_lands_its_paused_run(self):
-        self.parked_on_quiet_checks()
-        labels = self.labels()
+        self.parked_on_pending_checks()
         self.pause_park()
 
         self.reconcile(self.Parked.MERGED_PULL)
-
-        self.assertEqual(labels.on, set())
 
         self.assertEqual(self.read("SELECT outcome, mergeSha FROM runs"),
                          [("merged", self.MERGE_SHA)])
         self.assertEqual(self.read("SELECT status FROM tickets"), [("merged",)])
 
     def test_attention_lists_a_paused_park_as_paused_until_its_resume(self):
-        self.parked_on_quiet_checks()
+        self.parked_on_pending_checks()
 
         def listed():
             return [(item["kind"], item.get("note"), item["asked_ms"])

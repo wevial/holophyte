@@ -46,11 +46,11 @@ once: the run stays parked and nothing releases it. `--approve`, `--babysit`,
 `--requeue`, a send-back, a steer and the console's merge are refused, naming the
 pause wherever they would otherwise have released the run, and the sweep wakes it
 for neither green checks nor new review activity.
-`--resume` lifts the hold and leaves the run parked with the question it had,
-ready to be approved. A pause requested of a live run that parks before its
-worker acts on it holds the park the same way. A pull request merged or closed on
-GitHub meanwhile is still recorded and loses its `holophyte:paused` label, and
-`--abort` still ends the run.
+`--resume` lifts the hold and restores the question the run had and the action
+that answers it: `--approve` for a merge approval, `--requeue` for a
+contradiction. A pause requested of a live run that parks before its worker acts
+on it holds the park the same way. A pull request merged or closed on GitHub
+meanwhile is still recorded, and `--abort` still ends the run.
 
 This change migrates the store from schema 31 to 32, adding `runs.stopRequested`
 and the `paused` outcome/phase and `pause` intervention action. A pending pause

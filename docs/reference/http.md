@@ -1562,9 +1562,6 @@ request's title (`runs.prSeenChecks`, `prSeenReview`, `prSeenThreads`,
 `prSeenOpenThreads`, `prSeenTitle`), and `state` (`runs.prSeenState`):
 `draft`, `ready` (open and ready for review), `closed` (closed without
 merging), or `merged`. State is null when the read could not determine it.
-A run parked on its checks is the exception for `checks`: a read that
-finds them green but may not wake the run yet (a pause, `[merge]
-pr_poll_sec` or a low GitHub budget) leaves the earlier value.
 The same read gives the diff size, `additions`, `deletions` and
 `changed_files` (`runs.prSeenAdditions`, `prSeenDeletions`,
 `prSeenChangedFiles`); `preview_url` (`runs.prSeenPreviewUrl`), the URL of

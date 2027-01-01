@@ -357,8 +357,6 @@ def record_pr_seen(conn, run_id, seen, parked_only=False, facts_only=False):
              _captioned(videos))
     guard = " AND phase = 'awaiting_merge_approval'" if parked_only else ""
     with _transaction(conn):
-        if parked_only:
-            checks = _green_kept_for_the_wake(conn, run_id, checks)
         if facts_only:
             conn.execute("UPDATE runs SET prSeenOpenThreads = ?,"
                          " prSeenOpenThreadsFloor = ?, prSeenChecks = ?,"
@@ -373,13 +371,6 @@ def record_pr_seen(conn, run_id, seen, parked_only=False, facts_only=False):
                      f" prSeenState = ?, {_PR_SEEN_MEDIA} WHERE id = ?{guard}",
                      (updated_at, threads, open_threads, floor, checks,
                       review, title, state, *media, run_id))
-
-
-def _green_kept_for_the_wake(conn, run_id, checks):
-    kind, seen = conn.execute(
-        "SELECT parkKind, prSeenChecks FROM runs WHERE id = ?",
-        (run_id,)).fetchone()
-    return seen if kind == "ci" and checks == "success" else checks
 
 
 _PR_SEEN_MEDIA = ", ".join(f"{name} = ?" for name in _PR_SEEN_COLUMNS)
