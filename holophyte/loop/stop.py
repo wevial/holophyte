@@ -216,18 +216,33 @@ def command(target, identifier, note, *, resume=False):
     try:
         ticket_id = _ticket_by_identifier(target, conn, identifier)
         if resume:
-            resume_paused(target, conn, ticket_id, note)
+            run_id = resume_paused(target, conn, ticket_id, note)
         else:
             (run_id,) = conn.execute("SELECT COALESCE(activeRunId, lastRunId)"
                                      " FROM tickets WHERE id = ?",
                                      (ticket_id,)).fetchone()
-            store.pause(conn, run_id, note)
-        message = "ready to resume" if resume else "pause requested"
-        print(f"[holo2] {identifier}: {message}")
+            pause_run(target, conn, run_id, note)
+        print(f"[holo2] {identifier}: {stop_line(conn, run_id, resume)}")
     except (ValueError, store.ResumeRefused) as refused:
         raise SystemExit(f"[holo2] {refused}") from None
     finally:
         conn.close()
+
+
+def pause_run(target, conn, run_id, note):
+    store.pause(conn, run_id, note)
+    if store.parked_pause(conn, run_id) is not None:
+        from holophyte.loop import pause_notice
+        pause_notice.mark(target, conn, run_id)
+
+
+def stop_line(conn, run_id, resumed):
+    if resumed:
+        parked = store.read.run_snapshot(conn, run_id).phase in store.PARKED_PHASES
+        return "resumed; parked as before" if parked else "ready to resume"
+    if store.parked_pause(conn, run_id) is None:
+        return "pause requested"
+    return "paused where it is parked; nothing releases it before a resume"
 
 
 def resume_paused(target, conn, ticket_id, note):
@@ -236,14 +251,16 @@ def resume_paused(target, conn, ticket_id, note):
                                  " FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
         old = conn.execute("SELECT outcome FROM runs WHERE id = ?",
                            (run_id,)).fetchone()
-        if old is None or old[0] != "paused":
+        parked = store.parked_pause(conn, run_id) is not None
+        if not parked and (old is None or old[0] != "paused"):
             raise ValueError(f"run {run_id}: resume requires paused outcome")
         phase = store.resume(conn, run_id, note=note)
-        # resume owns the re-entry decision; a new claim owns execution.
-        store.release(conn, run_id, "paused", "released to resume",
-                      resume_phase=phase)
-        store.walk_ticket(conn, ticket_id, "ready")
-        store.set_question(conn, ticket_id, None)
+        if not parked:
+            # resume owns the re-entry decision; a new claim owns execution.
+            store.release(conn, run_id, "paused", "released to resume",
+                          resume_phase=phase)
+            store.walk_ticket(conn, ticket_id, "ready")
+            store.set_question(conn, ticket_id, None)
     from holophyte.loop import pause_notice
     pause_notice.unmark(target, conn, run_id)
     return run_id

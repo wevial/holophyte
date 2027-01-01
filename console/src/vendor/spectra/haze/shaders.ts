@@ -1,4 +1,4 @@
-// Vendored from wevial/spectra@4d4c754 backgrounds/haze/src/shaders.ts (MIT, see ../LICENSE), given a transparent output whose alpha is the smoke's coverage or the grain's light above the base.
+// Vendored from kokovial/spectra@4d4c754 backgrounds/haze/src/shaders.ts (MIT, see ../LICENSE), given a transparent output whose alpha is the smoke's coverage or the grain's light above the base.
 import { NOISE, COLOR, SMOKE, GRAIN, RAINBOW } from '../core/glsl';
 
 // Pass 1, half resolution: coverage of the two smoke bands in r and g, and

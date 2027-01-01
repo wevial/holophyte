@@ -55,7 +55,8 @@ def _expire(conn, ticket, pull, why, held):
             (ticket.runId,)).fetchone()
         if now is None or now.status != "blocked_on_operator" \
                 or now.activeRunId is not None \
-                or now.lastRunId != ticket.runId or parked is None:
+                or now.lastRunId != ticket.runId or parked is None \
+                or store.parked_pause(conn, ticket.runId) is not None:
             return
         store.record_event(conn, ticket.runId, "ci_expired", why)
         if held:

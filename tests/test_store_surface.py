@@ -105,6 +105,8 @@ EXPECTED = [
     "record_review_round",
     "record_strike",
     "record_supervisor_heartbeat",
+    # The note of the pause holding a parked run, for the operator's commands.
+    "parked_pause",
     "pause",
     "release",
     "release_hold",

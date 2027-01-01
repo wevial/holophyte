@@ -1,4 +1,4 @@
-// Vendored from wevial/spectra@4d4c754 backgrounds/plume/src/index.ts (MIT, see ../LICENSE), given a motion option.
+// Vendored from kokovial/spectra@4d4c754 backgrounds/plume/src/index.ts (MIT, see ../LICENSE), given a motion option.
 // Plume background — the nebula's gas dragged like wet paint. It's the
 // nebula cursor without the cursor: a few invisible wanderers pull lanes
 // through its fluid sim, so the gas swirls, thins and piles up at the edges,
