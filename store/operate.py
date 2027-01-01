@@ -90,11 +90,9 @@ class RequeueRefused(Exception):
 
 
 def parked_pause(conn, run_id):
-    marks = ", ".join("?" * len(PARKED_PHASES))
-    row = conn.execute(f"SELECT {PAUSE_NOTE_SQL} FROM runs r WHERE r.id = ?"
-                       f" AND r.phase IN ({marks})",
-                       (run_id, *PARKED_PHASES)).fetchone()
-    return None if row is None else row[0]
+    row = conn.execute(f"SELECT r.phase, {PAUSE_NOTE_SQL} FROM runs r"
+                       " WHERE r.id = ?", (run_id,)).fetchone()
+    return row[1] if row and row[0] in PARKED_PHASES else None
 
 
 def _refuse_paused(conn, identifier, run_id, refusal):
