@@ -85,6 +85,16 @@ class TakeBranchTests(LoopFixture):
         self.git("remote", "add", "origin", str(origin))
         self.git("push", "-q", "origin", "main")
 
+    def push_elsewhere(self, *names):
+        """One commit past `main`, pushed as origin's `names` from another clone."""
+        other = self.target.parent / "other"
+        self.git("clone", "-q", str(self.target.parent / "origin.git"), str(other))
+        self.git("-c", "user.name=Other", "-c", "user.email=other@example.invalid",
+                 "commit", "-q", "--allow-empty", "-m", "elsewhere", cwd=other)
+        self.git("push", "-q", "origin",
+                 *(f"HEAD:refs/heads/{name}" for name in names), cwd=other)
+        return self.git("rev-parse", "HEAD", cwd=other).strip()
+
     def tip(self, name):
         return self.git("rev-parse", f"refs/heads/{name}").strip()
 
@@ -103,9 +113,10 @@ class TakeBranchTests(LoopFixture):
         return code, out.getvalue() + err.getvalue()
 
     def everything(self):
-        """Every ref and worktree, the worktree directory and the store."""
+        """Every ref, object and worktree, the worktree directory and the store."""
         held = sorted(self.worktrees.iterdir()) if self.worktrees.exists() else []
         return (self.git("for-each-ref"), self.git("worktree", "list"), held,
+                self.git("cat-file", "--batch-all-objects", "--batch-check"),
                 self.git("config", "--local", "--list"),
                 list(self.conn.iterdump()))
 
@@ -166,13 +177,7 @@ class TakeBranchTests(LoopFixture):
     def test_a_branch_only_origin_holds_is_fetched_and_taken(self):
         own, worktree = self.backlog()
         self.origin()
-        other = self.target.parent / "other"
-        self.git("clone", "-q", str(self.target.parent / "origin.git"), str(other))
-        self.git("checkout", "-q", "-b", SOURCE, cwd=other)
-        self.git("-c", "user.name=Other", "-c", "user.email=other@example.invalid",
-                 "commit", "-q", "--allow-empty", "-m", "elsewhere", cwd=other)
-        self.git("push", "-q", "origin", SOURCE, cwd=other)
-        sha = self.git("rev-parse", "HEAD", cwd=other).strip()
+        sha = self.push_elsewhere(SOURCE)
 
         code, said = self.take()
 
@@ -191,6 +196,16 @@ class TakeBranchTests(LoopFixture):
         self.assert_refused("there is no branch no/such", branch="no/such")
         self.branch()
         self.assert_refused("there is no branch", branch=f"{SOURCE}~0")
+
+    def test_a_refusal_keeps_none_of_the_commits_it_read_from_origin(self):
+        self.backlog()
+        self.origin()
+        self.push_elsewhere("main", SOURCE)
+        self.assert_refused("there is no branch no/such", branch="no/such")
+        self.assert_refused("holds no commit beyond main")
+        self.git("push", "-q", "--force", "origin", "main")
+        self.pulls(head=[{"url": "https://github.com/example/repo/pull/7"}])
+        self.assert_refused("pull/7")
 
     def test_a_branch_with_nothing_beyond_main_is_refused(self):
         self.backlog()
@@ -228,6 +243,39 @@ class TakeBranchTests(LoopFixture):
         (checkout / "unsaved.txt").write_text("not committed\n")
         self.assert_refused(str(checkout), "uncommitted")
         self.assertEqual((checkout / "unsaved.txt").read_text(), "not committed\n")
+
+    def test_changes_git_is_configured_to_hide_in_a_submodule_are_refused(self):
+        self.backlog()
+        self.branch()
+        library, checkout = (self.target.parent / name for name in ("lib", "a"))
+        self.git("clone", "-q", str(self.target), str(library))
+        self.git("worktree", "add", "-q", str(checkout), SOURCE)
+        outer, inner = checkout / "outer", checkout / "outer" / "inner"
+        for holder, name in ((checkout, "outer"), (outer, "inner")):
+            self.git("-c", "protocol.file.allow=always", "submodule", "--quiet",
+                     "add", "--name", name, str(library), name, cwd=holder)
+            self.git("config", f"submodule.{name}.ignore", "dirty", cwd=holder)
+        for holder in (outer, checkout):
+            self.git("add", "-A", cwd=holder)
+            self.git("-c", "user.name=Other",
+                     "-c", "user.email=other@example.invalid",
+                     "commit", "-q", "-m", "use the library", cwd=holder)
+        for submodule in (outer, inner):
+            with self.subTest(submodule=submodule.name):
+                tracked = submodule / self.git("ls-files", "*.*", ":!.gitmodules",
+                                               cwd=submodule).splitlines()[0]
+                committed = tracked.read_text()
+                tracked.write_text("not committed\n")
+                self.assert_refused(str(checkout), "uncommitted")
+                tracked.write_text(committed)
+        code, said = self.take()
+        self.assertEqual(code, 0, said)
+
+    def test_a_ticket_outside_the_configured_boards_team_is_refused(self):
+        self.backlog()
+        self.branch()
+        self.configure(NATIVE.replace("NAT", "NEW"))
+        self.assert_refused("team native:NAT", "team native:NEW")
 
     def test_a_ticket_outside_backlog_is_refused(self):
         self.backlog(column="ready")
@@ -299,37 +347,67 @@ class TakeBranchTests(LoopFixture):
         worktree.mkdir(parents=True)
         self.assert_refused(str(worktree), "already exists")
 
-    def github(self, answer):
-        """A `gh` on PATH that runs `answer` with the queried branch in $branch."""
+    def github(self, answer, origin="https://github.com/example/repo"):
+        """A `gh` on PATH that runs `answer` with the query's variables in $asked."""
         bindir = self.target.parent / "bin"
-        bindir.mkdir()
+        bindir.mkdir(exist_ok=True)
         gh = bindir / "gh"
         gh.write_text(f"#!{sys.executable}\nimport json, sys\n"
-                      "branch = json.load(sys.stdin)['variables']['branch']\n"
-                      + answer)
+                      "assert 'github.com' in sys.argv, sys.argv\n"
+                      "asked = json.load(sys.stdin)['variables']\n" + answer)
         gh.chmod(0o755)
         for patcher in (
                 patch.dict(os.environ, {"PATH": f"{bindir}:{os.environ['PATH']}"}),
                 patch.object(holophyte.pr.github, "origin_url",
-                             return_value="https://github.com/example/repo")):
+                             return_value=origin)):
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def pulls(self, head=(), named=(), **kwargs):
+        """GitHub's answer for example/repo's SOURCE: the open pull requests
+        whose head it is, and those opened in example/repo from that name."""
+        answer = json.dumps({"data": {"repository": {
+            "ref": {"associatedPullRequests": {"nodes": head}} if head else None,
+            "pullRequests": {"nodes": named}}}})
+        self.github("assert (asked['owner'], asked['name'], asked['ref']) =="
+                    f" ('example', 'repo', 'refs/heads/{SOURCE}'), asked\n"
+                    f"print({answer!r})\n", **kwargs)
 
     def test_the_head_of_an_open_pull_request_is_refused(self):
         self.backlog()
         self.branch()
-        url = "https://github.com/example/repo/pull/7"
-        nodes = json.dumps([{"url": url}])
-        self.github(f"nodes = {nodes} if branch == {SOURCE!r} else []\n"
-                    "print(json.dumps({'data': {'repository':"
-                    " {'pullRequests': {'nodes': nodes}}}}))\n")
-        self.assert_refused(SOURCE, url)
+        for origin, repo in (
+                ("https://github.com/example/repo", "example/repo"),
+                ("https://github.com/example/repo", "upstream/repo"),
+                ("ssh://git@ssh.github.com:443/example/repo.git", "example/repo"),
+                ("ssh://git@github.com:22/example/repo.git", "example/repo")):
+            with self.subTest(origin=origin, repo=repo):
+                url = f"https://github.com/{repo}/pull/7"
+                self.pulls(head=[{"url": url}], origin=origin)
+                self.assert_refused(SOURCE, url)
+
+    def test_a_forks_same_named_branch_blocks_only_at_the_same_commit(self):
+        _, worktree = self.backlog()
+        sha = self.branch()
+        fork = {"url": "https://github.com/example/repo/pull/8"}
+        self.pulls(named=[{**fork, "headRefOid": sha}])
+        self.assert_refused(SOURCE, fork["url"])
+        self.pulls(named=[{**fork, "headRefOid": self.tip("main")}])
+
+        code, said = self.take()
+
+        self.assertEqual(code, 0, said)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=worktree).strip(), sha)
 
     def test_github_that_cannot_be_read_is_refused(self):
         self.backlog()
         self.branch()
         self.github("sys.exit('HTTP 502: the gateway is down')\n")
         self.assert_refused("HTTP 502: the gateway is down")
+        self.github("print(json.dumps({'data': {'repository': None}}))\n")
+        self.assert_refused("GitHub answered", "unreadably")
+        self.github("", origin="https://github.com/example")
+        self.assert_refused("cannot read the GitHub repository")
 
     def test_a_refused_move_removes_the_branch_the_worktree_and_the_note(self):
         own, worktree = self.backlog(INVALID_BODY)

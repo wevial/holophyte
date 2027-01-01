@@ -166,14 +166,15 @@ A branch that only `origin` holds is fetched first.
 
 It refuses, naming what is in the way, and changes nothing:
 
-- a ticket not in backlog, with a live, parked or paused run, or whose own
-  branch or worktree already exists (a claim continues that one; `--requeue`
-  or `--move` is the verb);
+- a ticket on another team than the one `[board]` configures, not in
+  backlog, with a live, parked or paused run, or whose own branch or
+  worktree already exists (a claim continues that one; `--requeue` or
+  `--move` is the verb);
 - a branch that does not exist, holds no commit beyond `main`, shares no
   history with it, or differs between the checkout and `origin`: push or
   pull until both agree;
-- a branch checked out in a worktree with uncommitted changes: commit or
-  discard them there first;
+- a branch checked out in a worktree with uncommitted changes, in
+  a submodule included: commit or discard them there first;
 - the head of an open pull request, which it names, or GitHub that cannot
   be read.
 

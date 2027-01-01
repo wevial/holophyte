@@ -447,11 +447,11 @@ def open_pull_request(target, branch):
 def _origin_pull(target):
     # Imported at the call: `pr_status` imports this module at its top.
     from holophyte.pr.pr_status import parse_pr_url
-    url = origin_url(target)
-    if not url:
+    if not (url := origin_url(target)):
         return None
-    text = url.strip()
-    ssh = re.match(r"(?:git@|ssh://git@)([^/:]+)[:/](.*)", text)
+    text = re.sub(r"^(ssh://git@[^/:]+):\d+/", r"\1/", url.strip())
+    ssh = re.match(r"(?:ssh://)?git@(?:ssh\.(?=github\.com[:/]))?"
+                   r"([^/:]+)[:/](.*)", text)
     if ssh:
         text = f"https://{ssh.group(1)}/{ssh.group(2)}"
     text = re.sub(r"\.git$", "", text.rstrip("/"))
