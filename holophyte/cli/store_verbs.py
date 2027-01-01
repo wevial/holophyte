@@ -74,4 +74,8 @@ def _merge_verb(args, target, board):
         identifier, sha = args.repoint
         repoint(target, identifier, sha, args.note)
         return True
+    if args.take_branch is not None:
+        from holophyte.cli.take_branch import take_branch
+        take_branch(target, *args.take_branch, args.note)
+        return True
     return False

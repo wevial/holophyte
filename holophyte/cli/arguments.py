@@ -81,6 +81,10 @@ def _board_verb_checks(parser, args):
 
 
 def _native_board_only(parser, args, board):
+    if args.take_branch and not getattr(board, "native", False):
+        parser.error("--take-branch takes a native board's ticket ([board]"
+                     " kind = \"native\"); this project's tickets are in"
+                     " Linear")
     if (args.move or args.cancel) and not getattr(board, "native", False):
         parser.error(f"{'--move' if args.move else '--cancel'} is a native "
                      "board's ([board] kind = \"native\"); this project's "
@@ -142,11 +146,11 @@ def _note_checks(parser, args):
         return
     if args.hold or args.release_hold or args.pause or args.resume \
             or args.abort or args.cancel or args.gap_layer \
-            or args.approve_story or args.decide:
+            or args.approve_story or args.decide or args.take_branch:
         if not (args.note or "").strip():
             parser.error("--hold, --release-hold, --pause, --resume, --abort,"
-                         " --cancel, --gap-layer, --approve-story and --decide"
-                         " require --note TEXT")
+                         " --cancel, --gap-layer, --take-branch, --approve-story"
+                         " and --decide require --note TEXT")
         return
     optional = args.approve or args.babysit or args.close or args.move \
         or args.file_ticket
@@ -319,6 +323,16 @@ def build_parser():
              "ticket not parked awaiting merge approval or a malformed "
              "sha, naming it, and writes nothing then")
     modes.add_argument(
+        "--take-branch", nargs=2, metavar=("KEY-n", "BRANCH"),
+        help="on a native board: continue a backlog ticket from BRANCH, in the "
+             "checkout or on origin: creates the ticket's own branch and "
+             "worktree at BRANCH's commit, leaves the next implementer turn "
+             "a hint with that commit and --note, and moves the ticket to "
+             "ready; BRANCH is never changed; refuses a ticket outside "
+             "backlog or with a run or branch of its own, and a BRANCH with "
+             "nothing beyond main, uncommitted changes or an open pull "
+             "request, naming it, and changes nothing then")
+    modes.add_argument(
         "--gap-layer", nargs=2, metavar=("KEY-n", "LAYER"),
         help="record the correction layer the lesson of the gap the ticket "
              "answers landed in -- impossible, static, witness, guidance, "
@@ -468,6 +482,7 @@ def build_parser():
         help="with --hold or --release-hold: why admission changes; "
              "with --requeue: why the ticket goes back in the queue; with "
              "--repoint: why the candidate moved to the new sha; with "
+             "--take-branch: what the next implementer turn is told; with "
              "--approve: anything the approval should say beyond "
              f"{APPROVE_DEFAULT_NOTE!r}; with --babysit: a maintainer instruction "
              f"unless {BABYSIT_DEFAULT_NOTE!r}; with --close: context for the external "

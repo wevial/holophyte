@@ -54,6 +54,8 @@ SAMPLES = {
     ("babysit",): (["HOLO-1"], "babysit", "HOLO-1", None, {}),
     ("repoint",): (["HOLO-1", SHA, "rebased"], "repoint", ["HOLO-1", SHA],
                    "rebased", {}),
+    ("take",): (["HOLO-1", "spike/thing", "finish it"], "take_branch",
+                ["HOLO-1", "spike/thing"], "finish it", {}),
     ("pause",): (["HOLO-1", "-n", "lunch"], "pause", "HOLO-1", "lunch", {}),
     ("resume",): (["HOLO-1", "back"], "resume", "HOLO-1", "back", {}),
     ("abort",): (["HOLO-1", "stop", "--close-pr"], "abort", "HOLO-1", "stop",
@@ -276,6 +278,19 @@ class SteerParseTests(TicketHome):
                               home=self.home)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("steer records a note", result.stderr)
+        self.assertEqual(list(self.conn.iterdump()), before)
+
+
+class TakeParseTests(TicketHome):
+    def test_a_missing_or_blank_take_note_exits_two_and_writes_nothing(self):
+        before = list(self.conn.iterdump())
+        for note in ([], [" "], ["-n", " "]):
+            with self.subTest(note=note):
+                result = holo("take", "HOLO-1", "spike/thing", *note,
+                              "-p", str(self.path), home=self.home)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("--take-branch", result.stderr)
+                self.assertIn("require --note TEXT", result.stderr)
         self.assertEqual(list(self.conn.iterdump()), before)
 
 
