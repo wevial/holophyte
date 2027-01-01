@@ -1,4 +1,4 @@
-// Vendored from wevial/spectra@4d4c754 backgrounds/caustics/src/index.ts (MIT, see ../LICENSE), given a motion option.
+// Vendored from kokovial/spectra@4d4c754 backgrounds/caustics/src/index.ts (MIT, see ../LICENSE), given a motion option.
 // Caustics background — sunlight through moving water onto a pool floor.
 // The surface is a sum of travelling waves; a dense mesh of it is refracted
 // onto the floor once per wavelength, so light gathers into a web of

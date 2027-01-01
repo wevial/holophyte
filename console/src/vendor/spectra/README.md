@@ -1,6 +1,6 @@
 # Spectra
 
-Vendored from [wevial/spectra](https://github.com/wevial/spectra) (MIT, see
+Vendored from [kokovial/spectra](https://github.com/kokovial/spectra) (MIT, see
 `LICENSE`) at commit `4d4c754`.
 
 | Folder | Spectra path |

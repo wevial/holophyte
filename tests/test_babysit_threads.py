@@ -827,7 +827,7 @@ class MergeModeBabysitThreadsTests(cases.BabysitHelpers, MergeModeFixture):
 
     def test_a_thread_a_person_opened_is_human_before_the_adjudicator(self):
         self.configure('[merge]\nmode = "pr"\n')
-        person = ("src/app.py", 30, ("wevial", "User"),
+        person = ("src/app.py", 30, ("kokovial", "User"),
                   "I would rather this stayed as it was; leaving my reasons"
                   " on the ticket.")
         self.fake_route(states=[self.pr_state([person, self.DEFECT])])
@@ -843,7 +843,7 @@ class MergeModeBabysitThreadsTests(cases.BabysitHelpers, MergeModeFixture):
         self.assertIn(self.DEFECT[3], goal)
         self.assertIn("THREAD 1 -- src/app.py:10 by @review-bot", goal)
         self.assertNotIn(person[3], goal)
-        self.assertNotIn("wevial", goal)
+        self.assertNotIn("kokovial", goal)
         self.assertNotIn("THREAD 2", goal)
         self.assertEqual([kind for kind, _ in self.api_calls()], ["state"])
         self.assertEqual([c for c in self.recorded() if c.startswith("git")],
@@ -854,7 +854,7 @@ class MergeModeBabysitThreadsTests(cases.BabysitHelpers, MergeModeFixture):
         messages = [f["message"] for f in json.loads(findings)]
         self.assertEqual(len(messages), 2, messages)
         self.assertEqual(messages, ["opened by a person", "a real crash"])
-        self.assertEqual(route, "github:review-bot+wevial")
+        self.assertEqual(route, "github:kokovial+review-bot")
         ((ledger,),) = self.read(
             "SELECT text FROM ledger WHERE kind = 'round' AND text LIKE"
             " 'Babysit pass%'")
@@ -867,11 +867,11 @@ class MergeModeBabysitThreadsTests(cases.BabysitHelpers, MergeModeFixture):
         self.assertEqual(self.read("SELECT parkKind FROM runs"), [("thread",)])
         self.assertIn("needs a human's answer", question)
         self.assertIn(person[3], question)
-        self.assertIn("src/app.py:30 by @wevial", question)
+        self.assertIn("src/app.py:30 by @kokovial", question)
 
     def test_under_act_a_person_s_address_is_fixed_replied_and_left_open(self):
         self.configure('[merge]\nmode = "pr"\nhuman_threads = "act"\n')
-        person = ("src/app.py", 30, ("wevial", "User"),
+        person = ("src/app.py", 30, ("kokovial", "User"),
                   "Rename `thing` to `default_thing` here; the bare name"
                   " shadows the module.")
         self.fake_route(states=[self.pr_state([person])])
@@ -884,13 +884,13 @@ class MergeModeBabysitThreadsTests(cases.BabysitHelpers, MergeModeFixture):
         self.assertEqual(fake.roles, ["implement", "review", "implement",
                                       "adjudicate", "implement"])
         goal = fake.turns[3].goal
-        self.assertIn("THREAD 1 -- src/app.py:30 by @wevial", goal)
+        self.assertIn("THREAD 1 -- src/app.py:30 by @kokovial", goal)
         self.assertIn(person[3], goal)
         self.assertIn("opened by a person", goal)
         self.assertIn("Never DECLINE a person's thread", goal)
         # The fix round was given the person's thread.
         self.assertIn(person[3], fake.turns[4].goal)
-        self.assertIn("@wevial", fake.turns[4].goal)
+        self.assertIn("@kokovial", fake.turns[4].goal)
         fixed = self.git("rev-parse", BRANCH).strip()
         self.assertEqual([c for c in self.recorded() if c.startswith("git")],
                          [f"git push origin {BRANCH}"] * 2)
@@ -914,11 +914,11 @@ class MergeModeBabysitThreadsTests(cases.BabysitHelpers, MergeModeFixture):
         self.assertNotIn("needs a human's answer", question)
         self.assertIn("1 person's thread(s) addressed and left open",
                       question)
-        self.assertIn("src/app.py:30 (@wevial)", question)
+        self.assertIn("src/app.py:30 (@kokovial)", question)
 
     def test_under_act_a_declined_person_is_human_and_the_bot_is_fixed(self):
         self.configure('[merge]\nmode = "pr"\nhuman_threads = "act"\n')
-        person = ("src/app.py", 30, ("wevial", "User"),
+        person = ("src/app.py", 30, ("kokovial", "User"),
                   "Should this be configurable at all? I would leave it.")
         self.fake_route(states=[self.pr_state([person, self.DEFECT])])
         verdicts = Reply("THREAD 1: DECLINE -- a preference, not a defect\n"
@@ -930,7 +930,7 @@ class MergeModeBabysitThreadsTests(cases.BabysitHelpers, MergeModeFixture):
 
         self.assertEqual(fake.roles, ["implement", "review", "implement",
                                       "adjudicate", "implement"])
-        self.assertIn("THREAD 1 -- src/app.py:30 by @wevial",
+        self.assertIn("THREAD 1 -- src/app.py:30 by @kokovial",
                       fake.turns[3].goal)
         self.assertIn("THREAD 2 -- src/app.py:10 by @review-bot",
                       fake.turns[3].goal)
@@ -955,7 +955,7 @@ class MergeModeBabysitThreadsTests(cases.BabysitHelpers, MergeModeFixture):
         self.assertEqual(self.read("SELECT parkKind FROM runs"), [("thread",)])
         self.assertIn("needs a human's answer", question)
         self.assertIn(person[3], question)
-        self.assertIn("src/app.py:30 by @wevial", question)
+        self.assertIn("src/app.py:30 by @kokovial", question)
         self.assertNotIn(self.DEFECT[3], question)
 
     def test_under_act_a_bot_s_human_verdict_still_parks_before_acting(self):

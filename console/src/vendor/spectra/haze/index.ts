@@ -1,4 +1,4 @@
-// Vendored from wevial/spectra@4d4c754 backgrounds/haze/src/index.ts (MIT, see ../LICENSE), given a motion option, a fallback when its shaders fail, and a transparent base it blends from (see shaders.ts).
+// Vendored from kokovial/spectra@4d4c754 backgrounds/haze/src/index.ts (MIT, see ../LICENSE), given a motion option, a fallback when its shaders fail, and a transparent base it blends from (see shaders.ts).
 // Haze background — an ambient smoky glow, after the AgentMail console header.
 // Two soft bands of smoke lean across a near-black base, bent by a slow wave
 // and billowed by domain-warped noise, under live film grain, fading out

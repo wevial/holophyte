@@ -21,7 +21,7 @@ const MINUTE = 60_000;
 const NOW = Date.UTC(2026, 10, 3, 15, 52);
 const at = (hour: number, minute: number) => Date.UTC(2026, 10, 3, hour, minute);
 
-const pull = (number: number, title: string) => ({ number, title, author: "wevial", url: `https://github.com/example/relos/pull/${number}`, head_oid: null });
+const pull = (number: number, title: string) => ({ number, title, author: "kokovial", url: `https://github.com/example/relos/pull/${number}`, head_oid: null });
 
 const entry = (position: number, number: number, title: string, rest: Partial<MergeQueueEntry> = {}): MergeQueueEntry => ({
   position, state: "QUEUED", enqueued_ms: at(15, 40 + position), estimated_s: position * 600, jump: false, solo: false,

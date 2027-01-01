@@ -36,7 +36,7 @@ const CHECKS = [
   check("scripts", false, "in_progress"),
 ];
 
-const pull = (number: number, title: string, author = "wevial") => ({ number, title, author, url: `https://github.com/example/relos/pull/${number}`, head_oid: null });
+const pull = (number: number, title: string, author = "kokovial") => ({ number, title, author, url: `https://github.com/example/relos/pull/${number}`, head_oid: null });
 
 const entry = (position: number, number: number, title: string, added: number, rest: Partial<MergeQueueEntry> = {}): MergeQueueEntry => ({
   position, state: "QUEUED", enqueued_ms: added, estimated_s: position * 600, jump: false, solo: false,
@@ -124,7 +124,7 @@ test("the queue is a section named by its branch with its count and settings, it
   const [first, second, , fourth] = rows();
   expect(first!.textContent).toContain("5/13 done");
   expect(within(second!).getByRole("link", { name: "RELOS-231" }).getAttribute("href")).toMatch(/#\/tickets\/relos\/RELOS-231(\?|$)/);
-  expect(fourth!.querySelector("[data-entry-sub]")!.textContent).toBe("wevial");
+  expect(fourth!.querySelector("[data-entry-sub]")!.textContent).toBe("kokovial");
 });
 
 test("an empty queue keeps its section at 0 with the empty line and no column head or rows", async () => {
@@ -219,6 +219,6 @@ test("at 390px the rows drop the column head and carry the PR number on the titl
   await mount("#/merge-queue?project=relos", queueFetch(QUEUE), 390);
   expect(document.querySelector("[data-queue-heads]")).toBeNull();
   expect(rows().map((row) => row.querySelector("[data-entry-sub]")!.textContent)).toEqual([
-    "#2547 · wevial", "#2549 · RELOS-231 · merging", "#2550 · RELOS-229 · merging", "#2552 · wevial",
+    "#2547 · kokovial", "#2549 · RELOS-231 · merging", "#2550 · RELOS-229 · merging", "#2552 · kokovial",
   ]);
 });
