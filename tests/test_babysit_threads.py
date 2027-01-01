@@ -854,7 +854,7 @@ class MergeModeBabysitThreadsTests(cases.BabysitHelpers, MergeModeFixture):
         messages = [f["message"] for f in json.loads(findings)]
         self.assertEqual(len(messages), 2, messages)
         self.assertEqual(messages, ["opened by a person", "a real crash"])
-        self.assertEqual(route, "github:review-bot+kokovial")
+        self.assertEqual(route, "github:kokovial+review-bot")
         ((ledger,),) = self.read(
             "SELECT text FROM ledger WHERE kind = 'round' AND text LIKE"
             " 'Babysit pass%'")
