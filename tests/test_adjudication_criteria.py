@@ -408,7 +408,41 @@ class AdjudicationCriteriaTests(LoopFixture):
             [NO_TEST_CRITERION],
             "[README.md:1](README.md:1), [the guide](README.md:1), "
             "README.md:1-1, `README.md:1-1`, `docs/Release Notes.md:1`, "
-            "`docs/12:30.md:1`")
+            "`docs/12:30.md:1`, [see README.md:1 for details](docs/absent.md), "
+            "[see [the] README.md:1 line][guide]")
+        self.assert_failed_naming_criterion_1("unwitnessed")
+
+    def test_a_parenthesis_opening_a_bare_path_is_part_of_the_file_name(self):
+        self.document("(Draft)README.md", "one\n")
+        self.adjudicate_open([NO_TEST_CRITERION], "(Draft)README.md:1")
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
+    def test_an_absent_path_opening_with_a_parenthesis_fails(self):
+        self.adjudicate_open([NO_TEST_CRITERION], "(README.md:1")
+        self.assert_failed_naming_criterion_1("unwitnessed")
+
+    def test_a_cited_line_passes_beside_a_test_name_the_candidate_lacks(self):
+        self.document("docs/protocol.md", "one\ntwo\n")
+        self.adjudicate_open(
+            [NO_TEST_CRITERION],
+            "the protocol (`docs/protocol.md:2`) shows "
+            "`tests/example.py::SampleTests::test_reads_records` as its example")
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
+    def test_a_cited_line_does_not_overturn_a_not_met_answer(self):
+        self.adjudicate_open([NO_TEST_CRITERION], reply=Reply(
+            "CRITERION 1: not met \u2014 `README.md:1` lacks it\nVERDICT: PASS"))
+        self.assert_failed_naming_criterion_1("not met")
+
+    def test_a_criterion_not_left_open_still_needs_each_named_test_to_exist(self):
+        self.loop(
+            Commit("first cut"), REQUEST_CHANGES, Commit("fix round 1"),
+            Reply("Blocker: a bug.\nCRITERION 1: met \u2014 README.md names it\n"
+                  "VERDICT: REQUEST_CHANGES"),
+            Commit("fix round 2"),
+            Reply("CRITERION 1: met \u2014 `README.md:1` and "
+                  "tests/test_absent.py::test_it\nVERDICT: PASS"),
+            provider=StubProvider(dict(a_task(), criteria=[NO_TEST_CRITERION])))
         self.assert_failed_naming_criterion_1("unwitnessed")
 
     def test_an_absolute_path_in_the_worktree_is_read_in_the_candidate(self):

@@ -77,8 +77,10 @@ def _left_open(conn, run_id, review_round, criteria):
                    and finding.get("line") in numbers})
 
 
+MD_LINK_RE = re.compile(
+    r"\[(?:[^\[\]]|\[[^\[\]]*\])*\](?:\([^)]*\)|\[[^\]]*\])")
 CITATION_RE = re.compile(
-    r"(?<!\S)\(?(`?)([^\s:`]+):(\d+)\1(?=[.,;:)]*(?:\s|$))")
+    r"(?:(?<!\S)|(?<=\()(?=`))(`?)([^\s:`]+):(\d+)\1(?=[.,;:)]*(?:\s|$))")
 SEAT_CHECKOUT_RE = re.compile(r"^/(?:[^/]+/)*holophyte-review-[^/]+/candidate/")
 
 
@@ -98,22 +100,23 @@ def _candidate_lines(path, wt, sha):
 def _cites_candidate_line(note, wt, sha):
     return any(
         1 <= int(line) <= _candidate_lines(_repository_path(path, wt), wt, sha)
-        for _, path, line in CITATION_RE.findall(note))
+        for _, path, line in CITATION_RE.findall(MD_LINK_RE.sub("[]", note)))
 
 
 def _criteria_gate(reply, criteria, wt, left_open, sha):
-    findings = criteria_findings(reply, criteria, wt)
-    flagged = {finding["line"] for finding in findings}
     block = criteria_block(reply)
     texts = dict(numbered(None, None, criteria))
+    cited = {n for n in left_open
+             if needs_no_test(texts[n]) and block.get(n, ("",))[0] == "met"
+             and _cites_candidate_line(block[n][1], wt, sha)}
+    findings = [finding for finding in criteria_findings(reply, criteria, wt)
+                if finding["line"] not in cited]
+    settled = cited | {finding["line"] for finding in findings}
     for n in left_open:
-        if n in flagged or test_references(block[n][1]):
-            continue
-        by_line = needs_no_test(texts[n])
-        if by_line and _cites_candidate_line(block[n][1], wt, sha):
+        if n in settled or test_references(block[n][1]):
             continue
         witness = ("a PATH:LINE in the candidate or a named test"
-                   if by_line else "a named test")
+                   if needs_no_test(texts[n]) else "a named test")
         message = (f"CRITERION C{n}: unwitnessed \u2014 the review round left "
                    f"it unmet or unwitnessed; only {witness} overturns that"
                    f"\n{texts[n]}")
