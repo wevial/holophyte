@@ -36,10 +36,10 @@ from holophyte.review.briefs import (
     tests_brief,
 )
 from holophyte.review.criterion_ids import numbered, parse
+from holophyte.review.json_reply import candidate_path
 from holophyte.review.reply_parsing import (
     DEFAULT_SEVERITY,
     MISSING_WITNESS_NOTE,
-    WORKSPACE_PREFIXES,
     _inside,
     criteria_block,
     criteria_findings,
@@ -81,10 +81,9 @@ CITED_LINE_RE = re.compile(r"([\w./][^\s:`'\"()]*):(\d+)\b")
 
 def _cites_candidate_line(note, wt, sha):
     for path, line in CITED_LINE_RE.findall(note):
-        for prefix in WORKSPACE_PREFIXES:
-            path = path.removeprefix(prefix)
-        blob = subprocess.run(["git", "cat-file", "blob", f"{sha}:{path}"],
-                              cwd=wt, capture_output=True).stdout
+        blob = subprocess.run(
+            ["git", "cat-file", "blob", f"{sha}:{candidate_path(path)}"],
+            cwd=wt, capture_output=True).stdout
         if 1 <= int(line) <= len(blob.splitlines()):
             return True
     return False
