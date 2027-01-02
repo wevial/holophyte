@@ -17,14 +17,17 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { LimitedMarkdown } from "./LimitedMarkdown";
 import { MediaLightbox, type MediaItem } from "./MediaLightbox";
 
+const SEND_BACK_ROUTE = "/actions/send-back";
+
 function SendBackBox({ base, run, label, onClose }: { base: string; run: number; label: string; onClose: () => void }) {
   const action = useAction();
+  const waiting = useInFlight(base, SEND_BACK_ROUTE, { run });
   const [note, setNote] = useState("");
   const noteId = useId();
   const refused = action.data != null && !action.data.ok ? action.data.detail : null;
-  const send = async () => {
-    const result = await action.mutateAsync({ label: "Send back", base, route: "/actions/send-back", body: { run, note }, said: `Sent ${label} back with your note.` });
-    if (result.ok) onClose();
+  const send = () => {
+    // Not `mutateAsync`: its answer would also close a box opened after this one.
+    action.mutate({ label: "Send back", base, route: SEND_BACK_ROUTE, body: { run, note }, said: `Sent ${label} back with your note.` }, { onSuccess: (result) => { if (result.ok) onClose(); } });
   };
   return (
     <div data-send-back className="basis-full">
@@ -41,7 +44,7 @@ function SendBackBox({ base, run, label, onClose }: { base: string; run: number;
       />
       <div className="mt-3 flex flex-wrap gap-2">
         <Btn onClick={onClose}>Cancel</Btn>
-        <Btn variant="primary" disabled={note.trim() === ""} busy={action.isPending} busyLabel="Sending…" onClick={() => void send()}>
+        <Btn variant="primary" disabled={note.trim() === ""} busy={waiting} busyLabel="Sending…" onClick={send}>
           Send
         </Btn>
       </div>

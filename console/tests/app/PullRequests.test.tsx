@@ -42,7 +42,7 @@ interface Daemon {
   /** A run's `/runs/N/merge` answer, or the status it fails with, over `readyRuns`. */
   answers?: Record<number, object | number>;
   ticketBody?: string;
-  sendBack?: { ok: boolean; detail: string };
+  sendBack?: { ok: boolean; detail: string } | Promise<{ ok: boolean; detail: string }>;
   markReady?: { ok: boolean; detail: string } | Promise<{ ok: boolean; detail: string }>;
   merge?: { ok: boolean; detail: string };
   /** What `demo` answers once mark-ready is posted; its `/attention` waits on `answer`. */
@@ -97,7 +97,7 @@ async function mount({ items, runs = [], actions = false, readyRuns = [9], answe
     }
     if (url.endsWith("/actions/send-back")) {
       await fetchImpl(url, init);
-      return Response.json(sendBack);
+      return Response.json(await sendBack);
     }
     if (url.endsWith("/actions/merge")) {
       await fetchImpl(url, init);
@@ -240,6 +240,39 @@ test("Send back posts the typed note for the run, keeps it on a refusal, and is 
   await openRow(9);
   expect(within(row()).getByRole("link", { name: "Open run" })).toBeTruthy();
   expect(within(row()).queryByRole("button", { name: "Send back with a note" })).toBeNull();
+});
+
+test("a waiting send-back whose box is closed holds the reopened box's Send, through a close and reopen of the row, and no other row's", async () => {
+  const seen = await mount({ items: [readyPark, threadPark], actions: true, readyRuns: [], sendBack: new Promise(() => {}) });
+  const click = async (name: string) => {
+    await act(async () => {
+      fireEvent.click(within(section()).getByRole("button", { name }));
+      await settle();
+    });
+  };
+  const write = async (note: string) => {
+    await click("Send back with a note");
+    fireEvent.change(within(section()).getByLabelText("Note for the factory"), { target: { value: note } });
+  };
+  await openRow(9);
+  await write("Rebase on main first");
+  await click("Send");
+  await click("Cancel");
+  await write("Rebase again");
+  await click("Sending…");
+  await openRow(9);
+  await openRow(9);
+  await write("Rebase once more");
+  await click("Sending…");
+  await openRow(9);
+
+  await openRow(10);
+  await write("Answer the thread");
+  await click("Send");
+  expect(seen.filter((request) => request.method === "POST").map(({ url, body }) => ({ url, body }))).toEqual([
+    { url: `${DEMO}/actions/send-back`, body: { run: 9, note: "Rebase on main first" } },
+    { url: `${DEMO}/actions/send-back`, body: { run: 10, note: "Answer the thread" } },
+  ]);
 });
 
 test("Mark ready for review confirms, posts the run and toasts on a draft with actions; a refusal shows its detail", async () => {

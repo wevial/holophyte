@@ -526,6 +526,58 @@ test("Abort and close posts the run, close and the reason, and adds pr_comment o
   ]);
 });
 
+const abortReason = () => within(openDetail()).queryByRole("textbox", { name: "Reason to abort" });
+const sendAbort = async (reason: string) => {
+  await press(inDetail("Abort"));
+  fireEvent.change(abortReason()!, { target: { value: reason } });
+  await press(inDetail("Send"));
+};
+
+test("a waiting Abort whose reason box is closed stays Aborting… while Requeue is opened and sent, and is sent once", async () => {
+  const action = fakeFetch({ ok: true, detail: "aborted" }, new Promise(() => {}));
+  await mount(daemon({ items: [stale], actions: true, act: action.fetchImpl }));
+  await sendAbort("stuck");
+  await press(inDetail("Cancel"));
+  await press(inDetail("More"));
+  await press(within(screen.getByRole("group", { name: "More actions" })).getByRole("button", { name: "Requeue" }));
+  const form = within(openDetail()).getByRole("group", { name: "Requeue DEMO-7" });
+  await press(inDetail("Aborting…"));
+  expect(abortReason()).toBeNull();
+  await press(within(form).getByRole("button", { name: "Requeue" }));
+  await press(inDetail("Aborting…"));
+  expect(abortReason()).toBeNull();
+  expect(action.seen.map(({ url, body }) => ({ url, body }))).toEqual([
+    { url: `${DEMO}/actions/abort`, body: { run: 7, close: false, note: "stuck" } },
+    { url: `${DEMO}/actions/requeue`, body: { ticket: "DEMO-7" } },
+  ]);
+});
+
+test("an Abort refused after its reason box was closed opens the box again and sends", async () => {
+  let answer = () => {};
+  const action = fakeFetch({ ok: false, detail: "run 7 is on another host" }, new Promise((resolve) => (answer = resolve)));
+  await mount(daemon({ items: [stale], actions: true, act: action.fetchImpl }));
+  await sendAbort("stuck");
+  await press(inDetail("Cancel"));
+  expect(inDetail("Aborting…").getAttribute("aria-busy")).toBe("true");
+  await act(async () => answer());
+  for (let round = 0; round < 3; round += 1) await act(settle);
+  await sendAbort("still stuck");
+  expect(action.seen.map(({ body }) => body)).toEqual([{ run: 7, close: false, note: "stuck" }, { run: 7, close: false, note: "still stuck" }]);
+});
+
+test("a waiting Requeue reads Requeuing… and opens no form after its row is closed and opened again", async () => {
+  const action = fakeFetch({ ok: true, detail: "requeued" }, new Promise(() => {}));
+  await mount(daemon({ items: [failedAt()], actions: true, act: action.fetchImpl }));
+  await press(inDetail("Requeue"));
+  await press(inForm("Requeue"));
+  await press(toggleOf("DEMO-11"));
+  expect(openKeys()).toEqual([]);
+  await press(toggleOf("DEMO-11"));
+  await press(inDetail("Requeuing…"));
+  expect(requeueForm()).toBeNull();
+  expect(action.seen.map(({ body }) => body)).toEqual([{ ticket: "DEMO-11" }]);
+});
+
 test("a host sweep row on a host with no named projects reads the root's actions and posts Run sweep at the root", async () => {
   const hostStatus = await Bun.file(new URL("host-status.json", SERVE)).json();
   const action = fakeFetch({ ok: true, detail: "started" });
