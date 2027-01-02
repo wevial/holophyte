@@ -78,6 +78,17 @@ class PausingCommit:
         return reply
 
 
+class Removal:
+    role = IMPLEMENT
+
+    def __init__(self, message, path):
+        self.message, self.path = message, path
+
+    def play(self, cwd, turn):
+        (cwd / self.path).unlink()
+        return Commit(self.message).play(cwd, turn)
+
+
 class CheckoutReply:
     """The adjudicator citing `README.md:1` by its absolute path in the
     checkout it read: the run's worktree, or the table seat's own."""
@@ -337,7 +348,8 @@ class AdjudicationCriteriaTests(LoopFixture):
         self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
 
     def adjudicate_open(self, criteria, *answers, verdict="PASS",
-                        status="not met", reply=None):
+                        status="not met", reply=None,
+                        fix=Commit("fix round 2")):
         """The last review round leaves every one of `criteria` at `status`;
         the adjudicator then replies with one `met` line an answer."""
         left = "".join(f"CRITERION {n}: {status} \u2014 not shown\n"
@@ -347,8 +359,7 @@ class AdjudicationCriteriaTests(LoopFixture):
         fake, _ = self.loop(
             Commit("first cut"), REQUEST_CHANGES, Commit("fix round 1"),
             Reply(f"Blocker: not shown.\n{left}VERDICT: REQUEST_CHANGES"),
-            Commit("fix round 2"),
-            reply or Reply(f"Judged.\n{met}VERDICT: {verdict}"),
+            fix, reply or Reply(f"Judged.\n{met}VERDICT: {verdict}"),
             provider=StubProvider(dict(a_task(), criteria=criteria)))
         self.assertEqual(fake.roles.count("adjudicate"), 1)
         return fake.turns[-1].goal
@@ -366,7 +377,9 @@ class AdjudicationCriteriaTests(LoopFixture):
 
     def test_a_cited_line_overturns_a_criterion_that_requires_no_test(self):
         self.adjudicate_open([NO_TEST_CRITERION],
-                             "`README.md:1` names the thing")
+                             "`README.md:2` names the thing",
+                             fix=Commit("fix round 2", path="README.md",
+                                        body="base\nthe thing\n"))
         self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
         self.assertEqual(self.read(
             "SELECT verdict FROM reviewRounds WHERE round = 3"), [("pass",)])
@@ -375,12 +388,17 @@ class AdjudicationCriteriaTests(LoopFixture):
         self.adjudicate_open([NO_TEST_CRITERION], "README.md names the thing")
         self.assert_failed_naming_criterion_1("unwitnessed")
 
-    def test_a_cited_file_the_candidate_lacks_fails(self):
-        self.adjudicate_open([NO_TEST_CRITERION], "docs/absent.md:1 names it")
+    def test_a_cited_file_the_candidate_removed_fails(self):
+        self.document("docs/guide.md", "one\n")
+        self.adjudicate_open([NO_TEST_CRITERION], "`docs/guide.md:1`",
+                             fix=Removal("fix round 2", "docs/guide.md"))
         self.assert_failed_naming_criterion_1("unwitnessed")
 
-    def test_a_cited_line_past_the_end_of_the_file_fails(self):
-        self.adjudicate_open([NO_TEST_CRITERION], "README.md:2 names it")
+    def test_a_cited_line_the_candidate_removed_fails(self):
+        self.document("docs/guide.md", "one\ntwo\n")
+        self.adjudicate_open([NO_TEST_CRITERION], "`docs/guide.md:2`",
+                             fix=Commit("fix round 2", path="docs/guide.md",
+                                        body="one\n"))
         self.assert_failed_naming_criterion_1("unwitnessed")
 
     def test_a_cited_line_alone_fails_a_criterion_without_the_phrase(self):
@@ -392,6 +410,18 @@ class AdjudicationCriteriaTests(LoopFixture):
         self.adjudicate_open([NO_TEST_CRITERION],
                              "`docs/Release Notes.md:2` names the thing",
                              status="unwitnessed")
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
+    def test_a_file_name_holding_a_time_is_read_to_its_last_colon(self):
+        self.document("docs/2027-01-02T12:30:00Z.md", "one\ntwo\n")
+        self.adjudicate_open([NO_TEST_CRITERION],
+                             "`docs/2027-01-02T12:30:00Z.md:2`")
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
+    def test_two_citations_in_one_quotation_are_read_apart(self):
+        self.document("docs/guide.md", "one\ntwo\n")
+        self.adjudicate_open([NO_TEST_CRITERION],
+                             "`docs/guide.md:2, README.md:1`")
         self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
 
     def test_an_absent_quoted_path_is_not_read_as_the_file_its_end_names(self):
@@ -421,6 +451,11 @@ class AdjudicationCriteriaTests(LoopFixture):
     def test_a_link_is_read_by_its_destination_not_its_label(self):
         self.adjudicate_open([NO_TEST_CRITERION],
                              "[README.md:1](/workspace/docs/README.md:1)")
+        self.assert_failed_naming_criterion_1("unwitnessed")
+
+    def test_a_link_label_gives_no_line_to_another_destination(self):
+        self.adjudicate_open([NO_TEST_CRITERION],
+                             "[docs/absent.md:1](README.md)")
         self.assert_failed_naming_criterion_1("unwitnessed")
 
     def test_an_absolute_path_in_the_worktree_is_read_in_the_candidate(self):

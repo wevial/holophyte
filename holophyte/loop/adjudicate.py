@@ -84,30 +84,43 @@ CITATION_RE = re.compile(
     r"|(?P<quote>`|\"(?![^\"]*`)|(?<!\w)'(?![^']*`))(?P<quoted>.+?)(?P=quote)"
     r"(?P<after>:\d+)?"
     r"|[\u201c\u2018](?P<curly>[^\u201d\u2019`]+)[\u201d\u2019]"
-    r"|(?<![^\s(\[{<*,;:=\u2013\u2014])(?P<bare>[\w./][^\s:`'\"()]*:\d+\b)")
-PATH_LINE_RE = re.compile(r"(.+?):(\d+)\b")
-LINK_LINE_RE = re.compile(r"#L(\d+)\b")
+    r"|(?<![^\s(\[{<*,;:=\u2013\u2014])(?P<bare>[\w./][^\s`'\"()\u2014]*)")
+PATH_LINE_RE = re.compile(r"(.+):(\d+)(?:[-\u2013,]\d+)*\W*")
+LEADING_PATH_LINE_RE = re.compile(r"(.+?):(\d+)(?:[-\u2013,]\d+)*:?[,;\s]")
+LINK_LINE_RE = re.compile(r"#L(\d+)\S*$")
 SEAT_CHECKOUT_RE = re.compile(r"^/(?:[^/]+/)*holophyte-review-[^/]+/candidate/")
 BLOB_HEADER_RE = re.compile(rb"[0-9a-f]+ blob (\d+)")
 
 
+def _path_lines(text):
+    text = text.strip("`* ")
+    readings = PATH_LINE_RE.fullmatch(text), LEADING_PATH_LINE_RE.match(text)
+    return [(cited[1], int(cited[2])) for cited in readings if cited]
+
+
+def _path_line(text):
+    return next(iter(_path_lines(text)), None)
+
+
 def _linked_citation(label, link):
     link = LINK_LINE_RE.sub(r":\1", unquote(link))
-    line = PATH_LINE_RE.search(label)
-    return link if PATH_LINE_RE.match(link) or not line else f"{link}:{line[2]}"
+    shown, linked = _path_line(label), _path_line(link)
+    if shown is None:
+        return linked
+    path, line = linked or (link, shown[1])
+    same = f"/{path}".endswith(f"/{shown[0]}") and line == shown[1]
+    return (path, line) if same else None
 
 
 def _cited_lines(note):
     for match in CITATION_RE.finditer(note):
         if match["link"] is not None:
-            text = _linked_citation(match["label"], match["link"])
+            cited = _linked_citation(match["label"], match["link"])
+            yield from [cited] if cited else []
         elif match["quoted"]:
-            text = match["quoted"] + (match["after"] or "")
+            yield from _path_lines(match["quoted"] + (match["after"] or ""))
         else:
-            text = match["curly"] or match["bare"]
-        cited = PATH_LINE_RE.match(text.strip("`* "))
-        if cited:
-            yield cited[1], int(cited[2])
+            yield from _path_lines(match["curly"] or match["bare"])
 
 
 def _repository_path(path, wt):
