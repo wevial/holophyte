@@ -320,15 +320,29 @@ def witness_text(gaps, names, when):
                    if names else "") + "\n"
 
 
+def needs_no_test(criterion):
+    return "no test is required" in criterion.lower()
+
+
 def left_open_brief(criteria, left_open):
     texts = dict(numbered(None, None, criteria))
     listed = "\n".join(f"C{n}. {texts[n]}" for n in left_open)
     if not listed:
         return ""
+    by_line = ", ".join(f"C{n}" for n in left_open if needs_no_test(texts[n]))
+    by_test = ", ".join(f"C{n}" for n in left_open
+                        if not needs_no_test(texts[n]))
     return ("The newest review round left these criteria unmet or "
-            f"unwitnessed:\n{listed}\nOnly a named test overturns that: a "
-            "`met` line for one of them must name a test that exists, or it "
-            "is read as unwitnessed and the verdict is FAIL.\n\n")
+            f"unwitnessed:\n{listed}\n"
+            + (f"Only a named test overturns that for {by_test}: a `met` line "
+               "must name a test that exists, or it is read as unwitnessed "
+               "and the verdict is FAIL.\n" if by_test else "")
+            + (f"No test is required for {by_line}: a `met` line must cite the "
+               "file and line you read as one plain `PATH:LINE`, such as "
+               "`docs/guide.md:12`: a path relative to the repository root, "
+               "with no spaces or colons, and one line number, not a link or "
+               "a range. Both must exist in the candidate, or it is read as "
+               "unwitnessed and the verdict is FAIL.\n" if by_line else "") + "\n")
 
 
 def stale_approval_brief(stale):

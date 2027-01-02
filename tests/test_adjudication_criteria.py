@@ -5,9 +5,11 @@ Run: python3 -m unittest discover -s tests -p 'test_adjudication_criteria.py' -v
 from __future__ import annotations
 
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -27,11 +29,14 @@ from loop_fixture import (  # noqa: E402
     VALID_BODY,
     LoopFixture,
     MergeModeFixture,
+    StubProvider,
+    a_task,
 )
 from pause_fixture import PauseReply  # noqa: E402
 
 import holophyte.pr.pr_media  # noqa: E402
 import store  # noqa: E402
+from holophyte.agents import review_workspace  # noqa: E402
 from holophyte.loop.review_round import round_prompt  # noqa: E402
 from holophyte.loop.stop import command, resume_paused  # noqa: E402
 from tests.test_mockup_review import fetched_mockup  # noqa: E402
@@ -50,6 +55,9 @@ MISTYPED = ("CRITERION 1: met \u2014 "
 EXACT = "CRITERION 1: met \u2014 tests/test_thing.py::test_it_works"
 LEFT_OPEN = ("The newest review round left these criteria unmet or "
              f"unwitnessed:\nC1. {CRITERION}\n")
+NO_TEST_CRITERION = ("Given `README.md`, when it is read, then it names the "
+                     "thing. (The lines read are the witness; No test is "
+                     "required.)")
 
 
 class PausingCommit:
@@ -68,6 +76,44 @@ class PausingCommit:
         finally:
             conn.close()
         return reply
+
+
+class Removal:
+    role = IMPLEMENT
+
+    def __init__(self, message, path):
+        self.message, self.path = message, path
+
+    def play(self, cwd, turn):
+        (cwd / self.path).unlink()
+        return Commit(self.message).play(cwd, turn)
+
+
+class CheckoutReply:
+    """The adjudicator citing `README.md:1` by its absolute path in the
+    checkout it read: the run's worktree, or the table seat's own."""
+    role = "adjudicate"
+    VERDICT = "CRITERION 1: met \u2014 `{}/README.md:1`\nVERDICT: PASS"
+
+    def __init__(self, test, seat):
+        self.test, self.seat = test, seat
+
+    def play(self, cwd, turn):
+        if not self.seat:
+            return self.VERDICT.format(cwd)
+        head = self.test.git("rev-parse", "HEAD", cwd=cwd).strip()
+        review_workspace.publish_review_refs(cwd, self.test.base, head)
+        self.test.addCleanup(review_workspace.cleanup_review_refs, cwd, None)
+        seat = SimpleNamespace(
+            turn=lambda goal: ["sh", "-c", "pwd"], named=" ".join,
+            reported_session=lambda output, ask: None)
+        env = {key: value for key, value in os.environ.items()
+               if key != "HOLOPHYTE_REVIEW_RESUME"}
+        with review_workspace.review_scratch(cwd) as scratch:
+            checkout = review_workspace.table_review(
+                seat, "judge", cwd, scratch, 60, env, "adjudicate")
+        self.test.assertNotEqual(Path(checkout), cwd)
+        return self.VERDICT.format(checkout)
 
 
 class AdjudicationCriteriaTests(LoopFixture):
@@ -300,6 +346,122 @@ class AdjudicationCriteriaTests(LoopFixture):
 
         self.assertNotIn(LEFT_OPEN, fake.turns[-1].goal)
         self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
+    def adjudicate_open(self, criteria, *answers, verdict="PASS",
+                        reply=None, fix=Commit("fix round 2")):
+        """The last review round leaves every one of `criteria` not met;
+        the adjudicator then replies with one `met` line an answer."""
+        left = "".join(f"CRITERION {n}: not met \u2014 not shown\n"
+                       for n in range(1, len(criteria) + 1))
+        met = "".join(f"CRITERION {n}: met \u2014 {answer}\n"
+                      for n, answer in enumerate(answers, 1))
+        fake, _ = self.loop(
+            Commit("first cut"), REQUEST_CHANGES, Commit("fix round 1"),
+            Reply(f"Blocker: not shown.\n{left}VERDICT: REQUEST_CHANGES"),
+            fix, reply or Reply(f"Judged.\n{met}VERDICT: {verdict}"),
+            provider=StubProvider(dict(a_task(), criteria=criteria)))
+        self.assertEqual(fake.roles.count("adjudicate"), 1)
+        return fake.turns[-1].goal
+
+    def document(self, path, body):
+        file = self.target / path
+        file.parent.mkdir(exist_ok=True)
+        file.write_text(body)
+        self.git("add", "-A")
+        self.git("commit", "-qm", f"add {path}")
+        self.base = self.git("rev-parse", "main").strip()
+
+    def test_a_cited_line_overturns_a_criterion_that_requires_no_test(self):
+        self.adjudicate_open([NO_TEST_CRITERION],
+                             "`README.md:2` names the thing",
+                             fix=Commit("fix round 2", path="README.md",
+                                        body="base\nthe thing\n"))
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+        self.assertEqual(self.read(
+            "SELECT verdict FROM reviewRounds WHERE round = 3"), [("pass",)])
+
+    def test_prose_alone_fails_a_criterion_that_requires_no_test(self):
+        self.adjudicate_open([NO_TEST_CRITERION], "README.md names the thing")
+        self.assert_failed_naming_criterion_1("unwitnessed")
+
+    def test_a_cited_file_the_candidate_removed_fails(self):
+        self.document("docs/guide.md", "one\n")
+        self.adjudicate_open([NO_TEST_CRITERION], "`docs/guide.md:1`",
+                             fix=Removal("fix round 2", "docs/guide.md"))
+        self.assert_failed_naming_criterion_1("unwitnessed")
+
+    def test_a_cited_line_the_candidate_removed_fails(self):
+        self.document("docs/guide.md", "one\ntwo\n")
+        self.adjudicate_open([NO_TEST_CRITERION], "`docs/guide.md:2`",
+                             fix=Commit("fix round 2", path="docs/guide.md",
+                                        body="one\n"))
+        self.assert_failed_naming_criterion_1("unwitnessed")
+
+    def test_a_cited_line_alone_fails_a_criterion_without_the_phrase(self):
+        self.adjudicate_open([CRITERION], "README.md:1 names the thing")
+        self.assert_failed_naming_criterion_1("unwitnessed")
+
+    def test_a_line_cited_in_any_other_form_fails(self):
+        for path in ("docs/Release Notes.md", "docs/12:30.md"):
+            self.document(path, "one\n")
+        self.adjudicate_open(
+            [NO_TEST_CRITERION],
+            "[README.md:1](README.md:1), [the guide](README.md:1), "
+            "README.md:1-1, `README.md:1-1`, `docs/Release Notes.md:1`, "
+            "`docs/12:30.md:1`, [see README.md:1 for details](docs/absent.md), "
+            "[see [the] README.md:1 line][guide]")
+        self.assert_failed_naming_criterion_1("unwitnessed")
+
+    def test_a_parenthesis_opening_a_bare_path_is_part_of_the_file_name(self):
+        self.document("(Draft)README.md", "one\n")
+        self.adjudicate_open([NO_TEST_CRITERION], "(Draft)README.md:1")
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
+    def test_an_absent_path_opening_with_a_parenthesis_fails(self):
+        self.adjudicate_open([NO_TEST_CRITERION], "(README.md:1")
+        self.assert_failed_naming_criterion_1("unwitnessed")
+
+    def test_a_cited_line_passes_beside_a_test_name_the_candidate_lacks(self):
+        self.document("docs/protocol.md", "one\ntwo\n")
+        self.adjudicate_open(
+            [NO_TEST_CRITERION],
+            "the protocol (`docs/protocol.md:2`) shows "
+            "`tests/example.py::SampleTests::test_reads_records` as its example")
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
+    def test_a_cited_line_does_not_overturn_a_not_met_answer(self):
+        self.adjudicate_open([NO_TEST_CRITERION], reply=Reply(
+            "CRITERION 1: not met \u2014 `README.md:1` lacks it\nVERDICT: PASS"))
+        self.assert_failed_naming_criterion_1("not met")
+
+    def test_a_criterion_not_left_open_still_needs_each_named_test_to_exist(self):
+        self.loop(
+            Commit("first cut"), REQUEST_CHANGES, Commit("fix round 1"),
+            Reply("Blocker: a bug.\nCRITERION 1: met \u2014 README.md names it\n"
+                  "VERDICT: REQUEST_CHANGES"),
+            Commit("fix round 2"),
+            Reply("CRITERION 1: met \u2014 `README.md:1` and "
+                  "tests/test_absent.py::test_it\nVERDICT: PASS"),
+            provider=StubProvider(dict(a_task(), criteria=[NO_TEST_CRITERION])))
+        self.assert_failed_naming_criterion_1("unwitnessed")
+
+    def test_an_absolute_path_in_the_worktree_is_read_in_the_candidate(self):
+        self.adjudicate_open([NO_TEST_CRITERION],
+                             reply=CheckoutReply(self, seat=False))
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
+    def test_an_absolute_path_in_a_seat_checkout_is_read_in_the_candidate(self):
+        self.adjudicate_open([NO_TEST_CRITERION],
+                             reply=CheckoutReply(self, seat=True))
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
+    def test_the_prompt_asks_each_open_criterion_for_its_own_witness(self):
+        prompt = self.adjudicate_open([NO_TEST_CRITERION, CRITERION],
+                                      verdict="FAIL")
+        self.assertIn("No test is required for C1: a `met` line must cite the "
+                      "file and line", prompt)
+        self.assertIn("Only a named test overturns that for C2: a `met` line "
+                      "must name a test that exists", prompt)
 
 
 class SteeredAdjudicationTests(SteerFixture):

@@ -1,7 +1,10 @@
 """The terminal adjudication: one bare verdict once the review rounds are spent."""
 import json
+import re
+import subprocess
 from collections import Counter
 from functools import partial
+from pathlib import Path
 from time import time
 
 import store
@@ -29,10 +32,12 @@ from holophyte.review.briefs import (
     criteria_brief,
     evidence_brief,
     left_open_brief,
+    needs_no_test,
     test_name_listing,
     tests_brief,
 )
 from holophyte.review.criterion_ids import numbered, parse
+from holophyte.review.json_reply import candidate_path
 from holophyte.review.reply_parsing import (
     DEFAULT_SEVERITY,
     MISSING_WITNESS_NOTE,
@@ -72,16 +77,48 @@ def _left_open(conn, run_id, review_round, criteria):
                    and finding.get("line") in numbers})
 
 
-def _criteria_gate(reply, criteria, wt, left_open):
-    findings = criteria_findings(reply, criteria, wt)
-    flagged = {finding["line"] for finding in findings}
+MD_LINK_RE = re.compile(
+    r"\[(?:[^\[\]]|\[[^\[\]]*\])*\](?:\([^)]*\)|\[[^\]]*\])")
+CITATION_RE = re.compile(
+    r"(?:(?<!\S)|(?<=\()(?=`))(`?)([^\s:`]+):(\d+)\1(?=[.,;:)]*(?:\s|$))")
+SEAT_CHECKOUT_RE = re.compile(r"^/(?:[^/]+/)*holophyte-review-[^/]+/candidate/")
+
+
+def _repository_path(path, wt):
+    for root in (Path(wt), Path(wt).resolve()):
+        if Path(path).is_relative_to(root):
+            return str(Path(path).relative_to(root))
+    return candidate_path(SEAT_CHECKOUT_RE.sub("", path))
+
+
+def _candidate_lines(path, wt, sha):
+    shown = subprocess.run(["git", "cat-file", "blob", f"{sha}:{path}"],
+                           cwd=wt, capture_output=True)
+    return len(shown.stdout.splitlines())
+
+
+def _cites_candidate_line(note, wt, sha):
+    return any(
+        1 <= int(line) <= _candidate_lines(_repository_path(path, wt), wt, sha)
+        for _, path, line in CITATION_RE.findall(MD_LINK_RE.sub("[]", note)))
+
+
+def _criteria_gate(reply, criteria, wt, left_open, sha):
     block = criteria_block(reply)
     texts = dict(numbered(None, None, criteria))
+    cited = {n for n in left_open
+             if needs_no_test(texts[n]) and block.get(n, ("",))[0] == "met"
+             and _cites_candidate_line(block[n][1], wt, sha)}
+    findings = [finding for finding in criteria_findings(reply, criteria, wt)
+                if finding["line"] not in cited]
+    settled = cited | {finding["line"] for finding in findings}
     for n in left_open:
-        if n in flagged or test_references(block[n][1]):
+        if n in settled or test_references(block[n][1]):
             continue
+        witness = ("a PATH:LINE in the candidate or a named test"
+                   if needs_no_test(texts[n]) else "a named test")
         message = (f"CRITERION C{n}: unwitnessed \u2014 the review round left "
-                   "it unmet or unwitnessed; only a named test overturns that"
+                   f"it unmet or unwitnessed; only {witness} overturns that"
                    f"\n{texts[n]}")
         findings.append({"path": store.CRITERIA_PATH, "line": n,
                          "severity": DEFAULT_SEVERITY,
@@ -185,7 +222,7 @@ def _recited(project, conn, run_id, wt, beat_s, base_sha, sha, reply, refused,
         raise
     recited, restated = _recited_lines(reply, recite, refused)
     return recite, recited, _criteria_gate(f"{reply}\n{restated}", criteria,
-                                           wt, left_open)
+                                           wt, left_open, sha)
 
 
 def _evidence_brief(project, wt, task_id, ticket):
@@ -292,7 +329,7 @@ def _terminal_adjudication(project, conn, run_id, provider, task_id, task,
     if (not recorded and decision == "PASS" and criteria
             and not criteria_block(reply)):
         raise InfraFailure("terminal adjudication PASS named no criterion")
-    refused = (_criteria_gate(reply, criteria, wt, left_open)
+    refused = (_criteria_gate(reply, criteria, wt, left_open, sha)
                if decision == "PASS" else [])
     record = None if recorded and not pending.get("unrecorded") else partial(
         record_round, project, conn, run_id, cap + 1, "adjudicate", reply,

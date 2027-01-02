@@ -154,6 +154,16 @@ verdict line says. So:
 - Write criteria as "a test witnesses this", and mean it. The full list of
   rules the reviewer enforces sits in the comment above the acceptance
   criteria in `ticketTemplate.md`, where the author reads it before drafting.
+- When a criterion is only about wording or documentation, end it with the
+  phrase `no test is required`, as in
+  "(`docs/config.md` is the witness; no test is required.)". Keep the
+  criterion on one line, as a wrapped line is not read. Use the phrase for
+  nothing else: if the last review round leaves such a criterion open, the
+  final check then needs a file and line in the candidate instead of a named
+  test, written as one plain `docs/config.md:12`: a path from the repository
+  root with no spaces or colons, and one line number. Prose alone, a link, a
+  line range, or a file or line the candidate lacks still fails the run. An
+  open criterion without the phrase still needs a named test.
 - Keep visual passes, re-renders of gitignored output, and "on the writer
   host" checks out of the criteria; they are operator steps, recorded in
   the ledger after the merge.
