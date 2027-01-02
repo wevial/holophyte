@@ -181,3 +181,27 @@ test("a draft stays with its ticket: moving to another ticket's page closes the 
   expect((within(box()).getByRole("textbox", { name: "Steer note" }) as HTMLTextAreaElement).value).toBe("");
   expect(action.seen).toEqual([]);
 });
+
+test("a waiting steer whose box is closed holds the reopened box's send, and its answer keeps the next note and lets it go", async () => {
+  let answer = () => {};
+  const action = fakeFetch({ ok: true, detail: "DEMO-3 steered" }, new Promise((resolve) => (answer = resolve)));
+  await mount("DEMO-3", { act: action.fetchImpl });
+  await press("Steer", document.body);
+  await type("reuse --act");
+  await press("Save amendment");
+  await press("Cancel");
+  await press("Steer", document.body);
+  await type("add a criterion");
+  await press("Sending…");
+  await press("This run");
+  await press("Sending…");
+  expect(action.seen.map(({ body }) => body)).toEqual([{ ticket: "DEMO-3", note: "reuse --act", hint: false }]);
+
+  await act(async () => answer());
+  for (let round = 0; round < 4; round += 1) await act(settle);
+  expect((within(box()).getByRole("textbox", { name: "Steer note" }) as HTMLTextAreaElement).value).toBe("add a criterion");
+  await press("Send to run 9");
+  expect(action.seen.map(({ body }) => body)).toEqual([
+    { ticket: "DEMO-3", note: "reuse --act", hint: false }, { ticket: "DEMO-3", note: "add a criterion", hint: true },
+  ]);
+});

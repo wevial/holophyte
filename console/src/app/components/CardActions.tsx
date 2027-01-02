@@ -4,13 +4,13 @@ import { useContext, useRef, useState, type KeyboardEvent } from "react";
 import { NO_PR_URL } from "./RowActions";
 import { ReasonAction } from "./ReasonAction";
 import { RequeueForm } from "./RequeueForm";
-import { NOT_WIRED, ROOT_LABELS, ROUTES } from "../../lib/actions";
+import { NOT_WIRED, RESTART_LABEL, ROOT_LABELS, ROUTES } from "../../lib/actions";
 import { ABORT, ABORT_CLOSE, OPEN_PR, RESUME, RUN_SWEEP, type NeedsYouEntry, type PrFacts } from "../../lib/attention";
 import { projectName } from "../../lib/derive";
 import { UNREACHABLE, type HostRecord } from "../../lib/hosts";
 import { prLabel } from "../../lib/shipped";
 import type { AttentionItem } from "../../lib/types";
-import { useAction } from "../actions";
+import { useAction, useInFlight } from "../actions";
 import type { ContractBodies } from "../fleet";
 import { readinessQuery } from "../queries";
 import { runPage } from "../run";
@@ -27,6 +27,7 @@ const MERGE_BYPASS = "Merge without review";
 const isMerge = (label: string | undefined) => label === MERGE || label === MERGE_BYPASS;
 const PR_COMMENT = "Comment on the PR (optional)";
 const REQUEUE = "Requeue";
+const RESUME_ROUTE = "/actions/resume";
 const REASONED = new Set([RESUME, ABORT, ABORT_CLOSE, REQUEUE]);
 
 export const BUSY: Record<string, string> = {
@@ -116,13 +117,28 @@ function MergeFacts({ base, run, title, ticket, refused }: { base: string; run: 
   );
 }
 
+/** Which of the card's actions on `run` and `ticket` at `base` wait for
+ *  their answer, whichever card or page sent them. */
+function useWaiting(base: string, run: number | null, ticket: string | null): Record<string, boolean> {
+  return {
+    [RESUME]: useInFlight(base, RESUME_ROUTE, { ticket }),
+    [REQUEUE]: useInFlight(base, ROUTES[REQUEUE]!, { ticket }),
+    [ABORT]: useInFlight(base, ROUTES[ABORT]!, { run, close: false }),
+    [ABORT_CLOSE]: useInFlight(base, ROUTES[ABORT_CLOSE]!, { run, close: true }),
+    [MERGE]: useInFlight(base, ROUTES[MERGE]!, { run, bypass_review: undefined }),
+    [MERGE_BYPASS]: useInFlight(base, ROUTES[MERGE]!, { run, bypass_review: true }),
+    [RESTART_LABEL]: useInFlight(base, ROUTES[RESTART_LABEL]!, {}),
+  };
+}
+
 const linkBtn = "btn no-underline";
 
 /** The focus card's actions: its first label as the one primary button,
  *  the rest under More, then "Open run" and "Open ticket"; `only="primary"`
  *  draws the primary alone; `bypassReview` makes its Merge the one that
- *  bypasses the required review. Each post runs through `useAction()`; a refusal
- *  shows the daemon's detail under them, a taken one calls `onActed`. */
+ *  bypasses the required review. Each post runs through `useAction()` and keeps
+ *  its own button busy until it is answered; a refusal shows the daemon's
+ *  detail under them, a taken one calls `onActed`. */
 export function CardActions({
   entry,
   host,
@@ -150,17 +166,18 @@ export function CardActions({
   const mergeRef = useRef<HTMLButtonElement>(null);
   const requeueRef = useRef<HTMLButtonElement>(null);
   const { item } = entry;
-  if (item.kind === UNREACHABLE || host == null) return null;
   const run = num(item.run);
-  const runTarget = run == null || host.status == null ? null : runPage(host.status.project, run);
   const ticket = str(item.ticket);
+  const waiting = useWaiting(host?.base ?? "", run, ticket);
+  if (item.kind === UNREACHABLE || host == null) return null;
+  const runTarget = run == null || host.status == null ? null : runPage(host.status.project, run);
   const ticketUrl = str(item.ticket_url);
   const prUrl = str(item.pr_url);
   const merge = bypassReview ? MERGE_BYPASS : MERGE;
   const [primary, ...more] = entry.readyToMerge ? [merge, ...actions.filter((label) => label !== MERGE)] : actions;
   const on = (primary != null && ROOT_LABELS.has(primary) ? host.host_status?.actions : host.status?.actions) === true;
-  const pending = action.isPending ? action.variables?.label : undefined;
   const last = action.variables?.label;
+  const busy = (label: string) => waiting[label] ?? (action.isPending && last === label);
   const refused = action.data != null && !action.data.ok && last != null && !REASONED.has(last) && !isMerge(last) ? action.data.detail : null;
 
   const post = async (label: string, route: string, body: Record<string, unknown>) => {
@@ -218,7 +235,7 @@ export function CardActions({
         key={label}
         ref={isMerge(label) ? mergeRef : label === REQUEUE ? requeueRef : undefined}
         variant={variant}
-        busy={pending === label}
+        busy={busy(label)}
         busyLabel={BUSY[label]}
         disabled={press == null}
         title={titleOf(label)}
@@ -261,7 +278,7 @@ export function CardActions({
         <ReasonAction
           key={reasoning}
           daemon={{ base: host.base, actions: true }}
-          route={reasoning === RESUME ? "/actions/resume" : ROUTES[reasoning]!}
+          route={reasoning === RESUME ? RESUME_ROUTE : ROUTES[reasoning]!}
           body={reasoning === RESUME ? { ticket } : { run, close: reasoning === ABORT_CLOSE, ...(reasoning === ABORT_CLOSE && prComment.trim() ? { pr_comment: prComment } : {}) }}
           label={reasoning}
           defaultOpen
@@ -279,7 +296,7 @@ export function CardActions({
       {on && requeueing && ticket != null && (
         <RequeueForm
           ticket={ticket}
-          busy={pending === REQUEUE}
+          busy={busy(REQUEUE)}
           refused={action.data != null && !action.data.ok && last === REQUEUE ? action.data.detail : null}
           onRequeue={(body) => void requeue(body)}
           onCancel={closeRequeue}
@@ -297,7 +314,7 @@ export function CardActions({
           confirm={`Merge ${prOf(item)}`}
           confirmVariant={bypassReview ? "danger-fill" : undefined}
           busyLabel={BUSY[merge]!}
-          busy={pending === merge}
+          busy={busy(merge)}
           onConfirm={() => void confirmMerge()}
           onCancel={closeMerge}
         >

@@ -1,24 +1,27 @@
 import { useId, useState } from "react";
-import { useAction } from "../actions";
+import { useAction, useInFlight } from "../actions";
 import { Btn } from "./Btn";
 
+const STEER_ROUTE = "/actions/steer";
 const TOGGLE = "min-h-9 cursor-pointer px-3 font-mono text-[11px] font-medium uppercase leading-none tracking-[0.1em] text-ink-2 aria-pressed:bg-ink aria-pressed:text-paper";
 
 /** The Steer box: a hint for `liveRun`, offered only while one is live, or
  *  an amendment to `ticketKey`, posted to `/actions/steer` at `base`. A taken
- *  note calls `onClose`; a refusal keeps the note and shows the daemon's detail. */
+ *  note calls `onClose`; a refusal keeps the note and shows the daemon's detail.
+ *  One note to a ticket waits at a time, even from a box closed since. */
 export function SteerBox({ ticketKey, base, liveRun, onClose }: { ticketKey: string; base: string; liveRun: number | null; onClose: () => void }) {
   const action = useAction();
+  const waiting = useInFlight(base, STEER_ROUTE, { ticket: ticketKey });
   const [toRun, setToRun] = useState(false);
   const [note, setNote] = useState("");
   const ids = { label: useId(), group: useId(), line: useId() };
   const hint = toRun && liveRun != null;
   const refused = action.data != null && !action.data.ok ? action.data.detail : null;
 
-  const send = async () => {
+  const send = () => {
     const said = hint ? `Steer note sent to run ${liveRun}.` : `Amendment saved to ${ticketKey}.`;
-    const result = await action.mutateAsync({ label: "Steer", base, route: "/actions/steer", body: { ticket: ticketKey, note, hint }, said });
-    if (result.ok) onClose();
+    // Not `mutateAsync`: its answer would also close a box opened after this one.
+    action.mutate({ label: "Steer", base, route: STEER_ROUTE, body: { ticket: ticketKey, note, hint }, said }, { onSuccess: (result) => { if (result.ok) onClose(); } });
   };
 
   return (
@@ -55,7 +58,7 @@ export function SteerBox({ ticketKey, base, liveRun, onClose }: { ticketKey: str
       </p>
       <div className="mt-3 flex flex-wrap gap-2">
         <Btn onClick={onClose}>Cancel</Btn>
-        <Btn variant="primary" disabled={note.trim() === ""} busy={action.isPending} busyLabel="Sending…" onClick={() => void send()}>
+        <Btn variant="primary" disabled={note.trim() === ""} busy={waiting} busyLabel="Sending…" onClick={send}>
           {hint ? `Send to run ${liveRun}` : "Save amendment"}
         </Btn>
       </div>
