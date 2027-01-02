@@ -5,9 +5,11 @@ Run: python3 -m unittest discover -s tests -p 'test_adjudication_criteria.py' -v
 from __future__ import annotations
 
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -34,6 +36,7 @@ from pause_fixture import PauseReply  # noqa: E402
 
 import holophyte.pr.pr_media  # noqa: E402
 import store  # noqa: E402
+from holophyte.agents import review_workspace  # noqa: E402
 from holophyte.loop.review_round import round_prompt  # noqa: E402
 from holophyte.loop.stop import command, resume_paused  # noqa: E402
 from tests.test_mockup_review import fetched_mockup  # noqa: E402
@@ -73,6 +76,33 @@ class PausingCommit:
         finally:
             conn.close()
         return reply
+
+
+class CheckoutReply:
+    """The adjudicator citing `README.md:1` by its absolute path in the
+    checkout it read: the run's worktree, or the table seat's own."""
+    role = "adjudicate"
+    VERDICT = "CRITERION 1: met \u2014 `{}/README.md:1`\nVERDICT: PASS"
+
+    def __init__(self, test, seat):
+        self.test, self.seat = test, seat
+
+    def play(self, cwd, turn):
+        if not self.seat:
+            return self.VERDICT.format(cwd)
+        head = self.test.git("rev-parse", "HEAD", cwd=cwd).strip()
+        review_workspace.publish_review_refs(cwd, self.test.base, head)
+        self.test.addCleanup(review_workspace.cleanup_review_refs, cwd, None)
+        seat = SimpleNamespace(
+            turn=lambda goal: ["sh", "-c", "pwd"], named=" ".join,
+            reported_session=lambda output, ask: None)
+        env = {key: value for key, value in os.environ.items()
+               if key != "HOLOPHYTE_REVIEW_RESUME"}
+        with review_workspace.review_scratch(cwd) as scratch:
+            checkout = review_workspace.table_review(
+                seat, "judge", cwd, scratch, 60, env, "adjudicate")
+        self.test.assertNotEqual(Path(checkout), cwd)
+        return self.VERDICT.format(checkout)
 
 
 class AdjudicationCriteriaTests(LoopFixture):
@@ -306,20 +336,33 @@ class AdjudicationCriteriaTests(LoopFixture):
         self.assertNotIn(LEFT_OPEN, fake.turns[-1].goal)
         self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
 
-    def adjudicate_open(self, criteria, *answers, verdict="PASS"):
-        """The last review round leaves every one of `criteria` unwitnessed;
+    def adjudicate_open(self, criteria, *answers, verdict="PASS",
+                        status="not met", reply=None):
+        """The last review round leaves every one of `criteria` at `status`;
         the adjudicator then replies with one `met` line an answer."""
-        left = "".join(f"CRITERION {n}: unwitnessed \u2014 not shown\n"
+        left = "".join(f"CRITERION {n}: {status} \u2014 not shown\n"
                        for n in range(1, len(criteria) + 1))
         met = "".join(f"CRITERION {n}: met \u2014 {answer}\n"
                       for n, answer in enumerate(answers, 1))
         fake, _ = self.loop(
             Commit("first cut"), REQUEST_CHANGES, Commit("fix round 1"),
             Reply(f"Blocker: not shown.\n{left}VERDICT: REQUEST_CHANGES"),
-            Commit("fix round 2"), Reply(f"Judged.\n{met}VERDICT: {verdict}"),
+            Commit("fix round 2"),
+            reply or Reply(f"Judged.\n{met}VERDICT: {verdict}"),
             provider=StubProvider(dict(a_task(), criteria=criteria)))
         self.assertEqual(fake.roles.count("adjudicate"), 1)
         return fake.turns[-1].goal
+
+    def document(self, path, body=None, *, link=None):
+        file = self.target / path
+        file.parent.mkdir(exist_ok=True)
+        if link is None:
+            file.write_text(body)
+        else:
+            file.symlink_to(link)
+        self.git("add", "-A")
+        self.git("commit", "-qm", f"add {path}")
+        self.base = self.git("rev-parse", "main").strip()
 
     def test_a_cited_line_overturns_a_criterion_that_requires_no_test(self):
         self.adjudicate_open([NO_TEST_CRITERION],
@@ -343,6 +386,52 @@ class AdjudicationCriteriaTests(LoopFixture):
     def test_a_cited_line_alone_fails_a_criterion_without_the_phrase(self):
         self.adjudicate_open([CRITERION], "README.md:1 names the thing")
         self.assert_failed_naming_criterion_1("unwitnessed")
+
+    def test_a_quoted_path_with_a_space_is_read_whole(self):
+        self.document("docs/Release Notes.md", "one\ntwo\n")
+        self.adjudicate_open([NO_TEST_CRITERION],
+                             "`docs/Release Notes.md:2` names the thing",
+                             status="unwitnessed")
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
+    def test_an_absent_quoted_path_is_not_read_as_the_file_its_end_names(self):
+        self.document("Notes.md", "one\ntwo\n")
+        self.adjudicate_open([NO_TEST_CRITERION],
+                             "`docs/Missing Notes.md:2` names the thing")
+        self.assert_failed_naming_criterion_1("unwitnessed")
+
+    def test_a_cited_symlink_is_read_as_the_document_it_names(self):
+        self.document("docs/guide.md", "one\ntwo\n")
+        self.document("docs/alias.md", link="guide.md")
+        self.adjudicate_open([NO_TEST_CRITERION], "`docs/alias.md:2`")
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
+    def test_a_cited_dangling_symlink_fails(self):
+        self.document("docs/alias.md", link="absent.md")
+        self.adjudicate_open([NO_TEST_CRITERION], "`docs/alias.md:1`")
+        self.assert_failed_naming_criterion_1("unwitnessed")
+
+    def test_a_cited_symlink_to_a_file_outside_the_candidate_fails(self):
+        outside = self.db.parent / "outside.md"
+        outside.write_text("one\n")
+        self.document("docs/alias.md", link=outside)
+        self.adjudicate_open([NO_TEST_CRITERION], "`docs/alias.md:1`")
+        self.assert_failed_naming_criterion_1("unwitnessed")
+
+    def test_a_link_is_read_by_its_destination_not_its_label(self):
+        self.adjudicate_open([NO_TEST_CRITERION],
+                             "[README.md:1](/workspace/docs/README.md:1)")
+        self.assert_failed_naming_criterion_1("unwitnessed")
+
+    def test_an_absolute_path_in_the_worktree_is_read_in_the_candidate(self):
+        self.adjudicate_open([NO_TEST_CRITERION],
+                             reply=CheckoutReply(self, seat=False))
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
+    def test_an_absolute_path_in_a_seat_checkout_is_read_in_the_candidate(self):
+        self.adjudicate_open([NO_TEST_CRITERION],
+                             reply=CheckoutReply(self, seat=True))
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
 
     def test_the_prompt_asks_each_open_criterion_for_its_own_witness(self):
         prompt = self.adjudicate_open([NO_TEST_CRITERION, CRITERION],

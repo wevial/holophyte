@@ -1,10 +1,13 @@
 """The terminal adjudication: one bare verdict once the review rounds are spent."""
 import json
+import os
 import re
 import subprocess
 from collections import Counter
 from functools import partial
+from pathlib import Path
 from time import time
+from urllib.parse import unquote
 
 import store
 import store.read
@@ -76,17 +79,58 @@ def _left_open(conn, run_id, review_round, criteria):
                    and finding.get("line") in numbers})
 
 
-CITED_LINE_RE = re.compile(r"([\w./][^\s:`'\"()]*):(\d+)\b")
+CITATION_RE = re.compile(
+    r"\[(?P<label>[^\]]*)\]\(<?(?P<link>(?:[^()]|\([^()]*\))*?)>?\)"
+    r"|(?P<quote>`|\"(?![^\"]*`)|(?<!\w)'(?![^']*`))(?P<quoted>.+?)(?P=quote)"
+    r"(?P<after>:\d+)?"
+    r"|[\u201c\u2018](?P<curly>[^\u201d\u2019`]+)[\u201d\u2019]"
+    r"|(?<![^\s(\[{<*,;:=\u2013\u2014])(?P<bare>[\w./][^\s:`'\"()]*:\d+\b)")
+PATH_LINE_RE = re.compile(r"(.+?):(\d+)\b")
+LINK_LINE_RE = re.compile(r"#L(\d+)\b")
+SEAT_CHECKOUT_RE = re.compile(r"^/(?:[^/]+/)*holophyte-review-[^/]+/candidate/")
+BLOB_HEADER_RE = re.compile(rb"[0-9a-f]+ blob (\d+)")
+
+
+def _linked_citation(label, link):
+    link = LINK_LINE_RE.sub(r":\1", unquote(link))
+    line = PATH_LINE_RE.search(label)
+    return link if PATH_LINE_RE.match(link) or not line else f"{link}:{line[2]}"
+
+
+def _cited_lines(note):
+    for match in CITATION_RE.finditer(note):
+        if match["link"] is not None:
+            text = _linked_citation(match["label"], match["link"])
+        elif match["quoted"]:
+            text = match["quoted"] + (match["after"] or "")
+        else:
+            text = match["curly"] or match["bare"]
+        cited = PATH_LINE_RE.match(text.strip("`* "))
+        if cited:
+            yield cited[1], int(cited[2])
+
+
+def _repository_path(path, wt):
+    for root in (Path(wt), Path(wt).resolve()):
+        if Path(path).is_relative_to(root):
+            return str(Path(path).relative_to(root))
+    return candidate_path(SEAT_CHECKOUT_RE.sub("", path))
+
+
+def _candidate_document(path, wt, sha):
+    shown = subprocess.run(
+        ["git", "cat-file", "--batch", "--follow-symlinks"], cwd=wt,
+        input=os.fsencode(f"{sha}:{path}\n"), capture_output=True).stdout
+    header, _, body = shown.partition(b"\n")
+    blob = BLOB_HEADER_RE.fullmatch(header)
+    return body[:int(blob[1])] if blob else b""
 
 
 def _cites_candidate_line(note, wt, sha):
-    for path, line in CITED_LINE_RE.findall(note):
-        blob = subprocess.run(
-            ["git", "cat-file", "blob", f"{sha}:{candidate_path(path)}"],
-            cwd=wt, capture_output=True).stdout
-        if 1 <= int(line) <= len(blob.splitlines()):
-            return True
-    return False
+    return any(
+        1 <= line <= len(_candidate_document(
+            _repository_path(path, wt), wt, sha).splitlines())
+        for path, line in _cited_lines(note))
 
 
 def _criteria_gate(reply, criteria, wt, left_open, sha):
