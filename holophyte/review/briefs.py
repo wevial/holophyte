@@ -338,9 +338,11 @@ def left_open_brief(criteria, left_open):
                "must name a test that exists, or it is read as unwitnessed "
                "and the verdict is FAIL.\n" if by_test else "")
             + (f"No test is required for {by_line}: a `met` line must cite the "
-               "file and line you read as `PATH:LINE`, backticks included, and "
-               "both must exist in the candidate, or it is read as unwitnessed "
-               "and the verdict is FAIL.\n" if by_line else "") + "\n")
+               "file and line you read as one plain `PATH:LINE`, such as "
+               "`docs/guide.md:12`: a path relative to the repository root, "
+               "with no spaces or colons, and one line number, not a link or "
+               "a range. Both must exist in the candidate, or it is read as "
+               "unwitnessed and the verdict is FAIL.\n" if by_line else "") + "\n")
 
 
 def stale_approval_brief(stale):

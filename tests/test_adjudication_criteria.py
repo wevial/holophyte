@@ -348,11 +348,10 @@ class AdjudicationCriteriaTests(LoopFixture):
         self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
 
     def adjudicate_open(self, criteria, *answers, verdict="PASS",
-                        status="not met", reply=None,
-                        fix=Commit("fix round 2")):
-        """The last review round leaves every one of `criteria` at `status`;
+                        reply=None, fix=Commit("fix round 2")):
+        """The last review round leaves every one of `criteria` not met;
         the adjudicator then replies with one `met` line an answer."""
-        left = "".join(f"CRITERION {n}: {status} \u2014 not shown\n"
+        left = "".join(f"CRITERION {n}: not met \u2014 not shown\n"
                        for n in range(1, len(criteria) + 1))
         met = "".join(f"CRITERION {n}: met \u2014 {answer}\n"
                       for n, answer in enumerate(answers, 1))
@@ -364,13 +363,10 @@ class AdjudicationCriteriaTests(LoopFixture):
         self.assertEqual(fake.roles.count("adjudicate"), 1)
         return fake.turns[-1].goal
 
-    def document(self, path, body=None, *, link=None):
+    def document(self, path, body):
         file = self.target / path
         file.parent.mkdir(exist_ok=True)
-        if link is None:
-            file.write_text(body)
-        else:
-            file.symlink_to(link)
+        file.write_text(body)
         self.git("add", "-A")
         self.git("commit", "-qm", f"add {path}")
         self.base = self.git("rev-parse", "main").strip()
@@ -405,57 +401,14 @@ class AdjudicationCriteriaTests(LoopFixture):
         self.adjudicate_open([CRITERION], "README.md:1 names the thing")
         self.assert_failed_naming_criterion_1("unwitnessed")
 
-    def test_a_quoted_path_with_a_space_is_read_whole(self):
-        self.document("docs/Release Notes.md", "one\ntwo\n")
-        self.adjudicate_open([NO_TEST_CRITERION],
-                             "`docs/Release Notes.md:2` names the thing",
-                             status="unwitnessed")
-        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
-
-    def test_a_file_name_holding_a_time_is_read_to_its_last_colon(self):
-        self.document("docs/2027-01-02T12:30:00Z.md", "one\ntwo\n")
-        self.adjudicate_open([NO_TEST_CRITERION],
-                             "`docs/2027-01-02T12:30:00Z.md:2`")
-        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
-
-    def test_two_citations_in_one_quotation_are_read_apart(self):
-        self.document("docs/guide.md", "one\ntwo\n")
-        self.adjudicate_open([NO_TEST_CRITERION],
-                             "`docs/guide.md:2, README.md:1`")
-        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
-
-    def test_an_absent_quoted_path_is_not_read_as_the_file_its_end_names(self):
-        self.document("Notes.md", "one\ntwo\n")
-        self.adjudicate_open([NO_TEST_CRITERION],
-                             "`docs/Missing Notes.md:2` names the thing")
-        self.assert_failed_naming_criterion_1("unwitnessed")
-
-    def test_a_cited_symlink_is_read_as_the_document_it_names(self):
-        self.document("docs/guide.md", "one\ntwo\n")
-        self.document("docs/alias.md", link="guide.md")
-        self.adjudicate_open([NO_TEST_CRITERION], "`docs/alias.md:2`")
-        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
-
-    def test_a_cited_dangling_symlink_fails(self):
-        self.document("docs/alias.md", link="absent.md")
-        self.adjudicate_open([NO_TEST_CRITERION], "`docs/alias.md:1`")
-        self.assert_failed_naming_criterion_1("unwitnessed")
-
-    def test_a_cited_symlink_to_a_file_outside_the_candidate_fails(self):
-        outside = self.db.parent / "outside.md"
-        outside.write_text("one\n")
-        self.document("docs/alias.md", link=outside)
-        self.adjudicate_open([NO_TEST_CRITERION], "`docs/alias.md:1`")
-        self.assert_failed_naming_criterion_1("unwitnessed")
-
-    def test_a_link_is_read_by_its_destination_not_its_label(self):
-        self.adjudicate_open([NO_TEST_CRITERION],
-                             "[README.md:1](/workspace/docs/README.md:1)")
-        self.assert_failed_naming_criterion_1("unwitnessed")
-
-    def test_a_link_label_gives_no_line_to_another_destination(self):
-        self.adjudicate_open([NO_TEST_CRITERION],
-                             "[docs/absent.md:1](README.md)")
+    def test_a_line_cited_in_any_other_form_fails(self):
+        for path in ("docs/Release Notes.md", "docs/12:30.md"):
+            self.document(path, "one\n")
+        self.adjudicate_open(
+            [NO_TEST_CRITERION],
+            "[README.md:1](README.md:1), [the guide](README.md:1), "
+            "README.md:1-1, `README.md:1-1`, `docs/Release Notes.md:1`, "
+            "`docs/12:30.md:1`")
         self.assert_failed_naming_criterion_1("unwitnessed")
 
     def test_an_absolute_path_in_the_worktree_is_read_in_the_candidate(self):

@@ -1,13 +1,11 @@
 """The terminal adjudication: one bare verdict once the review rounds are spent."""
 import json
-import os
 import re
 import subprocess
 from collections import Counter
 from functools import partial
 from pathlib import Path
 from time import time
-from urllib.parse import unquote
 
 import store
 import store.read
@@ -80,47 +78,8 @@ def _left_open(conn, run_id, review_round, criteria):
 
 
 CITATION_RE = re.compile(
-    r"\[(?P<label>[^\]]*)\]\(<?(?P<link>(?:[^()]|\([^()]*\))*?)>?\)"
-    r"|(?P<quote>`|\"(?![^\"]*`)|(?<!\w)'(?![^']*`))(?P<quoted>.+?)(?P=quote)"
-    r"(?P<after>:\d+)?"
-    r"|[\u201c\u2018](?P<curly>[^\u201d\u2019`]+)[\u201d\u2019]"
-    r"|(?<![^\s(\[{<*,;:=\u2013\u2014])(?P<bare>[\w./][^\s`'\"()\u2014]*)")
-PATH_LINE_RE = re.compile(r"(.+):(\d+)(?:[-\u2013,]\d+)*\W*")
-LEADING_PATH_LINE_RE = re.compile(r"(.+?):(\d+)(?:[-\u2013,]\d+)*:?[,;\s]")
-LINK_LINE_RE = re.compile(r"#L(\d+)\S*$")
+    r"(?<!\S)\(?(`?)([^\s:`]+):(\d+)\1(?=[.,;:)]*(?:\s|$))")
 SEAT_CHECKOUT_RE = re.compile(r"^/(?:[^/]+/)*holophyte-review-[^/]+/candidate/")
-BLOB_HEADER_RE = re.compile(rb"[0-9a-f]+ blob (\d+)")
-
-
-def _path_lines(text):
-    text = text.strip("`* ")
-    readings = PATH_LINE_RE.fullmatch(text), LEADING_PATH_LINE_RE.match(text)
-    return [(cited[1], int(cited[2])) for cited in readings if cited]
-
-
-def _path_line(text):
-    return next(iter(_path_lines(text)), None)
-
-
-def _linked_citation(label, link):
-    link = LINK_LINE_RE.sub(r":\1", unquote(link))
-    shown, linked = _path_line(label), _path_line(link)
-    if shown is None:
-        return linked
-    path, line = linked or (link, shown[1])
-    same = f"/{path}".endswith(f"/{shown[0]}") and line == shown[1]
-    return (path, line) if same else None
-
-
-def _cited_lines(note):
-    for match in CITATION_RE.finditer(note):
-        if match["link"] is not None:
-            cited = _linked_citation(match["label"], match["link"])
-            yield from [cited] if cited else []
-        elif match["quoted"]:
-            yield from _path_lines(match["quoted"] + (match["after"] or ""))
-        else:
-            yield from _path_lines(match["curly"] or match["bare"])
 
 
 def _repository_path(path, wt):
@@ -130,20 +89,16 @@ def _repository_path(path, wt):
     return candidate_path(SEAT_CHECKOUT_RE.sub("", path))
 
 
-def _candidate_document(path, wt, sha):
-    shown = subprocess.run(
-        ["git", "cat-file", "--batch", "--follow-symlinks"], cwd=wt,
-        input=os.fsencode(f"{sha}:{path}\n"), capture_output=True).stdout
-    header, _, body = shown.partition(b"\n")
-    blob = BLOB_HEADER_RE.fullmatch(header)
-    return body[:int(blob[1])] if blob else b""
+def _candidate_lines(path, wt, sha):
+    shown = subprocess.run(["git", "cat-file", "blob", f"{sha}:{path}"],
+                           cwd=wt, capture_output=True)
+    return len(shown.stdout.splitlines())
 
 
 def _cites_candidate_line(note, wt, sha):
     return any(
-        1 <= line <= len(_candidate_document(
-            _repository_path(path, wt), wt, sha).splitlines())
-        for path, line in _cited_lines(note))
+        1 <= int(line) <= _candidate_lines(_repository_path(path, wt), wt, sha)
+        for _, path, line in CITATION_RE.findall(note))
 
 
 def _criteria_gate(reply, criteria, wt, left_open, sha):
