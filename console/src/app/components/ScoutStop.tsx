@@ -1,10 +1,12 @@
 import { useId, useRef, useState } from "react";
-import { useAction } from "../actions";
+import { useAction, useInFlight } from "../actions";
 import { Btn } from "./Btn";
 import { ACTIONS_OFF_LINE, detailLine } from "./CardActions";
 import { ConfirmDialog } from "./ConfirmDialog";
 
 const STOP = "Stop";
+const STOPPING = "Stopping…";
+const STOP_ROUTE = "/actions/scout-stop";
 
 /** Stop for a queued or live scout, or its live follow-up `pass`: a confirm that asks for a reason, then
  *  `POST /actions/scout-stop`; a refusal reads inside the confirm. A sent stop
@@ -13,6 +15,8 @@ export function ScoutStop({ base, project, scout, pass, actions, onSent }: {
   base: string; project: string; scout: number; pass: number | null; actions: boolean; onSent: () => void;
 }) {
   const action = useAction();
+  // One helper's stop posts here too, with its `task`; it must not hold the scout's own.
+  const waiting = useInFlight(base, STOP_ROUTE, { scout, task: undefined });
   const [stopping, setStopping] = useState(false);
   const [reason, setReason] = useState("");
   const reasonId = useId();
@@ -30,7 +34,7 @@ export function ScoutStop({ base, project, scout, pass, actions, onSent }: {
   };
   const confirm = async () => {
     const result = await action.mutateAsync({
-      label: STOP, base, route: "/actions/scout-stop", body: { scout, note: reason.trim() }, said: `Stop sent to scout ${scout}.`,
+      label: STOP, base, route: STOP_ROUTE, body: { scout, note: reason.trim() }, said: `Stop sent to scout ${scout}.`,
     });
     if (!result.ok) return;
     setStopping(false);
@@ -40,7 +44,7 @@ export function ScoutStop({ base, project, scout, pass, actions, onSent }: {
 
   return (
     <div data-scout-stop className="flex shrink-0 flex-col items-end gap-2">
-      <Btn ref={opener} variant="danger" disabled={!actions} title={actions ? undefined : ACTIONS_OFF_LINE} onClick={open}>
+      <Btn ref={opener} variant="danger" disabled={!actions} title={actions ? undefined : ACTIONS_OFF_LINE} busy={waiting} busyLabel={STOPPING} onClick={open}>
         {STOP}
       </Btn>
       {stopping && (
@@ -48,8 +52,8 @@ export function ScoutStop({ base, project, scout, pass, actions, onSent }: {
           label={`Stop · ${project}`}
           heading={`Stop scout ${scout}?`}
           confirm="Stop scout"
-          busyLabel="Stopping…"
-          busy={action.isPending}
+          busyLabel={STOPPING}
+          busy={waiting}
           cancelLabel="Keep running"
           confirmVariant="danger-fill"
           confirmDisabled={reason.trim() === ""}

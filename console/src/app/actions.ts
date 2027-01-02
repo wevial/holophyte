@@ -1,4 +1,4 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useMutationState, useQueryClient } from "@tanstack/react-query";
 import { useContext } from "react";
 import { actionBase, postAction, type ActionResult } from "../lib/actions";
 import type { Fetch } from "../lib/poll";
@@ -51,6 +51,16 @@ export function useAction() {
       void client.invalidateQueries({ queryKey: ["route", post.base] });
     },
   });
+}
+
+/** Whether a post to `route` at `base` whose body carries every field of
+ *  `target` is still waiting for its answer, whichever control sent it. */
+export function useInFlight(base: string, route: string, target: Record<string, unknown>): boolean {
+  const waiting = useMutationState({
+    filters: { status: "pending" },
+    select: (mutation) => mutation.state.variables as Partial<ActionPost> | undefined,
+  });
+  return waiting.some((post) => post?.base === base && post.route === route && Object.entries(target).every(([field, value]) => post.body?.[field] === value));
 }
 
 /** One revision-checked board write to ticket `key` at `base`: a move to

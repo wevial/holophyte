@@ -47,7 +47,8 @@ interface Seen {
   authorization: string | null;
 }
 
-function daemon(actions: boolean, answers: object[] = []) {
+/** `answers` are given in turn: a body, a promise that holds one back, or an `Error` the request fails with. */
+function daemon(actions: boolean, answers: (object | Promise<object>)[] = []) {
   const posts: Seen[] = [];
   let reads = 0;
   const polls = peersFetch(RELOS, {
@@ -60,7 +61,9 @@ function daemon(actions: boolean, answers: object[] = []) {
     }
     if (url.startsWith(`${RELOS}/actions/`) && init?.method === "POST") {
       posts.push({ route: url.slice(RELOS.length), body: JSON.parse(String(init.body)), authorization: new Headers(init.headers).get("authorization") });
-      return Response.json(answers.shift() ?? { ok: true, detail: "done" });
+      const answer = (await answers.shift()) ?? { ok: true, detail: "done" };
+      if (answer instanceof Error) throw answer;
+      return Response.json(answer);
     }
     return polls(url, init);
   };
@@ -102,8 +105,9 @@ const press = async (button: HTMLElement) => {
   await flush();
 };
 
+const toggle = (row: HTMLElement) => press(within(row).getByRole("button", { name: /^Position / }));
 const openRows = async () => {
-  for (const row of rows()) await press(within(row).getByRole("button", { name: /^Position / }));
+  for (const row of rows()) await toggle(row);
 };
 
 async function openJump(on: ReturnType<typeof daemon>) {
@@ -183,3 +187,43 @@ test("a hand pull request's open row offers Remove from queue beside Open on Git
   expect(within(factory).getByRole("link", { name: "Open on GitHub" })).toBeDefined();
   expect(within(factory).queryByRole("button", { name: "Remove from queue" })).toBeNull();
 });
+
+const confirmJump = () => press(within(dialog()!).getByRole("button", { name: "Jump to front" }));
+const closeDialog = () => press(within(dialog()!).getByRole("button", { name: "Cancel" }));
+
+test("a waiting jump whose dialog is closed holds its own row's button, through a close and reopen of the row, and no other row's", async () => {
+  const on = daemon(true, [new Promise<object>(() => {})]);
+  await openJump(on);
+  await confirmJump();
+  await closeDialog();
+  const held = () => within(rows()[3]!).getByRole("button", { name: "Jumping…" });
+  await press(held());
+  expect(dialog()).toBeNull();
+  await toggle(rows()[3]!);
+  await toggle(rows()[3]!);
+  await press(held());
+  expect(dialog()).toBeNull();
+
+  await press(jumpIn(rows()[2]!)!);
+  await confirmJump();
+  expect(on.posts.map((post) => post.body)).toEqual([{ pr: 2552 }, { pr: 2550 }]);
+});
+
+for (const [name, first, line] of [
+  ["a refused jump", { ok: false, detail: "Repository rule violations found" }, "Repository rule violations found"],
+  ["a jump that never reached the daemon", new Error("connection refused"), "connection refused"],
+] as const) {
+  test(`after ${name}, Jump to front opens its dialog without the old refusal and sends again`, async () => {
+    const on = daemon(true, [first]);
+    await openJump(on);
+    await confirmJump();
+    expect(within(dialog()!).getByRole("alert").textContent).toBe(line);
+    await closeDialog();
+
+    await press(jumpIn(rows()[3]!)!);
+    expect(within(dialog()!).queryByRole("alert")).toBeNull();
+    await confirmJump();
+    expect(on.posts.map((post) => post.body)).toEqual([{ pr: 2552 }, { pr: 2552 }]);
+    expect(dialog()).toBeNull();
+  });
+}
