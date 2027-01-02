@@ -27,6 +27,8 @@ from loop_fixture import (  # noqa: E402
     VALID_BODY,
     LoopFixture,
     MergeModeFixture,
+    StubProvider,
+    a_task,
 )
 from pause_fixture import PauseReply  # noqa: E402
 
@@ -50,6 +52,9 @@ MISTYPED = ("CRITERION 1: met \u2014 "
 EXACT = "CRITERION 1: met \u2014 tests/test_thing.py::test_it_works"
 LEFT_OPEN = ("The newest review round left these criteria unmet or "
              f"unwitnessed:\nC1. {CRITERION}\n")
+NO_TEST_CRITERION = ("Given `README.md`, when it is read, then it names the "
+                     "thing. (The lines read are the witness; No test is "
+                     "required.)")
 
 
 class PausingCommit:
@@ -300,6 +305,52 @@ class AdjudicationCriteriaTests(LoopFixture):
 
         self.assertNotIn(LEFT_OPEN, fake.turns[-1].goal)
         self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+
+    def adjudicate_open(self, criteria, *answers, verdict="PASS"):
+        """The last review round leaves every one of `criteria` unwitnessed;
+        the adjudicator then replies with one `met` line an answer."""
+        left = "".join(f"CRITERION {n}: unwitnessed \u2014 not shown\n"
+                       for n in range(1, len(criteria) + 1))
+        met = "".join(f"CRITERION {n}: met \u2014 {answer}\n"
+                      for n, answer in enumerate(answers, 1))
+        fake, _ = self.loop(
+            Commit("first cut"), REQUEST_CHANGES, Commit("fix round 1"),
+            Reply(f"Blocker: not shown.\n{left}VERDICT: REQUEST_CHANGES"),
+            Commit("fix round 2"), Reply(f"Judged.\n{met}VERDICT: {verdict}"),
+            provider=StubProvider(dict(a_task(), criteria=criteria)))
+        self.assertEqual(fake.roles.count("adjudicate"), 1)
+        return fake.turns[-1].goal
+
+    def test_a_cited_line_overturns_a_criterion_that_requires_no_test(self):
+        self.adjudicate_open([NO_TEST_CRITERION],
+                             "`README.md:1` names the thing")
+        self.assertEqual(self.read("SELECT outcome FROM runs"), [("merged",)])
+        self.assertEqual(self.read(
+            "SELECT verdict FROM reviewRounds WHERE round = 3"), [("pass",)])
+
+    def test_prose_alone_fails_a_criterion_that_requires_no_test(self):
+        self.adjudicate_open([NO_TEST_CRITERION], "README.md names the thing")
+        self.assert_failed_naming_criterion_1("unwitnessed")
+
+    def test_a_cited_file_the_candidate_lacks_fails(self):
+        self.adjudicate_open([NO_TEST_CRITERION], "docs/absent.md:1 names it")
+        self.assert_failed_naming_criterion_1("unwitnessed")
+
+    def test_a_cited_line_past_the_end_of_the_file_fails(self):
+        self.adjudicate_open([NO_TEST_CRITERION], "README.md:2 names it")
+        self.assert_failed_naming_criterion_1("unwitnessed")
+
+    def test_a_cited_line_alone_fails_a_criterion_without_the_phrase(self):
+        self.adjudicate_open([CRITERION], "README.md:1 names the thing")
+        self.assert_failed_naming_criterion_1("unwitnessed")
+
+    def test_the_prompt_asks_each_open_criterion_for_its_own_witness(self):
+        prompt = self.adjudicate_open([NO_TEST_CRITERION, CRITERION],
+                                      verdict="FAIL")
+        self.assertIn("No test is required for C1: a `met` line must cite the "
+                      "file and line", prompt)
+        self.assertIn("Only a named test overturns that for C2: a `met` line "
+                      "must name a test that exists", prompt)
 
 
 class SteeredAdjudicationTests(SteerFixture):

@@ -1,5 +1,7 @@
 """The terminal adjudication: one bare verdict once the review rounds are spent."""
 import json
+import re
+import subprocess
 from collections import Counter
 from functools import partial
 from time import time
@@ -29,6 +31,7 @@ from holophyte.review.briefs import (
     criteria_brief,
     evidence_brief,
     left_open_brief,
+    needs_no_test,
     test_name_listing,
     tests_brief,
 )
@@ -36,6 +39,7 @@ from holophyte.review.criterion_ids import numbered, parse
 from holophyte.review.reply_parsing import (
     DEFAULT_SEVERITY,
     MISSING_WITNESS_NOTE,
+    WORKSPACE_PREFIXES,
     _inside,
     criteria_block,
     criteria_findings,
@@ -72,7 +76,21 @@ def _left_open(conn, run_id, review_round, criteria):
                    and finding.get("line") in numbers})
 
 
-def _criteria_gate(reply, criteria, wt, left_open):
+CITED_LINE_RE = re.compile(r"([\w./][^\s:`'\"()]*):(\d+)\b")
+
+
+def _cites_candidate_line(note, wt, sha):
+    for path, line in CITED_LINE_RE.findall(note):
+        for prefix in WORKSPACE_PREFIXES:
+            path = path.removeprefix(prefix)
+        blob = subprocess.run(["git", "cat-file", "blob", f"{sha}:{path}"],
+                              cwd=wt, capture_output=True).stdout
+        if 1 <= int(line) <= len(blob.splitlines()):
+            return True
+    return False
+
+
+def _criteria_gate(reply, criteria, wt, left_open, sha):
     findings = criteria_findings(reply, criteria, wt)
     flagged = {finding["line"] for finding in findings}
     block = criteria_block(reply)
@@ -80,8 +98,13 @@ def _criteria_gate(reply, criteria, wt, left_open):
     for n in left_open:
         if n in flagged or test_references(block[n][1]):
             continue
+        by_line = needs_no_test(texts[n])
+        if by_line and _cites_candidate_line(block[n][1], wt, sha):
+            continue
+        witness = ("a PATH:LINE in the candidate or a named test"
+                   if by_line else "a named test")
         message = (f"CRITERION C{n}: unwitnessed \u2014 the review round left "
-                   "it unmet or unwitnessed; only a named test overturns that"
+                   f"it unmet or unwitnessed; only {witness} overturns that"
                    f"\n{texts[n]}")
         findings.append({"path": store.CRITERIA_PATH, "line": n,
                          "severity": DEFAULT_SEVERITY,
@@ -185,7 +208,7 @@ def _recited(project, conn, run_id, wt, beat_s, base_sha, sha, reply, refused,
         raise
     recited, restated = _recited_lines(reply, recite, refused)
     return recite, recited, _criteria_gate(f"{reply}\n{restated}", criteria,
-                                           wt, left_open)
+                                           wt, left_open, sha)
 
 
 def _evidence_brief(project, wt, task_id, ticket):
@@ -292,7 +315,7 @@ def _terminal_adjudication(project, conn, run_id, provider, task_id, task,
     if (not recorded and decision == "PASS" and criteria
             and not criteria_block(reply)):
         raise InfraFailure("terminal adjudication PASS named no criterion")
-    refused = (_criteria_gate(reply, criteria, wt, left_open)
+    refused = (_criteria_gate(reply, criteria, wt, left_open, sha)
                if decision == "PASS" else [])
     record = None if recorded and not pending.get("unrecorded") else partial(
         record_round, project, conn, run_id, cap + 1, "adjudicate", reply,
